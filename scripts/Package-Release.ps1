@@ -27,16 +27,40 @@ $assets = "https://github.com/$Repository/releases/download/v$Version"
 $notes = "HomeProxy $Version"
 $installer = 'homeproxy-windows-x64-setup.exe'
 $original = Join-Path $windows "HomeProxy Agent_${Version}_x64-setup.exe"
-Copy-Item -LiteralPath $original -Destination (Join-Path $out $installer)
-Copy-Item -LiteralPath "$original.sig" -Destination (Join-Path $out "$installer.sig")
+if (Test-Path -LiteralPath $original) {
+    Copy-Item -LiteralPath $original -Destination (Join-Path $out $installer)
+    if (Test-Path -LiteralPath "$original.sig") {
+        Copy-Item -LiteralPath "$original.sig" -Destination (Join-Path $out "$installer.sig")
+        @{
+            version = $Version; apiMin = 1; apiMax = 1; notes = $notes
+            platforms = @{'windows-x86_64' = @{ url = "$assets/$installer"; signature = (Get-Content -LiteralPath "$original.sig" -Raw).Trim() }}
+        } | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath (Join-Path $out 'windows-stable.json') -Encoding utf8NoBOM
+    }
+}
+
+$agentPortableZip = 'homeproxy-agent-windows-x64-portable.zip'
+$portableEntries = @(
+    (Join-Path $windows 'homeproxy-desktop.exe'),
+    (Join-Path $windows 'homeproxy-agent.exe'),
+    (Join-Path $windows 'sing-box.exe'),
+    (Join-Path $windows 'sing-box-license.txt')
+)
+foreach ($optionalName in @('homeproxy-server.exe', 'homeproxy-verify-release.exe')) {
+    $candidate = Join-Path $windows $optionalName
+    if (Test-Path -LiteralPath $candidate) {
+        $portableEntries += $candidate
+    }
+}
+foreach ($repoFile in @('scripts/Update-ServerFromGitHub.ps1', 'docs/server.example.json')) {
+    if (Test-Path -LiteralPath $repoFile) {
+        $portableEntries += $repoFile
+    }
+}
+Compress-Archive -LiteralPath $portableEntries -DestinationPath (Join-Path $out $agentPortableZip)
+
 Copy-Item -LiteralPath (Join-Path $windows 'homeproxy-server.exe') -Destination (Join-Path $out 'homeproxy-server-windows-amd64.exe')
 Copy-Item -LiteralPath (Join-Path $windows 'homeproxy-verify-release.exe') -Destination $out
 Copy-Item -LiteralPath $ReleasePublicKey -Destination (Join-Path $out 'release-public.pem')
-
-@{
-    version = $Version; apiMin = 1; apiMax = 1; notes = $notes
-    platforms = @{'windows-x86_64' = @{ url = "$assets/$installer"; signature = (Get-Content -LiteralPath "$original.sig" -Raw).Trim() }}
-} | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath (Join-Path $out 'windows-stable.json') -Encoding utf8NoBOM
 
 function Get-Artifact([string]$File, [string]$Component, [string]$Platform, [string]$Arch) {
     $item = Get-Item -LiteralPath (Join-Path $out $File)
@@ -47,7 +71,10 @@ function Get-Artifact([string]$File, [string]$Component, [string]$Platform, [str
     }
 }
 
-$artifacts = @(Get-Artifact 'homeproxy-server-windows-amd64.exe' 'server' 'windows' 'amd64')
+$artifacts = @(
+    (Get-Artifact 'homeproxy-server-windows-amd64.exe' 'server' 'windows' 'amd64'),
+    (Get-Artifact $agentPortableZip 'agent' 'windows' 'amd64')
+)
 foreach ($arch in @('aarch64', 'x86_64')) {
     $file = "homeproxy-android-$arch.apk"
     Copy-Item -LiteralPath (Join-Path $android $file) -Destination $out
@@ -92,6 +119,20 @@ node scripts/pack-browser.mjs $browserZip $BrowserPrivateKey (Join-Path $out 'ho
     (Join-Path $out 'browser-update.xml') $Version "$assets/homeproxy-browser.crx"
 
 $serverZip = Join-Path $out 'homeproxy-server-windows-amd64.zip'
-Compress-Archive -LiteralPath @((Join-Path $windows 'homeproxy-server.exe'), (Join-Path $windows 'sing-box.exe'), `
-    (Join-Path $windows 'sing-box-license.txt'), (Join-Path $windows 'admin'), (Join-Path $out 'homeproxy-verify-release.exe'), `
-    (Join-Path $out 'release-public.pem'), 'docs/server.example.json', 'scripts/Update-ServerFromGitHub.ps1', 'scripts/Install-ServerService.ps1') -DestinationPath $serverZip
+$serverFiles = @(
+    (Join-Path $windows 'homeproxy-server.exe'),
+    (Join-Path $windows 'sing-box.exe'),
+    (Join-Path $windows 'sing-box-license.txt'),
+    (Join-Path $out 'homeproxy-verify-release.exe'),
+    (Join-Path $out 'release-public.pem'),
+    'docs/server.example.json',
+    'scripts/Update-ServerFromGitHub.ps1',
+    'scripts/Install-ServerService.ps1'
+)
+if (Test-Path -LiteralPath (Join-Path $windows 'homeproxy-server-gui.exe')) {
+    $serverFiles += (Join-Path $windows 'homeproxy-server-gui.exe')
+}
+if (Test-Path -LiteralPath (Join-Path $windows 'admin')) {
+    $serverFiles += (Join-Path $windows 'admin')
+}
+Compress-Archive -LiteralPath $serverFiles -DestinationPath $serverZip

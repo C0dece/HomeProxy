@@ -3,7 +3,9 @@ use std::path::PathBuf;
 use homeproxy_agent::{
     control,
     controller::{serve, Options},
-    default_dir, CONTROL_PORT, PROXY_PORT,
+    default_dir,
+    portable_update::apply_portable_update,
+    CONTROL_PORT, PROXY_PORT,
 };
 use serde_json::Value;
 
@@ -26,6 +28,10 @@ fn run() -> Result<(), String> {
     let mut seconds = 10;
     let mut command = "status".to_string();
     let mut data = Value::Null;
+    let mut target_dir: Option<PathBuf> = None;
+    let mut stage_dir: Option<PathBuf> = None;
+    let mut wait_pid: u32 = 0;
+    let mut relaunch: Option<String> = None;
     while let Some(arg) = args.next() {
         let value = |args: &mut std::iter::Skip<std::env::ArgsOs>| {
             args.next().ok_or("Missing option value")
@@ -52,6 +58,25 @@ fn run() -> Result<(), String> {
                 data = serde_json::from_str(&value(&mut args)?.to_string_lossy())
                     .map_err(|_| "Invalid JSON")?
             }
+            Some("--target-dir") if mode == "apply-portable-update" => {
+                target_dir = Some(PathBuf::from(value(&mut args)?));
+            }
+            Some("--stage-dir") if mode == "apply-portable-update" => {
+                stage_dir = Some(PathBuf::from(value(&mut args)?));
+            }
+            Some("--wait-pid") if mode == "apply-portable-update" => {
+                wait_pid = value(&mut args)?
+                    .to_str()
+                    .and_then(|s| s.parse::<u32>().ok())
+                    .ok_or("Invalid wait pid")?;
+            }
+            Some("--relaunch") if mode == "apply-portable-update" => {
+                relaunch = Some(
+                    value(&mut args)?
+                        .into_string()
+                        .map_err(|_| "Invalid relaunch binary")?,
+                );
+            }
             _ => return Err("Unknown option".into()),
         }
     }
@@ -71,9 +96,14 @@ fn run() -> Result<(), String> {
             println!("{}", control(&directory, port, &command, &data)?);
             Ok(())
         }
+        "apply-portable-update" => {
+            let target = target_dir.ok_or("Missing --target-dir")?;
+            let stage = stage_dir.ok_or("Missing --stage-dir")?;
+            apply_portable_update(&target, &stage, wait_pid, relaunch.as_deref())
+        }
         #[cfg(windows)]
         "firewall-reset" => homeproxy_agent::windows_firewall::reset(),
-        _ => Err("Use serve, ctl or firewall-reset".into()),
+        _ => Err("Use serve, ctl, apply-portable-update or firewall-reset".into()),
     }
 }
 

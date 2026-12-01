@@ -1,5 +1,5 @@
 [workspace]
-members = ["apps/client/controller", "apps/client/src-tauri"]
+members = ["apps/client/controller", "apps/client/src-tauri", "apps/admin/src-tauri"]
 default-members = ["apps/client/controller"]
 resolver = "2"
 

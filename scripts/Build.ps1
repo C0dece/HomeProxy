@@ -4,7 +4,8 @@ param(
     [switch]$Installer,
     [ValidatePattern('^\d+\.\d+\.\d+$')][string]$Version,
     [string]$WindowsUpdateEndpoint,
-    [string]$WindowsUpdatePublicKey
+    [string]$WindowsUpdatePublicKey,
+    [string]$ReleasePublicKey
 )
 
 $ErrorActionPreference = 'Stop'
@@ -15,16 +16,24 @@ function Invoke-BuildStep([scriptblock]$Step) {
 
 $oldEndpoint = $env:HOMEPROXY_WINDOWS_UPDATE_ENDPOINT
 $oldKey = $env:HOMEPROXY_WINDOWS_UPDATE_KEY
+$oldReleaseKey = $env:HOMEPROXY_RELEASE_PUBLIC_KEY
 $oldTauri = $env:TAURI_CONFIG
 $oldReleaseVersion = $env:HOMEPROXY_RELEASE_VERSION
 $updatePublicKey = $null
-if ($WindowsUpdateEndpoint -or $WindowsUpdatePublicKey) {
-    if (!$Installer -or !$WindowsUpdateEndpoint -or !$WindowsUpdatePublicKey -or !$env:TAURI_SIGNING_PRIVATE_KEY) {
-        throw 'Signed Windows updates require Installer, both WindowsUpdate parameters and TAURI_SIGNING_PRIVATE_KEY.'
+$releasePublicKeyValue = $null
+if ($WindowsUpdateEndpoint -or $ReleasePublicKey) {
+    if (!$WindowsUpdateEndpoint -or !$ReleasePublicKey) {
+        throw 'Portable Windows updates require both WindowsUpdateEndpoint and ReleasePublicKey.'
     }
     $releaseUri = [uri]$WindowsUpdateEndpoint.Replace('{channel}', 'stable')
     if (!$releaseUri.IsAbsoluteUri -or $releaseUri.Scheme -ne 'https' -or $releaseUri.UserInfo) {
         throw 'Use an HTTPS Windows release endpoint.'
+    }
+    $releasePublicKeyValue = (Get-Content -LiteralPath $ReleasePublicKey -Raw).Trim()
+}
+if ($WindowsUpdatePublicKey) {
+    if (!$Installer -or !$WindowsUpdateEndpoint -or !$env:TAURI_SIGNING_PRIVATE_KEY) {
+        throw 'Signed NSIS updates require Installer, WindowsUpdateEndpoint, WindowsUpdatePublicKey and TAURI_SIGNING_PRIVATE_KEY.'
     }
     $updatePublicKey = (Get-Content -LiteralPath $WindowsUpdatePublicKey -Raw).Trim()
 }
@@ -36,6 +45,7 @@ try {
     }
     $env:HOMEPROXY_WINDOWS_UPDATE_ENDPOINT = $WindowsUpdateEndpoint
     $env:HOMEPROXY_WINDOWS_UPDATE_KEY = $updatePublicKey
+    $env:HOMEPROXY_RELEASE_PUBLIC_KEY = $releasePublicKeyValue
     if ($Version) {
         $env:TAURI_CONFIG = @{ version = $Version } | ConvertTo-Json -Compress
         $env:HOMEPROXY_RELEASE_VERSION = $Version
@@ -64,17 +74,39 @@ try {
     Invoke-BuildStep { & $Go build -mod=readonly -trimpath -o dist/homeproxy-verify-release.exe ./updater/server }
     Invoke-BuildStep { cargo build --release --locked -p homeproxy-agent -p homeproxy-desktop }
     New-Item -ItemType Directory -Path $WindowsDirectory -Force | Out-Null
-    Copy-Item -LiteralPath 'target/release/homeproxy-agent.exe','target/release/homeproxy-desktop.exe' -Destination $WindowsDirectory -Force
+    Copy-Item -LiteralPath 'target/release/homeproxy-agent.exe','target/release/homeproxy-desktop.exe','dist/homeproxy-server.exe','dist/homeproxy-verify-release.exe' -Destination $WindowsDirectory -Force
+    $core = (Resolve-Path '.tools/sing-box-1.14.4-windows-amd64').Path
+    Copy-Item -LiteralPath (Join-Path $core 'sing-box.exe') -Destination $WindowsDirectory -Force
+    Copy-Item -LiteralPath (Join-Path $core 'LICENSE') -Destination (Join-Path $WindowsDirectory 'sing-box-license.txt') -Force
+
+    $portableDir = 'dist/portable/homeproxy'
+    foreach ($legacyPortable in @('dist/portable/server', 'dist/portable/agent', $portableDir)) {
+        if (Test-Path -LiteralPath $legacyPortable) {
+            Remove-Item -LiteralPath $legacyPortable -Recurse -Force
+        }
+    }
+    New-Item -ItemType Directory -Path $portableDir -Force | Out-Null
+    Copy-Item -LiteralPath (Join-Path $WindowsDirectory 'homeproxy-desktop.exe'),`
+        (Join-Path $WindowsDirectory 'homeproxy-agent.exe'),`
+        'dist/homeproxy-server.exe',`
+        'dist/homeproxy-verify-release.exe',`
+        (Join-Path $core 'sing-box.exe'),`
+        'scripts/Update-ServerFromGitHub.ps1' -Destination $portableDir -Force
+    Copy-Item -LiteralPath (Join-Path $core 'LICENSE') -Destination (Join-Path $portableDir 'sing-box-license.txt') -Force
+    Copy-Item -LiteralPath 'docs/server.example.json' -Destination (Join-Path $portableDir 'server.example.json') -Force
+    if ($ReleasePublicKey) {
+        Copy-Item -LiteralPath $ReleasePublicKey -Destination (Join-Path $portableDir 'release-public.pem') -Force
+    }
+
     if ($Installer) {
         $tauri = (Resolve-Path -LiteralPath 'node_modules/.bin/tauri.cmd').Path
         $binaries = 'apps/client/src-tauri/binaries'
         New-Item -ItemType Directory -Path $binaries -Force | Out-Null
         Copy-Item -LiteralPath (Join-Path $WindowsDirectory 'homeproxy-agent.exe') -Destination (Join-Path $binaries 'homeproxy-agent-x86_64-pc-windows-msvc.exe') -Force
-        $core = (Resolve-Path '.tools/sing-box-1.14.4-windows-amd64').Path
+        Copy-Item -LiteralPath 'dist/homeproxy-server.exe' -Destination (Join-Path $binaries 'homeproxy-server-x86_64-pc-windows-msvc.exe') -Force
+        Copy-Item -LiteralPath 'dist/homeproxy-verify-release.exe' -Destination (Join-Path $binaries 'homeproxy-verify-release-x86_64-pc-windows-msvc.exe') -Force
         Copy-Item -LiteralPath (Join-Path $core 'sing-box.exe') -Destination (Join-Path $binaries 'sing-box-x86_64-pc-windows-msvc.exe') -Force
         Copy-Item -LiteralPath (Join-Path $core 'LICENSE') -Destination (Join-Path $binaries 'sing-box-license.txt') -Force
-        Copy-Item -LiteralPath (Join-Path $core 'sing-box.exe') -Destination $WindowsDirectory -Force
-        Copy-Item -LiteralPath (Join-Path $core 'LICENSE') -Destination (Join-Path $WindowsDirectory 'sing-box-license.txt') -Force
         $bundleArgs = @('bundle', '--config', 'src-tauri/tauri.bundle.conf.json', '--bundles', 'nsis', '--ci')
         if ($updatePublicKey -or $Version) {
             $release = (New-Item -ItemType Directory -Force .homeproxy/windows).FullName
@@ -106,6 +138,7 @@ try {
     Pop-Location
     $env:HOMEPROXY_WINDOWS_UPDATE_ENDPOINT = $oldEndpoint
     $env:HOMEPROXY_WINDOWS_UPDATE_KEY = $oldKey
+    $env:HOMEPROXY_RELEASE_PUBLIC_KEY = $oldReleaseKey
     $env:TAURI_CONFIG = $oldTauri
     $env:HOMEPROXY_RELEASE_VERSION = $oldReleaseVersion
 }

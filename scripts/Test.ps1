@@ -27,7 +27,7 @@ try {
     Invoke-TestStep { & $Go vet -mod=readonly ./... }
     Invoke-TestStep { npm.cmd run check }
     Invoke-TestStep { cargo fmt --all -- --check }
-    Invoke-TestStep { cargo clippy --release --locked -p homeproxy-agent -p homeproxy-desktop --all-targets -- -D warnings }
+    Invoke-TestStep { cargo clippy --release --locked -p homeproxy-agent -p homeproxy-desktop -p homeproxy-server-gui --all-targets -- -D warnings }
     $arguments = @('tests/windows-integration.py', '--server', 'dist/homeproxy-server.exe', '--agent', (Join-Path $WindowsDirectory 'homeproxy-agent.exe'),
         '--sing-box', $SingBox, '--openssl', $OpenSsl)
     if ($Browser) { $arguments += @('--browser-qa', 'tests/browser-qa.mjs') }

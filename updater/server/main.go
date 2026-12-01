@@ -231,28 +231,48 @@ func run() error {
 	schema := flag.Int("db-schema", 5, "required database schema")
 	apply := flag.Bool("apply-service", false, "install a verified release into the local HomeProxyServer service")
 	recoverUpdate := flag.Bool("recover-service", false, "restore the previous version after an interrupted local update")
+	applyPortable := flag.Bool("apply-portable", false, "install a verified release into a portable homeproxy-server.exe")
+	recoverPortable := flag.Bool("recover-portable", false, "restore the previous version of a portable homeproxy-server.exe")
+	serverExe := flag.String("server-exe", "", "path to portable homeproxy-server.exe")
+	serverConfig := flag.String("config", "", "path to portable server.json")
+	serverPID := flag.Int("server-pid", 0, "PID of the running portable homeproxy-server.exe")
 	flag.Parse()
-	if *apply && *recoverUpdate {
-		return errors.New("choose apply-service or recover-service")
-	}
-	if *apply || *recoverUpdate {
-		if *output != "" || *component != "server" || *platform != runtime.GOOS || *arch != runtime.GOARCH {
-			return errors.New("service operations only support the local server component and manage their own output")
+	modeCount := 0
+	for _, flagSet := range []bool{*apply, *recoverUpdate, *applyPortable, *recoverPortable} {
+		if flagSet {
+			modeCount++
 		}
-		installation, closeService, err := openInstallation()
+	}
+	if modeCount > 1 {
+		return errors.New("choose a single update or recovery mode")
+	}
+	if *apply || *recoverUpdate || *applyPortable || *recoverPortable {
+		if *output != "" || *component != "server" || *platform != runtime.GOOS || *arch != runtime.GOARCH {
+			return errors.New("server update operations only support the local server component and manage their own output")
+		}
+		var (
+			inst          installation
+			closeInstance func()
+			err           error
+		)
+		if *applyPortable || *recoverPortable {
+			inst, closeInstance, err = openPortableInstallation(*serverExe, *serverConfig, *serverPID)
+		} else {
+			inst, closeInstance, err = openInstallation()
+		}
 		if err != nil {
 			return err
 		}
-		defer closeService()
-		lock, err := installation.lock()
+		defer closeInstance()
+		lock, err := inst.lock()
 		if err != nil {
 			return err
 		}
 		defer lock.Close()
-		if *recoverUpdate {
-			return installation.recover()
+		if *recoverUpdate || *recoverPortable {
+			return inst.recover()
 		}
-		return installation.apply(*manifest, *signature, *keyPath, *local, *channel)
+		return inst.apply(*manifest, *signature, *keyPath, *local, *channel)
 	}
 	if *output == "" {
 		return errors.New("out is required when staging a release")

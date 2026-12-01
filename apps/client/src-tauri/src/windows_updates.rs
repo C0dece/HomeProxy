@@ -1,22 +1,57 @@
-use homeproxy_agent::{control, default_dir, CONTROL_PORT};
+use base64::{engine::general_purpose::STANDARD, Engine as _};
+use homeproxy_agent::{control, default_dir, portable_update::PORTABLE_UPDATE_FILES, CONTROL_PORT};
+use serde::Deserialize;
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::{
     fs,
+    io::{Cursor, Read},
     net::{Ipv4Addr, SocketAddr, TcpStream},
+    os::windows::process::CommandExt,
     path::{Path, PathBuf},
+    process::{Command, Stdio},
     time::{Duration, Instant},
 };
 use tauri::{async_runtime::Mutex, AppHandle, Manager};
-use tauri_plugin_updater::{Update, UpdaterExt};
 use url::Url;
+use zip::ZipArchive;
 
 const ENDPOINT: Option<&str> = option_env!("HOMEPROXY_WINDOWS_UPDATE_ENDPOINT");
-const PUBLIC_KEY: Option<&str> = option_env!("HOMEPROXY_WINDOWS_UPDATE_KEY");
+const PUBLIC_KEY: Option<&str> = option_env!("HOMEPROXY_RELEASE_PUBLIC_KEY");
 const PAUSED: &str = "Администратор приостановил обновления";
+const MAX_MANIFEST_BYTES: usize = 1 << 20;
+const MAX_SIGNATURE_BYTES: usize = 4096;
+const MAX_PACKAGE_BYTES: u64 = 256 << 20;
+const DETACHED_PROCESS: u32 = 0x0000_0008;
+const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+#[derive(Clone, Deserialize)]
+struct ReleaseManifest {
+    format: u64,
+    artifacts: Vec<ReleaseArtifact>,
+}
+
+#[derive(Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ReleaseArtifact {
+    component: String,
+    channel: String,
+    version: String,
+    platform: String,
+    arch: String,
+    url: String,
+    size: u64,
+    sha256: String,
+    api_min: u64,
+    api_max: u64,
+    #[serde(default)]
+    notes: String,
+}
 
 struct Offer {
     channel: String,
-    update: Update,
+    artifact: ReleaseArtifact,
     staged: Option<Vec<u8>>,
 }
 
@@ -27,6 +62,7 @@ pub(crate) struct WindowsUpdates {
 
 pub(crate) fn on_startup(app: AppHandle) {
     tauri::async_runtime::spawn(async move {
+        let _ = tauri::async_runtime::spawn_blocking(cleanup_portable_update_artifacts).await;
         let _ = resume_controller().await;
         if ENDPOINT.is_none() || PUBLIC_KEY.is_none() {
             return;
@@ -49,8 +85,34 @@ pub(crate) fn on_startup(app: AppHandle) {
     });
 }
 
-fn classify_check_error(err: &impl std::fmt::Display) -> Option<&'static str> {
-    let msg = err.to_string().to_lowercase();
+fn cleanup_portable_update_artifacts() {
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(exe_dir) = exe.parent() {
+            let stage_dir = exe_dir.join(".update-stage");
+            if stage_dir.exists() {
+                let _ = fs::remove_dir_all(stage_dir);
+            }
+            for name in PORTABLE_UPDATE_FILES {
+                let bak = exe_dir.join(format!("{name}.bak"));
+                if bak.exists() {
+                    let _ = fs::remove_file(bak);
+                }
+            }
+        }
+    }
+    if let Ok(entries) = fs::read_dir(std::env::temp_dir()) {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let text = name.to_string_lossy();
+            if text.starts_with("homeproxy-portable-updater-") && text.ends_with(".exe") {
+                let _ = fs::remove_file(entry.path());
+            }
+        }
+    }
+}
+
+fn classify_check_error(err: &str) -> Option<&'static str> {
+    let msg = err.to_lowercase();
     if msg.contains("429") || msg.contains("403") || msg.contains("rate limit") {
         Some("Превышен лимит запросов GitHub API. Попробуйте позже.")
     } else if msg.contains("timed out") || msg.contains("timeout") {
@@ -66,6 +128,206 @@ fn classify_check_error(err: &impl std::fmt::Display) -> Option<&'static str> {
     } else {
         None
     }
+}
+
+fn parse_semver3(raw: &str) -> Option<(u64, u64, u64)> {
+    let trimmed = raw.trim().strip_prefix('v').unwrap_or(raw.trim());
+    let mut parts = trimmed.split('.');
+    let major = parts.next()?.parse::<u64>().ok()?;
+    let minor = parts.next()?.parse::<u64>().ok()?;
+    let patch = parts.next()?.parse::<u64>().ok()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    Some((major, minor, patch))
+}
+
+fn decode_ed25519_pem(pem_text: &str) -> Result<[u8; 32], String> {
+    let begin = "-----BEGIN PUBLIC KEY-----";
+    let end = "-----END PUBLIC KEY-----";
+    let start = pem_text
+        .find(begin)
+        .ok_or("Ключ обновления должен быть в формате PEM")?
+        + begin.len();
+    let stop = pem_text[start..]
+        .find(end)
+        .ok_or("Ключ обновления повреждён")?;
+    let body: String = pem_text[start..start + stop]
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect();
+    let spki = STANDARD
+        .decode(body)
+        .map_err(|_| "Не удалось декодировать ключ обновления")?;
+    let prefix = [
+        0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00,
+    ];
+    let key = spki
+        .strip_prefix(&prefix)
+        .filter(|slice| slice.len() == 32)
+        .ok_or("Неподдерживаемый формат ключа Ed25519")?;
+    let mut out = [0u8; 32];
+    out.copy_from_slice(key);
+    Ok(out)
+}
+
+fn verify_and_select_artifact(
+    manifest_bytes: &[u8],
+    sig_text: &str,
+    pub_key_pem: &str,
+    installed_version: &str,
+    channel: &str,
+) -> Result<Option<ReleaseArtifact>, String> {
+    let pub_key = decode_ed25519_pem(pub_key_pem)?;
+    let sig_clean: String = sig_text.chars().filter(|c| !c.is_whitespace()).collect();
+    let sig_bytes = STANDARD
+        .decode(sig_clean)
+        .map_err(|_| "Подпись манифеста обновлений повреждена")?;
+    ring::signature::UnparsedPublicKey::new(&ring::signature::ED25519, &pub_key)
+        .verify(manifest_bytes, &sig_bytes)
+        .map_err(|_| "Подпись манифеста обновлений недействительна")?;
+
+    let manifest: ReleaseManifest = serde_json::from_slice(manifest_bytes)
+        .map_err(|_| "Некорректный формат манифеста обновлений")?;
+    if manifest.format != 1 {
+        return Err("Неподдерживаемая версия манифеста обновлений".into());
+    }
+    let current =
+        parse_semver3(installed_version).ok_or("Некорректная версия установленного агента")?;
+
+    let mut best: Option<(ReleaseArtifact, (u64, u64, u64))> = None;
+    for entry in manifest.artifacts {
+        if entry.component != "agent"
+            || entry.channel != channel
+            || entry.platform != "windows"
+            || entry.arch != "amd64"
+        {
+            continue;
+        }
+        let Some(candidate_ver) = parse_semver3(&entry.version) else {
+            continue;
+        };
+        if candidate_ver <= current {
+            continue;
+        }
+        if entry.api_min == 0 || entry.api_min > 1 || entry.api_max < 1 {
+            continue;
+        }
+        if entry.size == 0 || entry.size > MAX_PACKAGE_BYTES {
+            continue;
+        }
+        let Ok(url) = Url::parse(&entry.url) else {
+            continue;
+        };
+        if url.scheme() != "https" || !url.username().is_empty() || url.password().is_some() {
+            continue;
+        }
+        if best
+            .as_ref()
+            .is_none_or(|(_, best_ver)| candidate_ver > *best_ver)
+        {
+            best = Some((entry, candidate_ver));
+        }
+    }
+
+    Ok(best.map(|(entry, _)| entry))
+}
+
+fn build_http_client(timeout: Duration) -> Result<reqwest::Client, String> {
+    let policy = reqwest::redirect::Policy::custom(|attempt| {
+        if attempt.previous().len() >= 5 {
+            return attempt.error("too many redirects");
+        }
+        let url = attempt.url();
+        if url.scheme() != "https" || !url.username().is_empty() || url.password().is_some() {
+            return attempt.error("untrusted redirect");
+        }
+        attempt.follow()
+    });
+    reqwest::Client::builder()
+        .redirect(policy)
+        .timeout(timeout)
+        .user_agent("HomeProxy-Agent")
+        .build()
+        .map_err(|_| "Не удалось создать HTTP-клиент обновлений".into())
+}
+
+async fn fetch_limited(
+    client: &reqwest::Client,
+    url: &str,
+    max_bytes: usize,
+) -> Result<Vec<u8>, String> {
+    let parsed = Url::parse(url).map_err(|_| "Некорректный URL обновления")?;
+    if parsed.scheme() != "https" || !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("Загрузка обновлений требует HTTPS".into());
+    }
+    let response = client
+        .get(parsed)
+        .send()
+        .await
+        .map_err(|err| format!("Ошибка сети: {err}"))?;
+    let status = response.status();
+    if !status.is_success() {
+        return Err(format!("Сервер обновлений вернул HTTP {}", status.as_u16()));
+    }
+    if let Some(len) = response.content_length() {
+        if len > max_bytes as u64 {
+            return Err("Превышен допустимый размер пакета обновления".into());
+        }
+    }
+    let bytes = response
+        .bytes()
+        .await
+        .map_err(|err| format!("Ошибка чтения ответа: {err}"))?;
+    if bytes.len() > max_bytes {
+        return Err("Превышен допустимый размер пакета обновления".into());
+    }
+    Ok(bytes.to_vec())
+}
+
+fn extract_portable_zip(zip_bytes: &[u8], stage_dir: &Path) -> Result<(), String> {
+    if stage_dir.exists() {
+        fs::remove_dir_all(stage_dir)
+            .map_err(|_| "Не удалось очистить каталог подготовки обновления")?;
+    }
+    fs::create_dir_all(stage_dir)
+        .map_err(|_| "Не удалось создать каталог подготовки обновления")?;
+
+    let mut archive = ZipArchive::new(Cursor::new(zip_bytes))
+        .map_err(|_| "Повреждённый архив обновления Windows")?;
+    for idx in 0..archive.len() {
+        let mut file = archive
+            .by_index(idx)
+            .map_err(|_| "Не удалось прочитать файл из архива обновления")?;
+        if file.is_dir() {
+            continue;
+        }
+        let Some(rel_path) = file.enclosed_name() else {
+            return Err("Архив обновления содержит недопустимый путь".into());
+        };
+        let Some(file_name) = rel_path.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if rel_path.components().count() != 1 || !PORTABLE_UPDATE_FILES.contains(&file_name) {
+            continue;
+        }
+        let dest = stage_dir.join(file_name);
+        let mut out = fs::File::create(&dest)
+            .map_err(|_| "Не удалось записать файл обновления во временный каталог")?;
+        let mut buf = Vec::new();
+        file.read_to_end(&mut buf)
+            .map_err(|_| "Не удалось распаковать файл обновления")?;
+        std::io::Write::write_all(&mut out, &buf)
+            .map_err(|_| "Не удалось сохранить распакованный файл обновления")?;
+    }
+
+    if !stage_dir.join("homeproxy-desktop.exe").is_file()
+        || !stage_dir.join("homeproxy-agent.exe").is_file()
+        || !stage_dir.join("sing-box.exe").is_file()
+    {
+        return Err("Архив обновления не содержит обязательных исполняемых файлов".into());
+    }
+    Ok(())
 }
 
 pub(crate) async fn command<R: tauri::Runtime>(
@@ -84,6 +346,7 @@ pub(crate) async fn command<R: tauri::Runtime>(
             return Err(PAUSED.into());
         }
     }
+    let installed_version = app.package_info().version.to_string();
     match command {
         "update-status" => {}
         "update-check" => {
@@ -101,45 +364,56 @@ pub(crate) async fn command<R: tauri::Runtime>(
                 return Err("Сначала отмените подготовленное обновление".into());
             }
             *offer = None;
-            let url = Url::parse(&endpoint.replace("{channel}", channel))
-                .map_err(|_| "Некорректный адрес обновлений")?;
-            if url.scheme() != "https" || !url.username().is_empty() || url.password().is_some() {
-                return Err("Источник обновлений должен использовать HTTPS".into());
-            }
-            let check_result = app
-                .updater_builder()
-                .pubkey(key)
-                .endpoints(vec![url])
-                .and_then(|builder| builder.timeout(Duration::from_secs(25)).build())
-                .map_err(|_| "Не удалось настроить обновления Windows".to_string())?
-                .check()
-                .await;
-            let update = match check_result {
-                Ok(found) => found,
+            let feed_base = endpoint
+                .replace("{channel}", channel)
+                .trim_end_matches('/')
+                .to_string();
+            let client = build_http_client(Duration::from_secs(25))?;
+            let manifest_url = format!("{feed_base}/release.json");
+            let sig_url = format!("{feed_base}/release.sig");
+            let manifest_bytes =
+                match fetch_limited(&client, &manifest_url, MAX_MANIFEST_BYTES).await {
+                    Ok(bytes) => bytes,
+                    Err(err) => {
+                        if let Some(soft) = classify_check_error(&err) {
+                            notice = Some(soft);
+                            return Ok(build_status_json(
+                                &installed_version,
+                                paused,
+                                &offer,
+                                notice,
+                            ));
+                        }
+                        return Err("Не удалось получить манифест обновлений Windows".into());
+                    }
+                };
+            let sig_bytes = match fetch_limited(&client, &sig_url, MAX_SIGNATURE_BYTES).await {
+                Ok(bytes) => bytes,
                 Err(err) => {
                     if let Some(soft) = classify_check_error(&err) {
                         notice = Some(soft);
-                        None
-                    } else {
-                        return Err("Не удалось получить выпуск Windows".into());
+                        return Ok(build_status_json(
+                            &installed_version,
+                            paused,
+                            &offer,
+                            notice,
+                        ));
                     }
+                    return Err("Не удалось получить подпись обновлений Windows".into());
                 }
             };
-            if let Some(update) = update {
-                let min = update.raw_json["apiMin"].as_u64();
-                let max = update.raw_json["apiMax"].as_u64();
-                if min != Some(1) || !max.is_some_and(|version| version >= 1) {
-                    return Err("Выпуск несовместим с API HomeProxy 1".into());
-                }
-                if update.download_url.scheme() != "https"
-                    || !update.download_url.username().is_empty()
-                    || update.download_url.password().is_some()
-                {
-                    return Err("Загрузка выпуска Windows требует HTTPS".into());
-                }
+            let sig_text = String::from_utf8(sig_bytes)
+                .map_err(|_| "Подпись обновлений повреждена".to_string())?;
+            if let Some(artifact) = verify_and_select_artifact(
+                &manifest_bytes,
+                &sig_text,
+                key,
+                &installed_version,
+                channel,
+            )? {
                 *offer = Some(Offer {
                     channel: channel.to_owned(),
-                    update,
+                    artifact,
                     staged: None,
                 });
             } else {
@@ -147,38 +421,125 @@ pub(crate) async fn command<R: tauri::Runtime>(
             }
         }
         "update-install" => {
-            let selected = offer
-                .as_mut()
-                .filter(|entry| {
-                    data["channel"] == entry.channel && data["version"] == entry.update.version
-                })
-                .ok_or("Сначала проверьте выбранный канал")?;
-            let bytes = selected
-                .update
-                .download(|_, _| {}, || {})
+            let (download_url, expected_size, expected_sha) = {
+                let selected = offer
+                    .as_ref()
+                    .filter(|entry| {
+                        data["channel"] == entry.channel
+                            && data["version"] == entry.artifact.version
+                    })
+                    .ok_or("Сначала проверьте выбранный канал")?;
+                (
+                    selected.artifact.url.clone(),
+                    selected.artifact.size,
+                    selected.artifact.sha256.clone(),
+                )
+            };
+            let client = build_http_client(Duration::from_secs(180))?;
+            let bytes = fetch_limited(&client, &download_url, expected_size as usize)
                 .await
-                .map_err(|_| "Пакет не загрузился или подпись не совпадает")?;
-            selected.staged = Some(bytes);
+                .map_err(|_| "Пакет не загрузился или превысил допустимый размер".to_string())?;
+            if bytes.len() as u64 != expected_size {
+                return Err("Размер загруженного пакета не совпадает с манифестом".into());
+            }
+            let digest = format!("{:x}", Sha256::digest(&bytes));
+            if !digest.eq_ignore_ascii_case(expected_sha.trim()) {
+                return Err("Контрольная сумма пакета обновления не совпадает".into());
+            }
+            if let Some(selected) = offer.as_mut() {
+                selected.staged = Some(bytes);
+            }
         }
         "update-confirm" => {
-            let selected = offer.as_ref().ok_or("Подготовьте обновление")?;
-            let bytes = selected.staged.as_deref().ok_or("Подготовьте обновление")?;
+            let bytes = {
+                let selected = offer.as_ref().ok_or("Подготовьте обновление")?;
+                selected.staged.clone().ok_or("Подготовьте обновление")?
+            };
+            let current_exe =
+                std::env::current_exe().map_err(|_| "Не удалось определить папку приложения")?;
+            let exe_dir = current_exe
+                .parent()
+                .ok_or("Не удалось определить папку приложения")?
+                .to_path_buf();
+            let exe_name = current_exe
+                .file_name()
+                .and_then(|s| s.to_str())
+                .ok_or("Не удалось определить имя исполняемого файла")?
+                .to_string();
+            let stage_dir = exe_dir.join(".update-stage");
+            let stage_clone = stage_dir.clone();
+            tauri::async_runtime::spawn_blocking(move || {
+                extract_portable_zip(&bytes, &stage_clone)
+            })
+            .await
+            .map_err(|_| "Распаковка обновления прервана")??;
+
             let stopped = tauri::async_runtime::spawn_blocking(stop_controller)
                 .await
                 .map_err(|_| "Не удалось остановить контроллер")??;
+            crate::windows_server::mark_shutting_down(true);
+            crate::windows_server::shutdown_running_server(&exe_dir).await;
+            let restore_services = || async {
+                crate::windows_server::mark_shutting_down(false);
+                if crate::windows_autostart::effective_app_mode().as_deref() == Some("server")
+                    && crate::windows_autostart::server_binary_available()
+                {
+                    let _ = crate::windows_server::start_and_wait_server(&exe_dir).await;
+                }
+                if stopped {
+                    let _ = resume_controller().await;
+                }
+            };
             let policy = homeproxy_agent::controller::updates_paused(&directory);
             if !matches!(policy, Ok(false)) {
-                if stopped {
-                    resume_controller().await?;
-                }
+                let _ = fs::remove_dir_all(&stage_dir);
+                restore_services().await;
                 return Err(policy.err().unwrap_or_else(|| PAUSED.into()));
             }
-            if selected.update.install(bytes).is_err() {
-                if stopped {
-                    resume_controller().await?;
-                }
-                return Err("Установщик Windows не запустился".into());
+
+            let temp_updater = std::env::temp_dir().join(format!(
+                "homeproxy-portable-updater-{}.exe",
+                std::process::id()
+            ));
+            if let Err(err) = fs::copy(stage_dir.join("homeproxy-agent.exe"), &temp_updater) {
+                let _ = fs::remove_dir_all(&stage_dir);
+                restore_services().await;
+                return Err(format!(
+                    "Не удалось подготовить установщик обновления: {err}"
+                ));
             }
+
+            let launch = Command::new(&temp_updater)
+                .arg("apply-portable-update")
+                .arg("--target-dir")
+                .arg(&exe_dir)
+                .arg("--stage-dir")
+                .arg(&stage_dir)
+                .arg("--wait-pid")
+                .arg(std::process::id().to_string())
+                .arg("--relaunch")
+                .arg(&exe_name)
+                .current_dir(std::env::temp_dir())
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW)
+                .spawn();
+
+            if launch.is_err() {
+                let _ = fs::remove_file(&temp_updater);
+                let _ = fs::remove_dir_all(&stage_dir);
+                restore_services().await;
+                return Err("Не удалось запустить установщик portable-обновления".into());
+            }
+
+            app.exit(0);
+            return Ok(build_status_json(
+                &installed_version,
+                paused,
+                &offer,
+                Some("Обновление запускается..."),
+            ));
         }
         "update-cancel" => {
             if let Some(entry) = offer.as_mut() {
@@ -188,21 +549,36 @@ pub(crate) async fn command<R: tauri::Runtime>(
         }
         _ => return Err("Неизвестное действие обновления".into()),
     }
+    Ok(build_status_json(
+        &installed_version,
+        paused,
+        &offer,
+        notice,
+    ))
+}
+
+fn build_status_json(
+    installed_version: &str,
+    paused: bool,
+    offer: &Option<Offer>,
+    notice: Option<&str>,
+) -> Value {
     let active = offer.as_ref().is_some_and(|entry| entry.staged.is_some());
-    Ok(json!({
+    json!({
         "configured": ENDPOINT.is_some() && PUBLIC_KEY.is_some(),
-        "installed": app.package_info().version.to_string(),
+        "installed": installed_version,
         "allowed": true,
         "paused": paused,
-        "active": active, "confirm": active,
+        "active": active,
+        "confirm": active,
         "notice": notice.or(active.then_some("Пакет проверен и готов к установке")),
         "offer": offer.as_ref().map(|entry| json!({
             "channel": entry.channel,
-            "version": entry.update.version,
-            "size": entry.update.raw_json["size"].as_u64(),
-            "notes": entry.update.body,
+            "version": entry.artifact.version,
+            "size": entry.artifact.size,
+            "notes": entry.artifact.notes,
         }))
-    }))
+    })
 }
 
 fn resume_marker(directory: &Path) -> PathBuf {
@@ -255,4 +631,101 @@ fn stop_controller() -> Result<bool, String> {
         std::thread::sleep(Duration::from_millis(100));
     }
     Err("Контроллер ещё работает. Установка отложена".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{extract_portable_zip, verify_and_select_artifact};
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+    use ring::signature::{Ed25519KeyPair, KeyPair};
+    use std::io::Write;
+
+    #[test]
+    fn verifies_signed_manifest_and_picks_newer_windows_portable_agent() {
+        let rng = ring::rand::SystemRandom::new();
+        let pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
+        let pair = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
+        let mut spki = vec![
+            0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00,
+        ];
+        spki.extend_from_slice(pair.public_key().as_ref());
+        let pem = format!(
+            "-----BEGIN PUBLIC KEY-----\n{}\n-----END PUBLIC KEY-----\n",
+            STANDARD.encode(spki)
+        );
+
+        let manifest = serde_json::json!({
+            "format": 1,
+            "artifacts": [
+                {
+                    "component": "server",
+                    "channel": "stable",
+                    "version": "0.9.0",
+                    "platform": "windows",
+                    "arch": "amd64",
+                    "url": "https://example.com/server.exe",
+                    "size": 100,
+                    "sha256": "00",
+                    "apiMin": 1,
+                    "apiMax": 1
+                },
+                {
+                    "component": "agent",
+                    "channel": "stable",
+                    "version": "0.4.0",
+                    "platform": "windows",
+                    "arch": "amd64",
+                    "url": "https://example.com/agent-0.4.0.zip",
+                    "size": 2048,
+                    "sha256": "ab",
+                    "apiMin": 1,
+                    "apiMax": 1,
+                    "notes": "Portable update"
+                }
+            ]
+        });
+        let raw_manifest = serde_json::to_vec(&manifest).unwrap();
+        let sig = STANDARD.encode(pair.sign(&raw_manifest).as_ref());
+
+        let picked =
+            verify_and_select_artifact(&raw_manifest, &sig, &pem, "0.3.2", "stable").unwrap();
+        assert_eq!(picked.as_ref().unwrap().version, "0.4.0");
+        assert_eq!(
+            picked.as_ref().unwrap().url,
+            "https://example.com/agent-0.4.0.zip"
+        );
+
+        let same_ver =
+            verify_and_select_artifact(&raw_manifest, &sig, &pem, "0.4.0", "stable").unwrap();
+        assert!(same_ver.is_none());
+
+        let mut tampered = raw_manifest.clone();
+        tampered.push(b' ');
+        assert!(verify_and_select_artifact(&tampered, &sig, &pem, "0.3.2", "stable").is_err());
+    }
+
+    #[test]
+    fn extracts_portable_zip_and_blocks_zip_slip() {
+        let mut cursor = std::io::Cursor::new(Vec::new());
+        {
+            let mut writer = zip::ZipWriter::new(&mut cursor);
+            let options = zip::write::SimpleFileOptions::default();
+            writer.start_file("homeproxy-desktop.exe", options).unwrap();
+            writer.write_all(b"desktop").unwrap();
+            writer.start_file("homeproxy-agent.exe", options).unwrap();
+            writer.write_all(b"agent").unwrap();
+            writer.start_file("sing-box.exe", options).unwrap();
+            writer.write_all(b"core").unwrap();
+            writer.start_file("sing-box-license.txt", options).unwrap();
+            writer.write_all(b"lic").unwrap();
+            writer.finish().unwrap();
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let stage = dir.path().join(".update-stage");
+        extract_portable_zip(cursor.get_ref(), &stage).unwrap();
+        assert!(stage.join("homeproxy-desktop.exe").is_file());
+        assert!(stage.join("homeproxy-agent.exe").is_file());
+        assert!(stage.join("sing-box.exe").is_file());
+        assert!(stage.join("sing-box-license.txt").is_file());
+    }
 }

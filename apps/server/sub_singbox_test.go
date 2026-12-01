@@ -36,6 +36,12 @@ func singboxCheckConfig(t *testing.T, configBytes []byte) {
 	if err != nil {
 		t.Fatalf("sing-box check failed: %v\noutput:\n%s\nconfig:\n%s", err, string(out), string(configBytes))
 	}
+	lowerOut := strings.ToLower(string(out))
+	for _, bad := range []string{"fatal", "error", "deprecated"} {
+		if strings.Contains(lowerOut, bad) {
+			t.Fatalf("sing-box check reported %q:\n%s\nconfig:\n%s", bad, string(out), string(configBytes))
+		}
+	}
 }
 
 func extractSubToken(t *testing.T, subURL string) string {
@@ -217,6 +223,12 @@ func TestSingboxSubscriptionValidConfigAndHeaders(t *testing.T) {
 	singboxCheckConfig(t, rec.Body.Bytes())
 
 	var cfg struct {
+		Experimental struct {
+			CacheFile struct {
+				Enabled     bool `json:"enabled"`
+				StoreFakeip bool `json:"store_fakeip"`
+			} `json:"cache_file"`
+		} `json:"experimental"`
 		Inbounds  []map[string]any `json:"inbounds"`
 		Outbounds []map[string]any `json:"outbounds"`
 		DNS       struct {
@@ -232,9 +244,18 @@ func TestSingboxSubscriptionValidConfigAndHeaders(t *testing.T) {
 	if err := json.Unmarshal(rec.Body.Bytes(), &cfg); err != nil {
 		t.Fatalf("unmarshal singbox config: %v", err)
 	}
+	if !cfg.Experimental.CacheFile.Enabled || !cfg.Experimental.CacheFile.StoreFakeip {
+		t.Fatalf("expected experimental.cache_file.store_fakeip=true, got %+v", cfg.Experimental)
+	}
 	if len(cfg.Inbounds) != 1 || cfg.Inbounds[0]["type"] != "tun" ||
-		cfg.Inbounds[0]["auto_route"] != true || cfg.Inbounds[0]["strict_route"] != true || cfg.Inbounds[0]["stack"] != "system" {
+		cfg.Inbounds[0]["auto_route"] != true || cfg.Inbounds[0]["strict_route"] != true {
 		t.Fatalf("unexpected tun inbound: %#v", cfg.Inbounds)
+	}
+	if _, hasMTU := cfg.Inbounds[0]["mtu"]; hasMTU {
+		t.Fatalf("did not expect hardcoded mtu in tun inbound for iOS: %#v", cfg.Inbounds[0])
+	}
+	if _, hasStack := cfg.Inbounds[0]["stack"]; hasStack {
+		t.Fatalf("did not expect hardcoded stack in tun inbound for iOS: %#v", cfg.Inbounds[0])
 	}
 	if cfg.Route.Final != "direct" {
 		t.Fatalf("expected default route.final=direct, got %q", cfg.Route.Final)
@@ -242,21 +263,35 @@ func TestSingboxSubscriptionValidConfigAndHeaders(t *testing.T) {
 
 	tags := map[string]string{}
 	var selectorOutbounds []any
+	var selectorDefault string
 	for _, out := range cfg.Outbounds {
 		tag, _ := out["tag"].(string)
 		typ, _ := out["type"].(string)
 		tags[tag] = typ
 		if typ == "selector" {
 			selectorOutbounds, _ = out["outbounds"].([]any)
+			selectorDefault, _ = out["default"].(string)
 		}
 	}
-	for _, want := range []string{"EU-Node", "US-Node", "HomeProxy Server", "homeproxy-server-direct", "proxy", "direct", "block"} {
+	for _, want := range []string{"EU-Node", "US-Node", "HomeProxy Server", "homeproxy-server-direct", "proxy", "direct"} {
 		if _, ok := tags[want]; !ok {
 			t.Fatalf("missing outbound %q in %v", want, tags)
 		}
 	}
-	if len(selectorOutbounds) != 3 {
-		t.Fatalf("expected 3 selector outbounds (2 proxies + HomeProxy Server), got %v", selectorOutbounds)
+	if _, hasDeprecatedBlock := tags["block"]; hasDeprecatedBlock {
+		t.Fatalf("did not expect deprecated block outbound in %v", tags)
+	}
+	if len(selectorOutbounds) != 3 || selectorOutbounds[0] != "HomeProxy Server" || selectorDefault != "HomeProxy Server" {
+		t.Fatalf("expected HomeProxy Server first & default in selector outbounds, got %v (default=%q)", selectorOutbounds, selectorDefault)
+	}
+	hasReject := false
+	for _, rr := range cfg.Route.Rules {
+		if rr["action"] == "reject" {
+			hasReject = true
+		}
+	}
+	if !hasReject {
+		t.Fatalf("expected action=reject route rule for BLOCK policy, got %#v", cfg.Route.Rules)
 	}
 
 	bodyStr := rec.Body.String()

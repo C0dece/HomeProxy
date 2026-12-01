@@ -1,12 +1,12 @@
 use std::{
     io::{ErrorKind, Read},
-    net::TcpListener,
+    net::{IpAddr, TcpListener},
     path::{Path, PathBuf},
     time::{Duration, Instant},
 };
 
 use reqwest::{
-    blocking::{Client, Response},
+    blocking::{Client, RequestBuilder, Response},
     header::IF_NONE_MATCH,
     StatusCode, Url,
 };
@@ -112,6 +112,7 @@ struct Controller {
     state: Stored,
     state_path: PathBuf,
     http: Client,
+    http_local_tls: Client,
     engine: Engine,
     engine_token: String,
     online: bool,
@@ -119,6 +120,89 @@ struct Controller {
     next_sync: Instant,
     sync_delay: Duration,
     stopping: bool,
+}
+
+fn build_http_client(accept_invalid_certs: bool, strict: bool) -> Result<Client, String> {
+    let mut builder = Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(8));
+    if accept_invalid_certs {
+        builder = builder.danger_accept_invalid_certs(true);
+    }
+    #[cfg(windows)]
+    let builder = if strict {
+        let resolver = crate::bootstrap_dns::BootstrapDns::new()
+            .map_err(|_| "Не удалось подготовить защищённый DNS для STRICT")?;
+        builder.dns_resolver(std::sync::Arc::new(resolver))
+    } else {
+        builder
+    };
+    #[cfg(not(windows))]
+    let _ = strict;
+    builder
+        .build()
+        .map_err(|_| "Не удалось создать защищённое подключение".into())
+}
+
+fn is_loopback_host_name(raw: &str) -> bool {
+    let host = raw
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .to_ascii_lowercase();
+    if host == "localhost" {
+        return true;
+    }
+    host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
+}
+
+fn effective_remote_for_local_server(
+    remote: &Configuration,
+    enrollment: Option<&Enrollment>,
+) -> Configuration {
+    let Some(enrollment) = enrollment else {
+        return remote.clone();
+    };
+    let Some(enrollment_host) = enrollment.url.host_str() else {
+        return remote.clone();
+    };
+    if is_loopback_host_name(enrollment_host) && !is_loopback_host_name(&remote.home.host) {
+        let mut adjusted = remote.clone();
+        let normalized = enrollment_host
+            .trim_start_matches('[')
+            .trim_end_matches(']');
+        adjusted.home.host = if normalized == "::1" {
+            "::1".to_string()
+        } else {
+            "127.0.0.1".to_string()
+        };
+        return adjusted;
+    }
+    remote.clone()
+}
+
+fn is_local_or_private_host(url: &Url) -> bool {
+    let Some(raw) = url.host_str() else {
+        return false;
+    };
+    let host = raw
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .to_ascii_lowercase();
+    if host == "localhost" || host.ends_with(".local") {
+        return true;
+    }
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        return match ip {
+            IpAddr::V4(v4) => v4.is_loopback() || v4.is_private() || v4.is_link_local(),
+            IpAddr::V6(v6) => {
+                let first = v6.segments()[0];
+                v6.is_loopback() || (first & 0xfe00) == 0xfc00 || (first & 0xffc0) == 0xfe80
+            }
+        };
+    }
+    false
 }
 
 fn free_port(excluded: &[u16]) -> Result<u16, String> {
@@ -145,6 +229,25 @@ fn exact(value: &str, expected: &str) -> bool {
         == 0
 }
 
+fn load_stored_or_reset(state_path: &Path) -> Result<Stored, String> {
+    match secure::load(state_path) {
+        Ok(data) => match serde_json::from_slice(&data) {
+            Ok(stored) => Ok(stored),
+            Err(_) => {
+                let backup = state_path.with_extension("dpapi.foreign.bak");
+                let _ = std::fs::rename(state_path, backup);
+                Ok(Stored::default())
+            }
+        },
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(Stored::default()),
+        Err(_) => {
+            let backup = state_path.with_extension("dpapi.foreign.bak");
+            let _ = std::fs::rename(state_path, backup);
+            Ok(Stored::default())
+        }
+    }
+}
+
 pub fn serve(options: Options) -> Result<(), String> {
     if options.tun {
         windows_tun::check_elevation()?;
@@ -163,26 +266,21 @@ pub fn serve(options: Options) -> Result<(), String> {
         .map_err(|_| "Локальный контроллер уже работает или порт занят")?;
     std::fs::create_dir_all(&options.directory).map_err(|_| "Не удалось создать каталог агента")?;
     let control_path = options.directory.join("control.dpapi");
-    let key = match secure::load(&control_path) {
-        Ok(bytes) => String::from_utf8(bytes).map_err(|_| "Ключ управления повреждён")?,
-        Err(e) if e.kind() == ErrorKind::NotFound => {
+    let key = match secure::load(&control_path).and_then(|bytes| {
+        String::from_utf8(bytes).map_err(|_| std::io::Error::other("invalid utf8"))
+    }) {
+        Ok(key) => key,
+        Err(_) => {
             let key = random_token()?;
             secure::save(&control_path, key.as_bytes())
                 .map_err(|_| "Не удалось сохранить ключ управления")?;
             key
         }
-        Err(_) => return Err("Не удалось прочитать ключ управления".into()),
     };
     access.push_str("Bearer ");
     access.push_str(&key);
     let state_path = options.directory.join("state.dpapi");
-    let mut state: Stored = match secure::load(&state_path) {
-        Ok(data) => {
-            serde_json::from_slice(&data).map_err(|_| "Сохранённая конфигурация повреждена")?
-        }
-        Err(e) if e.kind() == ErrorKind::NotFound => Stored::default(),
-        Err(_) => return Err("Не удалось открыть сохранённую конфигурацию".into()),
-    };
+    let mut state: Stored = load_stored_or_reset(&state_path)?;
     if state.proxy_listen.validate().is_err() {
         state.proxy_listen = ProxyListen::default();
     }
@@ -214,27 +312,15 @@ pub fn serve(options: Options) -> Result<(), String> {
         options.tun,
         options.strict,
     )?;
-    let http = Client::builder()
-        .no_proxy()
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(Duration::from_secs(8));
-    #[cfg(windows)]
-    let http = if options.strict {
-        let resolver = crate::bootstrap_dns::BootstrapDns::new()
-            .map_err(|_| "Не удалось подготовить защищённый DNS для STRICT")?;
-        http.dns_resolver(std::sync::Arc::new(resolver))
-    } else {
-        http
-    };
-    let http = http
-        .build()
-        .map_err(|_| "Не удалось создать защищённое подключение")?;
+    let http = build_http_client(false, options.strict)?;
+    let http_local_tls = build_http_client(true, options.strict)?;
     let mut ctl = Controller {
         options,
         ports,
         state,
         state_path,
         http,
+        http_local_tls,
         engine,
         engine_token,
         online: false,
@@ -412,8 +498,10 @@ impl Controller {
                 self.engine.clear();
             }
         } else if let Some(remote) = state.remote.as_ref().filter(|_| state.enabled) {
+            let effective_remote =
+                effective_remote_for_local_server(remote, state.enrollment.as_ref());
             let mut generated = generate(
-                remote,
+                &effective_remote,
                 &state.local_groups,
                 &state.local,
                 state.profile,
@@ -466,6 +554,19 @@ impl Controller {
             .map_err(|_| "Неверный адрес сервера".into())
     }
 
+    fn send_request<F>(&self, url: &Url, build: F) -> Result<Response, reqwest::Error>
+    where
+        F: Fn(&Client) -> RequestBuilder,
+    {
+        match build(&self.http).send() {
+            Ok(resp) => Ok(resp),
+            Err(err) if url.scheme() == "https" && is_local_or_private_host(url) => {
+                build(&self.http_local_tls).send().or(Err(err))
+            }
+            Err(err) => Err(err),
+        }
+    }
+
     fn connect(&mut self, link: &str) -> Result<(), String> {
         if self.state.enrollment.is_some() {
             return Err("Сначала отключите текущую учётную запись".into());
@@ -475,11 +576,12 @@ impl Controller {
             url,
             key: random_token()?,
         };
-        let response = self
-            .http
-            .post(Self::endpoint(&enrollment, "connect")?)
-            .json(&json!({"token": token, "deviceKey": enrollment.key, "transport": "agent"}))
-            .send();
+        let connect_url = Self::endpoint(&enrollment, "connect")?;
+        let response = self.send_request(&connect_url, |client| {
+            client
+                .post(connect_url.clone())
+                .json(&json!({"token": token, "deviceKey": enrollment.key, "transport": "agent"}))
+        });
         if std::env::var_os("HOMEPROXY_DIAGNOSTIC_CORE_STDERR").is_some() {
             if let Err(error) = &response {
                 let source = std::error::Error::source(error);
@@ -494,14 +596,19 @@ impl Controller {
             Ok(response) if response.status().is_client_error() => {
                 return Err("Ссылка недействительна, просрочена или использована".into())
             }
-            _ => {
-                let retry = self
-                    .http
-                    .get(Self::endpoint(&enrollment, "config")?)
-                    .bearer_auth(&enrollment.key)
-                    .send();
+            ref other => {
+                let config_url = Self::endpoint(&enrollment, "config")?;
+                let retry = self.send_request(&config_url, |client| {
+                    client.get(config_url.clone()).bearer_auth(&enrollment.key)
+                });
                 if !retry.is_ok_and(|r| r.status().is_success()) {
-                    return Err("Сервер подключения недоступен".into());
+                    let is_timeout = matches!(other, Err(err) if err.is_timeout());
+                    return Err(if is_timeout {
+                        "Сервер не ответил вовремя (проверьте адрес и доступность сервера)"
+                    } else {
+                        "Сервер подключения недоступен (проверьте, что сервер запущен и адрес доступен)"
+                    }
+                    .into());
                 }
             }
         }
@@ -531,23 +638,26 @@ impl Controller {
         let Some(e) = self.state.enrollment.clone() else {
             return Ok(());
         };
-        let mut request = self
-            .http
-            .get(Self::endpoint(&e, "config")?)
-            .bearer_auth(&e.key)
-            .header(
-                "X-HomeProxy-Version",
-                option_env!("HOMEPROXY_RELEASE_VERSION").unwrap_or(env!("CARGO_PKG_VERSION")),
-            );
-        if let Some(current) = &self.state.remote {
-            request = request.header(
-                IF_NONE_MATCH,
-                format!("\"{}-{}\"", current.device_id, current.revision),
-            );
-        }
+        let config_url = Self::endpoint(&e, "config")?;
+        let app_version =
+            option_env!("HOMEPROXY_RELEASE_VERSION").unwrap_or(env!("CARGO_PKG_VERSION"));
+        let etag = self
+            .state
+            .remote
+            .as_ref()
+            .map(|current| format!("\"{}-{}\"", current.device_id, current.revision));
         self.online = false;
-        let response = request
-            .send()
+        let response = self
+            .send_request(&config_url, |client| {
+                let mut req = client
+                    .get(config_url.clone())
+                    .bearer_auth(&e.key)
+                    .header("X-HomeProxy-Version", app_version);
+                if let Some(tag) = &etag {
+                    req = req.header(IF_NONE_MATCH, tag.as_str());
+                }
+                req
+            })
             .map_err(|_| "Сервер недоступен. Используется сохранённая конфигурация")?;
         self.online = matches!(response.status(), StatusCode::OK | StatusCode::NOT_MODIFIED);
         match response.status() {
@@ -615,12 +725,13 @@ impl Controller {
             .filter(|&rev| rev > self.state.previous_ack)
         {
             if !self.state.enabled || self.engine.alive() {
-                let result = self
-                    .http
-                    .post(Self::endpoint(&e, "ack")?)
-                    .bearer_auth(&e.key)
-                    .json(&json!({"revision": revision}))
-                    .send();
+                let ack_url = Self::endpoint(&e, "ack")?;
+                let result = self.send_request(&ack_url, |client| {
+                    client
+                        .post(ack_url.clone())
+                        .bearer_auth(&e.key)
+                        .json(&json!({"revision": revision}))
+                });
                 if !result.is_ok_and(|r| r.status().is_success()) {
                     return Err("Сервер не подтвердил получение версии".into());
                 }
@@ -631,12 +742,11 @@ impl Controller {
             }
         }
         while let Some(rule) = self.state.queue.first().cloned() {
+            let push_url = Self::endpoint(&e, "personal-rules")?;
             let response = self
-                .http
-                .put(Self::endpoint(&e, "personal-rules")?)
-                .bearer_auth(&e.key)
-                .json(&rule)
-                .send()
+                .send_request(&push_url, |client| {
+                    client.put(push_url.clone()).bearer_auth(&e.key).json(&rule)
+                })
                 .map_err(|_| "Изменение сохранено для отправки")?;
             if response.status() == StatusCode::CONFLICT {
                 return Err(
@@ -654,11 +764,11 @@ impl Controller {
             self.sync_delay = Duration::from_secs(1);
         }
         while let Some(rule_id) = self.state.delete_queue.first().cloned() {
+            let delete_url = Self::endpoint(&e, &format!("personal-rules/{rule_id}"))?;
             let response = self
-                .http
-                .delete(Self::endpoint(&e, &format!("personal-rules/{rule_id}"))?)
-                .bearer_auth(&e.key)
-                .send()
+                .send_request(&delete_url, |client| {
+                    client.delete(delete_url.clone()).bearer_auth(&e.key)
+                })
                 .map_err(|_| "Удаление правила сохранено для отправки")?;
             if !response.status().is_success() && response.status() != StatusCode::NOT_FOUND {
                 return Err("Сервер не принял удаление персонального правила".into());
@@ -697,6 +807,8 @@ impl Controller {
         };
         json!({
             "linked": self.state.enrollment.is_some(),
+            "serverUrl": self.state.enrollment.as_ref().map(|e| e.url.as_str()),
+            "deviceId": remote.map(|r| &r.device_id),
             "online": self.online,
             "enabled": self.state.enabled,
             "tun": self.options.tun,
@@ -868,12 +980,14 @@ impl Controller {
                     serde_json::from_value(data.clone()).map_err(|_| "Неверная группа ресурсов")?;
                 group.validate()?;
                 group.locked = false;
+                let shared_url = Self::endpoint(&e, "shared-groups")?;
                 let response = self
-                    .http
-                    .put(Self::endpoint(&e, "shared-groups")?)
-                    .bearer_auth(&e.key)
-                    .json(&group)
-                    .send()
+                    .send_request(&shared_url, |client| {
+                        client
+                            .put(shared_url.clone())
+                            .bearer_auth(&e.key)
+                            .json(&group)
+                    })
                     .map_err(|_| "Сервер недоступен. Общие ресурсы сейчас нельзя изменить")?;
                 if response.status() == StatusCode::FORBIDDEN {
                     return Err("Нет прав на изменение общих ресурсов".into());
@@ -898,11 +1012,11 @@ impl Controller {
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .ok_or("Укажите идентификатор группы")?;
+                let delete_url = Self::endpoint(&e, &format!("shared-groups/{id}"))?;
                 let response = self
-                    .http
-                    .delete(Self::endpoint(&e, &format!("shared-groups/{id}"))?)
-                    .bearer_auth(&e.key)
-                    .send()
+                    .send_request(&delete_url, |client| {
+                        client.delete(delete_url.clone()).bearer_auth(&e.key)
+                    })
                     .map_err(|_| "Сервер недоступен. Общие ресурсы сейчас нельзя изменить")?;
                 if response.status() == StatusCode::FORBIDDEN {
                     return Err("Нет прав на изменение общих ресурсов".into());
@@ -1249,5 +1363,98 @@ mod link_tests {
             false
         )
         .is_err());
+    }
+
+    #[test]
+    fn backs_up_foreign_or_corrupt_state_and_resets_default() {
+        let dir = tempfile::tempdir().unwrap();
+        let state_path = dir.path().join("state.dpapi");
+        std::fs::write(&state_path, b"foreign-dpapi-payload").unwrap();
+
+        let loaded = super::load_stored_or_reset(&state_path).unwrap();
+        assert!(loaded.enrollment.is_none());
+        assert!(!state_path.exists());
+        assert!(dir.path().join("state.dpapi.foreign.bak").exists());
+    }
+
+    #[test]
+    fn detects_local_and_private_hosts_only() {
+        let local_urls = [
+            "https://localhost:8443/api/v1/connect",
+            "https://home.local:8443/api/v1/connect",
+            "https://127.0.0.1:8443/api/v1/connect",
+            "https://192.168.1.10:8443/api/v1/connect",
+            "https://10.0.0.5:8443/api/v1/connect",
+            "https://172.16.10.2:8443/api/v1/connect",
+            "https://[::1]:8443/api/v1/connect",
+            "https://[fd00::1]:8443/api/v1/connect",
+        ];
+        for raw in local_urls {
+            let parsed = reqwest::Url::parse(raw).unwrap();
+            assert!(
+                super::is_local_or_private_host(&parsed),
+                "expected local/private for {raw}"
+            );
+        }
+
+        let public_urls = [
+            "https://vpn.example.com:8443/api/v1/connect",
+            "https://8.8.8.8:8443/api/v1/connect",
+            "https://1.1.1.1/api/v1/connect",
+        ];
+        for raw in public_urls {
+            let parsed = reqwest::Url::parse(raw).unwrap();
+            assert!(
+                !super::is_local_or_private_host(&parsed),
+                "expected public for {raw}"
+            );
+        }
+    }
+
+    #[test]
+    fn overrides_home_host_to_loopback_for_local_enrollment() {
+        use crate::policy::{Configuration, ServerEndpoint};
+
+        let base_remote = Configuration {
+            client_updates_paused: false,
+            can_edit_global: true,
+            api: 1,
+            device_id: "dev-1".into(),
+            revision: 1,
+            rules: vec![],
+            groups: vec![],
+            home: ServerEndpoint {
+                host: "home.example.com".into(),
+                port: 8444,
+                id: "id-1".into(),
+                direct_id: "dir-1".into(),
+                server_name: "www.cloudflare.com".into(),
+                public_key: "pub".into(),
+                short_id: "01234567".into(),
+            },
+            proxies: vec![],
+            probe_url: "https://www.gstatic.com/generate_204".into(),
+        };
+
+        let local_v4 = super::Enrollment {
+            url: reqwest::Url::parse("https://127.0.0.1:8443/").unwrap(),
+            key: "k".into(),
+        };
+        let adjusted_v4 = super::effective_remote_for_local_server(&base_remote, Some(&local_v4));
+        assert_eq!(adjusted_v4.home.host, "127.0.0.1");
+
+        let local_v6 = super::Enrollment {
+            url: reqwest::Url::parse("https://[::1]:8443/").unwrap(),
+            key: "k".into(),
+        };
+        let adjusted_v6 = super::effective_remote_for_local_server(&base_remote, Some(&local_v6));
+        assert_eq!(adjusted_v6.home.host, "::1");
+
+        let remote_env = super::Enrollment {
+            url: reqwest::Url::parse("https://proxy.example.com:8443/").unwrap(),
+            key: "k".into(),
+        };
+        let untouched = super::effective_remote_for_local_server(&base_remote, Some(&remote_env));
+        assert_eq!(untouched.home.host, "home.example.com");
     }
 }

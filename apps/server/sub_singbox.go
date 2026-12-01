@@ -19,7 +19,6 @@ const (
 	singboxHomeServerTag   = "HomeProxy Server"
 	singboxServerDirectTag = "homeproxy-server-direct"
 	singboxDirectTag       = "direct"
-	singboxBlockTag        = "block"
 )
 
 type effectiveSubRule struct {
@@ -136,13 +135,23 @@ func (s *server) buildSingboxConfig(primaryID, directID string, proxies []proxyI
 	usedTags := map[string]bool{
 		singboxSelectorTag:     true,
 		singboxDirectTag:       true,
-		singboxBlockTag:        true,
 		singboxHomeServerTag:   true,
 		singboxServerDirectTag: true,
 	}
 
-	outbounds := make([]obj, 0, len(proxies)+5)
+	outbounds := make([]obj, 0, len(proxies)+4)
 	selectorOutbounds := make([]string, 0, len(proxies)+1)
+
+	tHost, tPort := s.effectiveTunnelEndpoint()
+	hasHomeServer := tHost != "" && tPort > 0 && s.cfg.ServerName != "" && s.key != nil
+	var pubKey string
+	if hasHomeServer {
+		pubKey = base64.RawURLEncoding.EncodeToString(s.key.PublicKey().Bytes())
+		outbounds = append(outbounds, singboxVlessRealityOutbound(
+			singboxHomeServerTag, tHost, tPort, primaryID, s.cfg.ServerName, pubKey, s.shortID,
+		))
+		selectorOutbounds = append(selectorOutbounds, singboxHomeServerTag)
+	}
 
 	for i, p := range proxies {
 		tag := uniqueSingboxTag(usedTags, p.Name, fmt.Sprintf("proxy-%d", i+1))
@@ -164,16 +173,6 @@ func (s *server) buildSingboxConfig(primaryID, directID string, proxies []proxyI
 		}
 		outbounds = append(outbounds, out)
 		selectorOutbounds = append(selectorOutbounds, tag)
-	}
-
-	hasHomeServer := s.cfg.TunnelHost != "" && s.cfg.TunnelPort > 0 && s.cfg.ServerName != "" && s.key != nil
-	var pubKey string
-	if hasHomeServer {
-		pubKey = base64.RawURLEncoding.EncodeToString(s.key.PublicKey().Bytes())
-		outbounds = append(outbounds, singboxVlessRealityOutbound(
-			singboxHomeServerTag, s.cfg.TunnelHost, s.cfg.TunnelPort, primaryID, s.cfg.ServerName, pubKey, s.shortID,
-		))
-		selectorOutbounds = append(selectorOutbounds, singboxHomeServerTag)
 	}
 	if len(selectorOutbounds) == 0 {
 		selectorOutbounds = append(selectorOutbounds, singboxDirectTag)
@@ -206,7 +205,7 @@ func (s *server) buildSingboxConfig(primaryID, directID string, proxies []proxyI
 
 	if needServerDirect && hasHomeServer {
 		outbounds = append(outbounds, singboxVlessRealityOutbound(
-			singboxServerDirectTag, s.cfg.TunnelHost, s.cfg.TunnelPort, directID, s.cfg.ServerName, pubKey, s.shortID,
+			singboxServerDirectTag, tHost, tPort, directID, s.cfg.ServerName, pubKey, s.shortID,
 		))
 	}
 
@@ -218,13 +217,18 @@ func (s *server) buildSingboxConfig(primaryID, directID string, proxies []proxyI
 			"default":   selectorOutbounds[0],
 		},
 		obj{"type": "direct", "tag": singboxDirectTag},
-		obj{"type": "block", "tag": singboxBlockTag},
 	)
 
 	return obj{
 		"log": obj{
 			"level":     "warn",
 			"timestamp": true,
+		},
+		"experimental": obj{
+			"cache_file": obj{
+				"enabled":      true,
+				"store_fakeip": true,
+			},
 		},
 		"dns": obj{
 			"servers": []obj{
@@ -268,10 +272,8 @@ func (s *server) buildSingboxConfig(primaryID, directID string, proxies []proxyI
 					"172.19.0.1/30",
 					"fdfe:dcba:9876::1/126",
 				},
-				"mtu":          9000,
 				"auto_route":   true,
 				"strict_route": true,
-				"stack":        "system",
 			},
 		},
 		"outbounds": outbounds,
@@ -426,8 +428,7 @@ func buildSingboxRouteRule(kind, action string, patterns []string, hasHomeServer
 			item["outbound"] = singboxDirectTag
 		}
 	case "BLOCK":
-		item["action"] = "route"
-		item["outbound"] = singboxBlockTag
+		item["action"] = "reject"
 	default:
 		return nil, false
 	}

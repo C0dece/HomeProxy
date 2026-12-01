@@ -156,7 +156,7 @@ code, .mono {
 .success { color: #6EE7B7; }
 .warning { color: #FCD34D; }
 .label { color: var(--muted); font-size: .82rem; }
-.stack { display: grid; gap: var(--space-md); }
+.stack { display: grid; gap: var(--space-md); align-content: start; }
 .flex { display: flex; align-items: center; gap: var(--space-sm); flex-wrap: wrap; }
 .between { display: flex; align-items: center; justify-content: space-between; gap: var(--space-md); flex-wrap: wrap; }
 
@@ -175,7 +175,7 @@ th, td { padding: 11px 10px; border-bottom: 1px solid rgba(255, 255, 255, 0.06);
 th { font-size: .72rem; letter-spacing: .03em; color: var(--muted); font-weight: 600; text-transform: uppercase; }
 td { overflow-wrap: anywhere; }
 tr:last-child td { border-bottom: 0; }
-.empty { padding: 20px 0 8px; color: var(--muted); font-size: .84rem; }
+.empty { padding: 14px 0 6px; color: var(--muted); font-size: .84rem; }
 
 .badge {
   display: inline-flex;

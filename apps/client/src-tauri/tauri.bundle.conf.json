@@ -2,7 +2,12 @@
   "bundle": {
     "active": true,
     "targets": ["nsis"],
-    "externalBin": ["binaries/homeproxy-agent", "binaries/sing-box"],
+    "externalBin": [
+      "binaries/homeproxy-agent",
+      "binaries/homeproxy-server",
+      "binaries/homeproxy-verify-release",
+      "binaries/sing-box"
+    ],
     "resources": ["binaries/sing-box-license.txt"],
     "windows": { "allowDowngrades": false }
   }

@@ -12,7 +12,102 @@ mod windows_autostart;
 #[cfg(windows)]
 mod windows_mode;
 #[cfg(windows)]
+mod windows_server;
+#[cfg(windows)]
 mod windows_updates;
+
+#[cfg(all(not(target_os = "android"), not(windows)))]
+mod server_stubs {
+    use serde_json::Value;
+
+    const UNSUPPORTED: &str = "Режим сервера в приложении доступен только на Windows";
+
+    #[tauri::command]
+    pub async fn ensure_server_started() -> Result<Value, String> {
+        Err(UNSUPPORTED.into())
+    }
+    #[tauri::command]
+    pub async fn server_health() -> Result<Value, String> {
+        Err(UNSUPPORTED.into())
+    }
+    #[tauri::command]
+    pub async fn server_api(
+        _token: String,
+        _path: String,
+        _method: String,
+        _body: Option<Value>,
+    ) -> Result<Value, String> {
+        Err(UNSUPPORTED.into())
+    }
+    #[tauri::command]
+    pub async fn server_gui_settings_get() -> Result<Value, String> {
+        Err(UNSUPPORTED.into())
+    }
+    #[tauri::command]
+    pub async fn server_gui_settings_set(_data: Value) -> Result<Value, String> {
+        Err(UNSUPPORTED.into())
+    }
+    #[tauri::command]
+    pub async fn server_restart() -> Result<Value, String> {
+        Err(UNSUPPORTED.into())
+    }
+    #[tauri::command]
+    pub async fn server_stop() -> Result<(), String> {
+        Err(UNSUPPORTED.into())
+    }
+    #[tauri::command]
+    pub async fn open_server_folder() -> Result<(), String> {
+        Err(UNSUPPORTED.into())
+    }
+    #[tauri::command]
+    pub async fn link_local_agent(_force: bool) -> Result<Value, String> {
+        Err(UNSUPPORTED.into())
+    }
+    #[tauri::command]
+    pub async fn pick_folder() -> Result<Option<String>, String> {
+        Err(UNSUPPORTED.into())
+    }
+    #[tauri::command]
+    pub async fn pick_backup_file() -> Result<Option<String>, String> {
+        Err(UNSUPPORTED.into())
+    }
+    #[tauri::command]
+    pub async fn save_backup_file(_default_name: String) -> Result<Option<String>, String> {
+        Err(UNSUPPORTED.into())
+    }
+    #[tauri::command]
+    pub async fn export_server_bundle(_dest_path: String) -> Result<Value, String> {
+        Err(UNSUPPORTED.into())
+    }
+    #[tauri::command]
+    pub async fn restore_server_bundle(_bundle_path: String) -> Result<Value, String> {
+        Err(UNSUPPORTED.into())
+    }
+    #[tauri::command]
+    pub async fn server_firewall_status() -> Result<Value, String> {
+        Err(UNSUPPORTED.into())
+    }
+    #[tauri::command]
+    pub async fn server_firewall_allow() -> Result<bool, String> {
+        Err(UNSUPPORTED.into())
+    }
+}
+
+#[cfg(windows)]
+fn desktop_settings_payload(stored: &windows_autostart::DesktopSettings) -> Value {
+    json!({
+        "appMode": windows_autostart::effective_app_mode(),
+        "autostart": windows_autostart::is_autostart_enabled(),
+        "autoConnect": stored.auto_connect,
+        "startMinimized": stored.start_minimized,
+        "serverAutoRestart": stored.server_auto_restart,
+        "tunTaskInstalled": windows_mode::tun_task_installed(),
+        "serverBinaryAvailable": windows_autostart::server_binary_available(),
+        "appDir": windows_autostart::exe_dir()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_default(),
+    })
+}
 
 #[cfg(not(target_os = "android"))]
 #[tauri::command]
@@ -45,11 +140,7 @@ async fn agent_command(
     if command == "desktop-settings-get" {
         return tauri::async_runtime::spawn_blocking(|| {
             let stored = windows_autostart::load_settings();
-            Ok(json!({
-                "autostart": windows_autostart::is_autostart_enabled(),
-                "autoConnect": stored.auto_connect,
-                "tunTaskInstalled": windows_mode::tun_task_installed(),
-            }))
+            Ok(desktop_settings_payload(&stored))
         })
         .await
         .map_err(|_| "Чтение настроек прервано")?;
@@ -61,15 +152,30 @@ async fn agent_command(
                 windows_autostart::set_autostart(autostart)?;
             }
             let mut stored = windows_autostart::load_settings();
+            let mut changed = false;
+            if let Some(mode) = data["appMode"].as_str() {
+                if mode != "agent" && mode != "server" {
+                    return Err("Неверный режим приложения".into());
+                }
+                stored.app_mode = Some(mode.to_string());
+                changed = true;
+            }
             if let Some(auto_connect) = data["autoConnect"].as_bool() {
                 stored.auto_connect = auto_connect;
+                changed = true;
+            }
+            if let Some(start_minimized) = data["startMinimized"].as_bool() {
+                stored.start_minimized = start_minimized;
+                changed = true;
+            }
+            if let Some(server_auto_restart) = data["serverAutoRestart"].as_bool() {
+                stored.server_auto_restart = server_auto_restart;
+                changed = true;
+            }
+            if changed {
                 windows_autostart::save_settings(&stored)?;
             }
-            Ok(json!({
-                "autostart": windows_autostart::is_autostart_enabled(),
-                "autoConnect": stored.auto_connect,
-                "tunTaskInstalled": windows_mode::tun_task_installed(),
-            }))
+            Ok(desktop_settings_payload(&stored))
         })
         .await
         .map_err(|_| "Сохранение настроек прервано")?;
@@ -108,6 +214,14 @@ fn start_local_agent() -> Result<(), String> {
     let dir = default_dir()?;
     if control(&dir, CONTROL_PORT, "status", &Value::Null).is_ok() {
         return Ok(());
+    }
+    let control_addr = std::net::SocketAddr::from(([127, 0, 0, 1], CONTROL_PORT));
+    if std::net::TcpStream::connect_timeout(&control_addr, std::time::Duration::from_millis(150))
+        .is_ok()
+    {
+        return Err(format!(
+            "Порт {CONTROL_PORT} уже занят другим процессом (возможно, запущен старый homeproxy-agent.exe из другой папки). Завершите его и повторите запуск."
+        ));
     }
     let binary = agent_binary()?;
     let mut process = std::process::Command::new(binary);
@@ -167,6 +281,8 @@ fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
     let mode_off = MenuItemBuilder::with_id("mode_off", "Выкл").build(app)?;
     let mode_rules = MenuItemBuilder::with_id("mode_rules", "Авто").build(app)?;
     let mode_all = MenuItemBuilder::with_id("mode_all", "Весь трафик").build(app)?;
+    let restart_server =
+        MenuItemBuilder::with_id("restart_server", "Перезапустить сервер").build(app)?;
     let quit = MenuItemBuilder::with_id("quit", "Выход").build(app)?;
     let menu = MenuBuilder::new(app)
         .items(&[
@@ -176,20 +292,69 @@ fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
             &mode_rules,
             &mode_all,
             &PredefinedMenuItem::separator(app)?,
+            &restart_server,
             &quit,
         ])
         .build()?;
 
     let mut builder = TrayIconBuilder::new()
         .menu(&menu)
-        .tooltip("HomeProxy Agent")
+        .tooltip("HomeProxy")
         .show_menu_on_left_click(false)
         .on_menu_event(|app, event| match event.id().as_ref() {
             "open" => show_main_window(app),
             "mode_off" => tray_quick_mode(app, "off"),
             "mode_rules" => tray_quick_mode(app, "rules"),
             "mode_all" => tray_quick_mode(app, "all"),
-            "quit" => app.exit(0),
+            "restart_server" => {
+                #[cfg(windows)]
+                {
+                    let handle = app.clone();
+                    tauri::async_runtime::spawn(async move {
+                        if windows_autostart::effective_app_mode().as_deref() == Some("server")
+                            && windows_autostart::server_binary_available()
+                        {
+                            if let Ok(dir) = windows_autostart::exe_dir() {
+                                windows_server::shutdown_running_server(&dir).await;
+                                let _ = windows_server::start_and_wait_server(&dir).await;
+                            }
+                        }
+                        show_main_window(&handle);
+                    });
+                }
+            }
+            "quit" => {
+                #[cfg(windows)]
+                {
+                    windows_server::mark_shutting_down(true);
+                    let handle = app.clone();
+                    tauri::async_runtime::spawn(async move {
+                        let _ = tauri::async_runtime::spawn_blocking(|| {
+                            if let Ok(data_dir) = default_dir() {
+                                let _ = control(&data_dir, CONTROL_PORT, "shutdown", &Value::Null);
+                            }
+                        })
+                        .await;
+                        if let Ok(dir) = windows_autostart::exe_dir() {
+                            windows_server::shutdown_running_server(&dir).await;
+                        }
+                        handle.exit(0);
+                    });
+                }
+                #[cfg(not(windows))]
+                {
+                    let handle = app.clone();
+                    tauri::async_runtime::spawn(async move {
+                        let _ = tauri::async_runtime::spawn_blocking(|| {
+                            if let Ok(data_dir) = default_dir() {
+                                let _ = control(&data_dir, CONTROL_PORT, "shutdown", &Value::Null);
+                            }
+                        })
+                        .await;
+                        handle.exit(0);
+                    });
+                }
+            }
             _ => {}
         })
         .on_tray_icon_event(|tray, event| {
@@ -209,8 +374,77 @@ fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
     Ok(())
 }
 
+#[cfg(windows)]
+struct SingleInstanceGuard {
+    mutex: windows_sys::Win32::Foundation::HANDLE,
+    show_event: windows_sys::Win32::Foundation::HANDLE,
+}
+
+#[cfg(windows)]
+impl Drop for SingleInstanceGuard {
+    fn drop(&mut self) {
+        unsafe {
+            windows_sys::Win32::Foundation::CloseHandle(self.show_event);
+            windows_sys::Win32::Foundation::CloseHandle(self.mutex);
+        }
+    }
+}
+
+#[cfg(windows)]
+fn acquire_single_instance(mutex_name: &str, event_name: &str) -> Option<SingleInstanceGuard> {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    use std::ptr::null;
+    use windows_sys::Win32::{
+        Foundation::{CloseHandle, ERROR_ALREADY_EXISTS},
+        System::Threading::{CreateEventW, CreateMutexW, OpenEventW, SetEvent, EVENT_MODIFY_STATE},
+    };
+
+    let wide = |s: &str| -> Vec<u16> { OsStr::new(s).encode_wide().chain(Some(0)).collect() };
+    let mutex_w = wide(mutex_name);
+    let event_w = wide(event_name);
+
+    let mutex = unsafe { CreateMutexW(null(), 0, mutex_w.as_ptr()) };
+    if mutex.is_null() {
+        return None;
+    }
+    let already_exists =
+        std::io::Error::last_os_error().raw_os_error() == Some(ERROR_ALREADY_EXISTS as i32);
+    if already_exists {
+        let ev = unsafe { OpenEventW(EVENT_MODIFY_STATE, 0, event_w.as_ptr()) };
+        if !ev.is_null() {
+            unsafe {
+                SetEvent(ev);
+                CloseHandle(ev);
+            }
+        }
+        unsafe { CloseHandle(mutex) };
+        return None;
+    }
+    let show_event = unsafe { CreateEventW(null(), 0, 0, event_w.as_ptr()) };
+    Some(SingleInstanceGuard { mutex, show_event })
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    #[cfg(windows)]
+    let single_instance = match acquire_single_instance(
+        "Local\\HomeProxyAgentGuiSingleInstance",
+        "Local\\HomeProxyAgentGuiShowWindow",
+    ) {
+        Some(guard) => guard,
+        None => return,
+    };
+    #[cfg(windows)]
+    let show_event_raw = single_instance.show_event as usize;
+    #[cfg(windows)]
+    if std::env::var_os("WEBVIEW2_USER_DATA_FOLDER").is_none() {
+        if let Ok(dir) = default_dir() {
+            let webview_dir = dir.join("webview2");
+            let _ = std::fs::create_dir_all(&webview_dir);
+            std::env::set_var("WEBVIEW2_USER_DATA_FOLDER", webview_dir);
+        }
+    }
     let builder = tauri::Builder::default();
     #[cfg(not(target_os = "android"))]
     let builder = builder.on_window_event(|window, event| {
@@ -221,37 +455,76 @@ pub fn run() {
     });
     #[cfg(windows)]
     let builder = builder
-        .plugin(tauri_plugin_updater::Builder::new().build())
         .manage(windows_updates::WindowsUpdates::default())
-        .setup(|app| {
+        .setup(move |app| {
             setup_tray(app)?;
-            if std::env::args().any(|arg| arg == "--minimized") {
+            if let Some(icon) = app.default_window_icon() {
+                if let Some(window) = app.get_webview_window("main") {
+                    let _ = window.set_icon(icon.clone());
+                }
+            }
+            if show_event_raw != 0 {
+                let handle = app.handle().clone();
+                std::thread::spawn(move || {
+                    use windows_sys::Win32::{
+                        Foundation::{HANDLE, WAIT_OBJECT_0},
+                        System::Threading::{WaitForSingleObject, INFINITE},
+                    };
+                    let ev = show_event_raw as HANDLE;
+                    loop {
+                        let res = unsafe { WaitForSingleObject(ev, INFINITE) };
+                        if res != WAIT_OBJECT_0 {
+                            break;
+                        }
+                        show_main_window(&handle);
+                    }
+                });
+            }
+            let minimized_arg = std::env::args().any(|arg| arg == "--minimized");
+            let settings = windows_autostart::load_settings();
+            if minimized_arg || settings.start_minimized {
                 if let Some(window) = app.get_webview_window("main") {
                     let _ = window.hide();
                 }
             }
+            windows_server::start_watchdog();
             let handle = app.handle().clone();
-            if windows_autostart::load_settings().auto_connect {
-                tauri::async_runtime::spawn_blocking(move || {
-                    if start_local_agent().is_ok() {
-                        if let Ok(dir) = default_dir() {
-                            if let Ok(status) = control(&dir, CONTROL_PORT, "status", &Value::Null)
-                            {
-                                if status["linked"] == true && status["enabled"] == false {
-                                    if let Ok(updated) = control(
-                                        &dir,
-                                        CONTROL_PORT,
-                                        "enable",
-                                        &json!({"enabled": true}),
-                                    ) {
-                                        let _ = handle.emit("agent-updated", updated);
+            tauri::async_runtime::spawn(async move {
+                let mode = windows_autostart::effective_app_mode();
+                let current_settings = windows_autostart::load_settings();
+                if mode.as_deref() == Some("server") && windows_autostart::server_binary_available()
+                {
+                    if let Ok(res) = windows_server::link_local_agent_inner(false).await {
+                        let status = &res["agentStatus"];
+                        if !status.is_null() {
+                            let _ = handle.emit("agent-updated", status.clone());
+                        }
+                    }
+                }
+                if current_settings.auto_connect {
+                    let _ = tauri::async_runtime::spawn_blocking(move || {
+                        if start_local_agent().is_ok() {
+                            if let Ok(dir) = default_dir() {
+                                if let Ok(status) =
+                                    control(&dir, CONTROL_PORT, "status", &Value::Null)
+                                {
+                                    if status["linked"] == true && status["enabled"] == false {
+                                        if let Ok(updated) = control(
+                                            &dir,
+                                            CONTROL_PORT,
+                                            "enable",
+                                            &json!({"enabled": true}),
+                                        ) {
+                                            let _ = handle.emit("agent-updated", updated);
+                                        }
                                     }
                                 }
                             }
                         }
-                    }
-                });
-            }
+                    })
+                    .await;
+                }
+            });
             windows_updates::on_startup(app.handle().clone());
             Ok(())
         });
@@ -262,8 +535,48 @@ pub fn run() {
             mobile::agent_command,
             mobile::start_agent
         ]);
-    #[cfg(not(target_os = "android"))]
-    let builder = builder.invoke_handler(tauri::generate_handler![agent_command, start_agent]);
+    #[cfg(windows)]
+    let builder = builder.invoke_handler(tauri::generate_handler![
+        agent_command,
+        start_agent,
+        windows_server::ensure_server_started,
+        windows_server::server_health,
+        windows_server::server_api,
+        windows_server::server_gui_settings_get,
+        windows_server::server_gui_settings_set,
+        windows_server::server_restart,
+        windows_server::server_stop,
+        windows_server::open_server_folder,
+        windows_server::link_local_agent,
+        windows_server::pick_folder,
+        windows_server::pick_backup_file,
+        windows_server::save_backup_file,
+        windows_server::export_server_bundle,
+        windows_server::restore_server_bundle,
+        windows_server::server_firewall_status,
+        windows_server::server_firewall_allow
+    ]);
+    #[cfg(all(not(target_os = "android"), not(windows)))]
+    let builder = builder.invoke_handler(tauri::generate_handler![
+        agent_command,
+        start_agent,
+        server_stubs::ensure_server_started,
+        server_stubs::server_health,
+        server_stubs::server_api,
+        server_stubs::server_gui_settings_get,
+        server_stubs::server_gui_settings_set,
+        server_stubs::server_restart,
+        server_stubs::server_stop,
+        server_stubs::open_server_folder,
+        server_stubs::link_local_agent,
+        server_stubs::pick_folder,
+        server_stubs::pick_backup_file,
+        server_stubs::save_backup_file,
+        server_stubs::export_server_bundle,
+        server_stubs::restore_server_bundle,
+        server_stubs::server_firewall_status,
+        server_stubs::server_firewall_allow
+    ]);
     builder
         .run(tauri::generate_context!())
         .expect("HomeProxy startup failed");

@@ -1,7 +1,8 @@
 <script lang="ts">
   import {
     ChevronDown, ChevronRight, CirclePower, Copy, Download, Eye, EyeOff,
-    Globe, HardDrive, Layers, Monitor, Plus, RefreshCw, Settings, Shield, X
+    Globe, HardDrive, KeyRound, Layers, LayoutDashboard, Monitor, Plus,
+    RefreshCw, Router, Server, Settings, Shield, X
   } from 'lucide-svelte'
   import { invoke } from '@tauri-apps/api/core'
   import { listen } from '@tauri-apps/api/event'
@@ -12,11 +13,23 @@
     Action, AutoBaseRoute, ConfigMode, CustomProxy, CustomProxyProtocol,
     Profile, RoutingMode, Rule, RuleKind, ServiceGroup, ServiceGroupEntry
   } from '../../../packages/shared/models'
+  import AdminApp from '../../admin/src/App.svelte'
+  import { linkLocalAgent, openServerFolder, restartDesktopServer, stopDesktopServer } from '../../admin/src/api'
+  import type { State as AdminState } from '../../admin/src/api'
 
   type Candidate = { tag: string; name: string; available: boolean; latencyMs?: number }
   type Application = { name: string; path: string; icon?: string }
   type ProxyListen = { bind: '127.0.0.1' | '0.0.0.0'; port: number; username: string; hasPassword: boolean }
-  type DesktopSettings = { autostart: boolean; autoConnect: boolean; tunTaskInstalled: boolean }
+  type DesktopSettings = {
+    appMode: 'agent' | 'server' | null
+    autostart: boolean
+    autoConnect: boolean
+    startMinimized: boolean
+    serverAutoRestart: boolean
+    tunTaskInstalled: boolean
+    serverBinaryAvailable: boolean
+    appDir: string
+  }
   type RecentDomain = { domain: string; rule: string; chain: string; lastSeen: number; count: number }
 
   type Status = {
@@ -30,6 +43,8 @@
     excludedApps?: string[]
     exclusionsAllowed?: boolean
     linked: boolean
+    serverUrl?: string | null
+    deviceId?: string | null
     online: boolean
     enabled: boolean
     profile: Profile
@@ -65,16 +80,24 @@
 
   let data = $state<Status>()
   let android = $derived(data?.platform === 'android')
-  let tab = $state<'home' | 'resources' | 'settings'>('home')
+  type TabId = 'home' | 'resources' | 'settings' | 'srv-overview' | 'srv-resources' | 'srv-proxies' | 'srv-access'
+  let tab = $state<TabId>('home')
+  let settingsSub = $state<'agent' | 'server'>('agent')
   let androidResSub = $state<'groups' | 'live'>('groups')
   let showOnboarding = $state(false)
   let onboardingStep = $state<'choose' | 'sub' | 'custom'>('choose')
   let expandedGroupKey = $state<string | null>(null)
   let inlineEntryInputs = $state<Record<string, string>>({})
+  let serverHealthOk = $state<boolean | null>(null)
+  let serverProxiesCount = $state<number | null>(null)
+  let serverOnlineDevices = $state(0)
+  let serverDevicesCount = $state(0)
+  let adminRef = $state<{ refresh: () => void }>()
 
   let error = $state('')
   let toast = $state<{ msg: string; kind: 'info' | 'success' | 'warn' } | null>(null)
   let toastTimer: ReturnType<typeof setTimeout> | undefined
+  let starting = $state(true)
   let busy = $state(false)
   let link = $state('')
 
@@ -100,6 +123,42 @@
 
   // Resources modal & apps
   let resourceModal = $state<HTMLDialogElement>()
+  let resourceBackdropDown = false
+  let appMode = $derived<'agent' | 'server' | null>(android ? 'agent' : (desktop?.appMode ?? null))
+  let isServerMode = $derived(!android && appMode === 'server')
+  let isServerTab = $derived(tab.startsWith('srv-'))
+  let adminExternalView = $derived<'overview' | 'resources' | 'proxies' | 'access' | 'settings'>(
+    tab === 'srv-resources'
+      ? 'resources'
+      : tab === 'srv-proxies'
+        ? 'proxies'
+        : tab === 'srv-access'
+          ? 'access'
+          : tab === 'settings' && settingsSub === 'server'
+            ? 'settings'
+            : 'overview'
+  )
+  let isLocalServerLinked = $derived(Boolean(
+    data?.linked
+      && data?.serverUrl
+      && /^https?:\/\/(127\.0\.0\.1|localhost|\[::1\])(?::\d+)?(?:\/|$)/i.test(data.serverUrl)
+  ))
+  let needsModeChoice = $derived(!android && Boolean(desktop) && desktop?.appMode === null)
+  let tabLabel = $derived(
+    tab === 'home'
+      ? 'Главная'
+      : tab === 'resources'
+        ? (isServerMode ? 'Ресурсы ПК' : 'Ресурсы')
+        : tab === 'srv-overview'
+          ? 'Обзор сервера'
+          : tab === 'srv-resources'
+            ? 'Общие ресурсы'
+            : tab === 'srv-proxies'
+              ? 'Прокси-узлы'
+              : tab === 'srv-access'
+                ? 'Доступ и ссылки'
+                : 'Настройки'
+  )
   let apps = $state<Application[]>([])
   let appSearch = $state('')
   let customExePath = $state('')
@@ -123,7 +182,10 @@
   let configMode = $derived<ConfigMode>(data?.configMode ?? 'subscription')
   let routingMode = $derived<RoutingMode>(data?.routingMode ?? (!data?.enabled ? 'off' : data.profile === 'DIRECT_INTERNET' ? 'auto' : 'all'))
   let autoBaseRoute = $derived<AutoBaseRoute>(data?.autoBaseRoute ?? 'direct')
-  let needsSetup = $derived(Boolean(data) && (showOnboarding || (!data?.linked && configMode !== 'custom')))
+  let needsSetup = $derived(Boolean(data) && (
+    needsModeChoice
+      || (appMode === 'agent' && (showOnboarding || (!data?.linked && configMode !== 'custom')))
+  ))
 
   let selectedCandidate = $derived(data?.route.candidates.find(c => c.tag === data?.route.selected) ?? data?.route.candidates[0])
   let filteredApps = $derived(apps.filter(app =>
@@ -234,6 +296,23 @@
     if (act === 'SERVER_DIRECT') return 'Сервер'
     if (act === 'BLOCK') return 'Блок'
     return actionNames[act] ?? act
+  }
+
+  function candidateTitle(cand?: Candidate | null): string {
+    if (!cand) return 'Поиск узла…'
+    if (cand.tag === 'home') {
+      return isLocalServerLinked ? 'Туннель этого сервера' : 'Через HomeProxy Server'
+    }
+    return cand.name
+  }
+
+  function candidateSubtitle(cand: Candidate): string {
+    if (cand.tag === 'home') {
+      return isLocalServerLinked
+        ? 'Резервный канал через локальный сервер'
+        : 'Зашифрованный туннель · VLESS'
+    }
+    return 'Прямой прокси-узел · HTTP'
   }
 
   function entryBadge(kind: RuleKind): string {
@@ -464,8 +543,129 @@
     })
   }
 
+  async function syncAgentAfterServerChange() {
+    if (busy || !isServerMode) return
+    try {
+      const updated = await talk<Status>('sync')
+      data = updated
+      syncForms(updated)
+    } catch { /* ignore */ }
+  }
+
+  async function handleLocalLink(force: boolean) {
+    if (busy) return
+    busy = true
+    error = ''
+    try {
+      const res = await linkLocalAgent(force)
+      if (res.agentStatus) {
+        data = res.agentStatus as Status
+        syncForms(data)
+      }
+      if (res.status === 'linked_local') {
+        notify('Этот ПК подключён к локальному серверу', 'success')
+      } else if (res.status === 'already_linked_local') {
+        notify('Связь с локальным сервером активна', 'success')
+      } else if (res.status === 'linked_remote') {
+        notify('Сервер запущен. Этот ПК подключён к внешнему серверу', 'info')
+      }
+    } catch (failure) {
+      error = String(failure)
+    } finally {
+      busy = false
+    }
+  }
+
+  async function switchAppMode(target: 'agent' | 'server') {
+    if (busy) return
+    if (target === 'server' && !desktop?.serverBinaryAvailable) {
+      error = 'Поместите homeproxy-server.exe рядом с homeproxy-desktop.exe'
+      return
+    }
+    busy = true
+    error = ''
+    try {
+      desktop = await talk<DesktopSettings>('desktop-settings-set', { appMode: target })
+      if (target === 'server') {
+        showOnboarding = false
+        tab = 'home'
+        const res = await linkLocalAgent(false)
+        if (res.agentStatus) {
+          data = res.agentStatus as Status
+          syncForms(data)
+        }
+        if (res.status === 'linked_local') {
+          notify('Сервер запущен, этот ПК подключён к локальному серверу', 'success')
+        } else if (res.status === 'linked_remote') {
+          notify('Сервер запущен. Этот ПК пока подключён к внешнему серверу', 'info')
+        } else {
+          notify('Режим «Сервер + Агент» включён', 'success')
+        }
+      } else {
+        await stopDesktopServer().catch(() => {})
+        serverHealthOk = null
+        serverProxiesCount = null
+        if (isLocalServerLinked) {
+          const result = await talk<Status>('disconnect')
+          data = result
+          syncForms(result)
+        }
+        if (tab.startsWith('srv-')) tab = 'home'
+        settingsSub = 'agent'
+        notify('Режим «Агент» включён', 'info')
+      }
+    } catch (failure) {
+      error = String(failure)
+    } finally {
+      busy = false
+    }
+  }
+
+  async function restartServerFromDesktop() {
+    if (busy) return
+    busy = true
+    error = ''
+    try {
+      await restartDesktopServer()
+      adminRef?.refresh()
+      await syncAgentAfterServerChange()
+      notify('Сервер перезапущен', 'success')
+    } catch (failure) {
+      error = String(failure)
+    } finally {
+      busy = false
+    }
+  }
+
+  async function bootstrapAgent() {
+    starting = true
+    error = ''
+    try {
+      await loadDesktopSettings()
+      let result: Status | undefined
+      try {
+        result = await talk<Status>('status')
+      } catch (firstErr) {
+        if (desktop) {
+          await invoke('start_agent')
+          result = await talk<Status>('status')
+        } else {
+          throw firstErr
+        }
+      }
+      if (result) {
+        data = result
+        syncForms(result)
+      }
+    } catch (failure) {
+      error = String(failure)
+    } finally {
+      starting = false
+    }
+  }
+
   onMount(() => {
-    void run('status')
+    void bootstrapAgent()
     let stopListen: (() => void) | undefined
     void listen<Status>('agent-updated', event => {
       if (!busy && event.payload) {
@@ -475,6 +675,7 @@
     }).then(fn => { stopListen = fn }).catch(() => {})
 
     function refresh() {
+      if (starting) return
       if (!busy && (!data || data.linked || android || configMode === 'custom')) {
         void talk<Status>('status').then(value => {
           if (busy) return
@@ -508,61 +709,111 @@
 </script>
 
 {#if !data}
-  <div class="shell-frame">
+  <div class="shell-frame desktop-full">
     <main class="stage-center">
       <section class="hp-card stack onboarding-card">
         <div class="center-stack">
           <Brand title="" size={40} />
-          <h1>Локальный агент</h1>
-          <p class="muted">Агент продолжает обслуживать прокси после закрытия окна.</p>
+          {#if starting}
+            <h1>Запуск HomeProxy…</h1>
+            <p class="muted">Инициализация локального агента и фоновых служб.</p>
+          {:else}
+            <h1>Локальный агент</h1>
+            <p class="muted">Агент продолжает обслуживать прокси после закрытия окна.</p>
+          {/if}
         </div>
-        {#if error}<p class="notice error" role="alert">{error}</p>{/if}
-        <button class="primary" disabled={busy} onclick={() => run('start')}>
-          <CirclePower size={17} /> {busy ? 'Запуск…' : 'Запустить агент'}
-        </button>
+        {#if !starting}
+          {#if error}<p class="notice error" role="alert">{error}</p>{/if}
+          <button class="primary" disabled={busy} onclick={() => run('start')}>
+            <CirclePower size={17} /> {busy ? 'Запуск…' : 'Повторить запуск'}
+          </button>
+        {/if}
       </section>
     </main>
   </div>
 
 {:else if needsSetup}
-  <div class="shell-frame" class:mobile-frame={android}>
+  <div class="shell-frame" class:desktop-full={!android} class:mobile-frame={android}>
     <header class="app-header between">
       <Brand title="HomeProxy" size={android ? 24 : 26} />
       {#if showOnboarding}
         <button type="button" class="small ghost" onclick={() => showOnboarding = false}>Закрыть</button>
       {/if}
     </header>
-    <main class="stage-body">
+    <main class="stage-center">
       <div class="onboarding-wrap stack">
-        <div class="center-stack">
-          <Brand title="" size={40} />
-          <h1>Первый запуск</h1>
-          <p class="muted">Выберите способ подключения</p>
-        </div>
-
-        {#if error}<p class="notice error" role="alert">{error}</p>{/if}
-
-        {#if onboardingStep === 'choose'}
+        {#if needsModeChoice && desktop}
+          <div class="center-stack">
+            <Brand title="" size={40} />
+            <h1>Выбор режима работы</h1>
+            <p class="muted">Режим можно изменить в любой момент в «Настройках»</p>
+          </div>
+          {#if error}<p class="notice error" role="alert">{error}</p>{/if}
           <div class="stack">
-            <button type="button" class="hp-card choice-card between" onclick={() => onboardingStep = 'sub'}>
+            <button
+              type="button"
+              class="hp-card choice-card between"
+              disabled={busy || !desktop.serverBinaryAvailable}
+              onclick={() => void switchAppMode('server')}
+            >
               <span class="card-head">
-                <strong>По подписке (ссылка)</strong>
-                <small class="muted">Получить прокси и общие ресурсы с сервера</small>
+                <strong>Сервер + Агент</strong>
+                <small class="muted">
+                  {desktop.serverBinaryAvailable
+                    ? 'Запустить сервер на этом ПК для всех устройств и сразу подключить сам этот ПК через прокси'
+                    : 'Недоступно: поместите homeproxy-server.exe рядом с приложением'}
+                </small>
               </span>
               <ChevronRight size={16} />
             </button>
-            <button type="button" class="hp-card choice-card between" onclick={() => onboardingStep = 'custom'}>
+            <button
+              type="button"
+              class="hp-card choice-card between"
+              disabled={busy}
+              onclick={() => void switchAppMode('agent')}
+            >
               <span class="card-head">
-                <strong>Свой прокси (без сервера)</strong>
-                <small class="muted">Ввести адрес, порт и логин вручную</small>
+                <strong>Агент (клиент)</strong>
+                <small class="muted">Подключить этот ПК к удалённому серверу по ссылке или к своему прокси</small>
               </span>
               <ChevronRight size={16} />
             </button>
           </div>
-        {:else if onboardingStep === 'sub'}
+        {:else}
+          <div class="center-stack">
+            <Brand title="" size={40} />
+            <h1>Первый запуск</h1>
+            <p class="muted">Выберите способ подключения</p>
+          </div>
+
+          {#if error}<p class="notice error" role="alert">{error}</p>{/if}
+
+          {#if onboardingStep === 'choose'}
+            <div class="stack">
+              <button type="button" class="hp-card choice-card between" onclick={() => onboardingStep = 'sub'}>
+                <span class="card-head">
+                  <strong>По подписке (ссылка)</strong>
+                  <small class="muted">Получить прокси и общие ресурсы с сервера</small>
+                </span>
+                <ChevronRight size={16} />
+              </button>
+              <button type="button" class="hp-card choice-card between" onclick={() => onboardingStep = 'custom'}>
+                <span class="card-head">
+                  <strong>Свой прокси (без сервера)</strong>
+                  <small class="muted">Ввести адрес, порт и логин вручную</small>
+                </span>
+                <ChevronRight size={16} />
+              </button>
+              {#if !android && desktop?.serverBinaryAvailable && !showOnboarding}
+                <button type="button" class="small ghost" disabled={busy} onclick={() => void switchAppMode('server')}>
+                  Запустить как «Сервер + Агент»
+                </button>
+              {/if}
+            </div>
+          {:else if onboardingStep === 'sub'}
           <form class="hp-card stack" onsubmit={e => { e.preventDefault(); void run('connect', { link }) }}>
             <span class="field-title">Вставьте ссылку подписки</span>
-            <input type="password" class="mono" bind:value={link} required autocomplete="off" placeholder="Ссылка HomeProxy или sing-box" />
+            <input type="password" class="mono" bind:value={link} required autocomplete="off" placeholder="sing-box://import-remote-profile?..." />
             <div class="flex">
               <button type="button" onclick={() => onboardingStep = 'choose'}>Назад</button>
               <button class="primary flex-1" disabled={busy || !link}>{busy ? 'Подключение…' : 'Подключить'}</button>
@@ -589,11 +840,12 @@
             {#if customProto === 'HTTP'}
               <label class="check"><input type="checkbox" bind:checked={customTls} onchange={() => customDirty = true} /> TLS</label>
             {/if}
-            <div class="flex">
-              <button type="button" onclick={() => onboardingStep = 'choose'}>Назад</button>
-              <button class="primary flex-1" disabled={busy}>Готово</button>
-            </div>
-          </form>
+              <div class="flex">
+                <button type="button" onclick={() => onboardingStep = 'choose'}>Назад</button>
+                <button class="primary flex-1" disabled={busy}>Готово</button>
+              </div>
+            </form>
+          {/if}
         {/if}
 
         {#if android}
@@ -611,175 +863,522 @@
   </div>
 
 {:else}
-  <div class="shell-frame" class:mobile-frame={android}>
-    <header class="app-header between">
-      <Brand title="HomeProxy" size={android ? 24 : 26} />
-      {#if !android}
-        <nav class="hp-segmented top-tabs" aria-label="Разделы">
-          <button type="button" class:active-soft={tab === 'home'} onclick={() => tab = 'home'}>Главная</button>
-          <button type="button" class:active-soft={tab === 'resources'} onclick={() => tab = 'resources'}>Ресурсы</button>
-          <button type="button" class:active-soft={tab === 'settings'} onclick={() => { tab = 'settings'; void run('update-status') }}>Настройки</button>
+  <div class="shell-frame" class:desktop-shell={!android} class:mobile-frame={android}>
+    {#if !android}
+      <aside class="agent-aside">
+        <div class="aside-brand">
+          <Brand title="HomeProxy" caption={isServerMode ? 'Сервер + Агент' : 'Агент'} size={24} />
+        </div>
+        <nav class="aside-nav" aria-label="Разделы">
+          {#if isServerMode}
+            <span class="aside-group-label">Этот ПК</span>
+            <button type="button" class:current={tab === 'home'} aria-current={tab === 'home' ? 'page' : undefined} onclick={() => tab = 'home'}>
+              <Shield size={15} /> Главная
+            </button>
+            <button type="button" class:current={tab === 'resources'} aria-current={tab === 'resources' ? 'page' : undefined} onclick={() => tab = 'resources'}>
+              <Layers size={15} /> Ресурсы ПК
+            </button>
+
+            <span class="aside-group-label">Сервер</span>
+            <button type="button" class:current={tab === 'srv-overview'} aria-current={tab === 'srv-overview' ? 'page' : undefined} onclick={() => tab = 'srv-overview'}>
+              <LayoutDashboard size={15} /> Обзор
+            </button>
+            <button type="button" class:current={tab === 'srv-resources'} aria-current={tab === 'srv-resources' ? 'page' : undefined} onclick={() => tab = 'srv-resources'}>
+              <Globe size={15} /> Общие ресурсы
+            </button>
+            <button type="button" class:current={tab === 'srv-proxies'} aria-current={tab === 'srv-proxies' ? 'page' : undefined} onclick={() => tab = 'srv-proxies'}>
+              <Router size={15} /> Прокси-узлы
+            </button>
+            <button type="button" class:current={tab === 'srv-access'} aria-current={tab === 'srv-access' ? 'page' : undefined} onclick={() => tab = 'srv-access'}>
+              <KeyRound size={15} /> Доступ и ссылки
+            </button>
+
+            <span class="aside-group-label">Система</span>
+            <button type="button" class:current={tab === 'settings'} aria-current={tab === 'settings' ? 'page' : undefined} onclick={() => { tab = 'settings'; void run('update-status') }}>
+              <Settings size={15} /> Настройки
+            </button>
+          {:else}
+            <button type="button" class:current={tab === 'home'} aria-current={tab === 'home' ? 'page' : undefined} onclick={() => tab = 'home'}>
+              <Shield size={15} /> Главная
+            </button>
+            <button type="button" class:current={tab === 'resources'} aria-current={tab === 'resources' ? 'page' : undefined} onclick={() => tab = 'resources'}>
+              <Layers size={15} /> Ресурсы
+            </button>
+            <button type="button" class:current={tab === 'settings'} aria-current={tab === 'settings' ? 'page' : undefined} onclick={() => { tab = 'settings'; void run('update-status') }}>
+              <Settings size={15} /> Настройки
+            </button>
+          {/if}
         </nav>
-      {/if}
-      <div class="flex">
-        {#if configMode === 'custom'}
-          <span class="signal-bars online">
-            <span class="signal-bars-graph"><span></span><span></span><span></span></span>
-            <span class="mono">{selectedCandidate?.latencyMs ? `${selectedCandidate.latencyMs} ms` : 'Свой'}</span>
-          </span>
-        {:else if data.online}
-          <span class="signal-bars online">
-            <span class="signal-bars-graph"><span></span><span></span><span></span></span>
-            <span class="mono">{selectedCandidate?.latencyMs ? `${selectedCandidate.latencyMs} ms` : 'Онлайн'}</span>
-          </span>
-        {:else}
-          <span class="signal-bars offline">
-            <span class="signal-dot"></span>
-            <span>Автономно</span>
-          </span>
-        {/if}
-      </div>
-    </header>
-
-    <main class="stage-body stack">
-      {#if error}<p class="notice error" role="alert">{error}</p>{/if}
-      {#if data.error}<p class="notice warning" role="status">{data.error}</p>{/if}
-
-      {#if tab === 'home'}
-        <div class="home-panel stack">
-          <div class="power-zone">
+        <div class="aside-footer stack">
+          {#if isServerMode}
             <button
               type="button"
-              class="power-btn"
-              class:mobile={android}
-              class:active={routingMode !== 'off'}
-              class:hp-glow-active={routingMode !== 'off'}
-              disabled={busy || data.alwaysOn === true || (configMode === 'subscription' && !data.revision)}
-              aria-label={routingMode === 'off' ? 'Включить' : 'Выключить'}
-              onclick={togglePower}
+              class="tun-pill aside-tun"
+              onclick={() => tab = 'srv-overview'}
+              title="Открыть обзор сервера"
             >
-              <CirclePower size={android ? 34 : 28} />
+              <span class="tun-dot" class:on={serverHealthOk === true}></span>
+              <span>{serverHealthOk ? 'Сервер онлайн' : 'Запуск сервера…'}</span>
             </button>
-            <div class="power-status">
-              <div class="status-title">
-                {#if android}
-                  {routingMode === 'off' ? (data.alwaysOn ? 'Ожидание VPN' : 'Отключено') : 'Защищено'}
-                {:else}
-                  {routingMode === 'off' ? 'Подключение остановлено' : routingMode === 'auto' ? 'Авто-маршрутизация' : 'Весь трафик через прокси'}
-                {/if}
-              </div>
-              <div class="status-sub">
-                {#if routingMode === 'off'}
-                  {android ? 'Нажмите для подключения' : 'Прямое соединение'}
-                {:else if configMode === 'custom' && data.customProxy}
-                  <span>{data.customProxy.host}:{data.customProxy.port}</span>
-                  {#if selectedCandidate?.latencyMs} · <span class="mono telemetry-txt">{selectedCandidate.latencyMs} ms</span>{/if}
-                {:else}
-                  <span>{selectedCandidate?.name ?? 'Поиск узла…'}</span>
-                  {#if selectedCandidate?.latencyMs} · <span class="mono telemetry-txt">{selectedCandidate.latencyMs} ms</span>{/if}
-                  {#if data.route.fallback} · <span class="warn-txt">Резервный</span>{/if}
-                {/if}
-              </div>
-            </div>
-          </div>
+          {/if}
+          <button
+            type="button"
+            class="tun-pill aside-tun"
+            disabled={busy || data.strict || (!data.revision && configMode !== 'custom')}
+            onclick={() => run('windows-tun', { tun: !data?.tun })}
+          >
+            <span class="tun-dot" class:on={data.tun}></span>
+            <span>TUN: {data.tun ? 'Вкл' : 'Выкл'}</span>
+          </button>
+          <button type="button" class="addr-copy aside-addr mono" title="Скопировать адрес прокси" onclick={copyProxyAddress}>
+            <span>{data.proxyListen?.bind ?? '127.0.0.1'}:{data.proxyPort}</span>
+            <Copy size={12} />
+          </button>
+        </div>
+      </aside>
+    {/if}
 
-          <div class="stack mode-box">
-            <div class="hp-segmented three-cols" role="group" aria-label="Режим маршрутизации">
-              <button
-                type="button"
-                class:active-muted={routingMode === 'off'}
-                disabled={busy || data.alwaysOn === true}
-                onclick={() => setMode('off')}
-              >Выкл</button>
-              <button
-                type="button"
-                class:active={routingMode === 'auto'}
-                disabled={busy || (configMode === 'subscription' && !data.revision)}
-                onclick={() => setMode('auto')}
-              >Авто</button>
-              <button
-                type="button"
-                class:active={routingMode === 'all'}
-                disabled={busy || (configMode === 'subscription' && !data.revision)}
-                onclick={() => setMode('all')}
-              >Весь трафик</button>
-            </div>
-
-            {#if routingMode === 'auto'}
-              <div class="base-route-bar between">
-                <span class="muted">Основной трафик:</span>
-                <div class="hp-segmented two-cols mini">
-                  <button type="button" class:active-muted={autoBaseRoute === 'direct'} disabled={busy} onclick={() => setBaseRoute('direct')}>Прямой</button>
-                  <button type="button" class:active-soft={autoBaseRoute === 'proxy'} disabled={busy} onclick={() => setBaseRoute('proxy')}>Через прокси</button>
-                </div>
-              </div>
+    <div class:agent-workspace={!android} class:mobile-workspace={android}>
+      <header class="app-header between">
+        {#if android}
+          <Brand title="HomeProxy" size={24} />
+        {:else}
+          <div class="flex header-context">
+            {#if isServerTab}
+              <Server size={15} />
+              <span>HomeProxy Server</span>
+            {:else}
+              <Shield size={15} />
+              <span>{isServerMode ? 'Этот ПК · Агент' : 'HomeProxy Agent'}</span>
             {/if}
           </div>
-
-          {#if configMode === 'custom' && data.customProxy}
-            <div class="proxy-pick selected between">
-              <div class="card-head">
-                <strong class="mono">{data.customProxy.host}:{data.customProxy.port}</strong>
-                <small class="mono muted">{data.customProxy.protocol} · Свой прокси</small>
-              </div>
-              <span class="signal-bars" class:online={Boolean(selectedCandidate?.available)} class:offline={!selectedCandidate?.available}>
-                <span class="signal-dot"></span>
-                <span class="mono">{selectedCandidate?.latencyMs ? `${selectedCandidate.latencyMs} ms` : (selectedCandidate?.available ? 'Онлайн' : 'Ожидание')}</span>
+        {/if}
+        <div class="flex header-statuses">
+          {#if isServerMode}
+            <span class="status-chip">
+              <span class="signal-bars" class:online={serverHealthOk === true} class:offline={serverHealthOk !== true}>
+                {#if serverHealthOk}
+                  <span class="signal-bars-graph"><span></span><span></span><span></span></span>
+                  <span>Сервер онлайн</span>
+                {:else}
+                  <span class="signal-dot"></span>
+                  <span>Сервер…</span>
+                {/if}
               </span>
-            </div>
-          {:else if data.route.candidates.length > 1}
-            <div class="stack node-list">
-              <div class="node-label">Выходной узел</div>
-              {#each data.route.candidates as cand (cand.tag)}
-                {@const isSelected = data.route.selected === cand.tag}
-                <button
-                  type="button"
-                  class="proxy-pick between"
-                  class:selected={isSelected}
-                  disabled={busy || !data.enabled}
-                  onclick={() => run('select-proxy', { tag: cand.tag })}
-                >
-                  <span class="flex">
-                    <span class="node-dot" class:on={isSelected}></span>
-                    <span class="card-head">
-                      <strong>{cand.name}</strong>
-                      <small class="mono muted">{cand.tag === 'home' ? 'VLESS + REALITY' : 'HTTP CONNECT'}</small>
-                    </span>
-                  </span>
-                  {#if cand.available}
-                    <span class="signal-bars online">
-                      <span class="signal-bars-graph"><span></span><span></span><span></span></span>
-                      <span class="mono">{cand.latencyMs ? `${cand.latencyMs} ms` : 'Онлайн'}</span>
-                    </span>
-                  {:else}
-                    <span class="signal-bars offline">
-                      <span class="signal-dot"></span>
-                      <span>Офлайн</span>
-                    </span>
-                  {/if}
-                </button>
-              {/each}
-            </div>
+            </span>
           {/if}
-
-          {#if !android}
-            <div class="agent-footer between">
-              <button
-                type="button"
-                class="tun-pill"
-                disabled={busy || data.strict || (!data.revision && configMode !== 'custom')}
-                onclick={() => run('windows-tun', { tun: !data?.tun })}
-              >
-                <span class="tun-dot" class:on={data.tun}></span>
-                <span>TUN: {data.tun ? 'Вкл' : 'Выкл'}</span>
-              </button>
-              <button type="button" class="addr-copy mono" title="Скопировать адрес прокси" onclick={copyProxyAddress}>
-                {data.proxyListen?.bind ?? '127.0.0.1'}:{data.proxyPort}
-                <Copy size={12} />
-              </button>
-            </div>
+          <span class="status-chip">
+            {#if configMode === 'custom'}
+              <span class="signal-bars online">
+                <span class="signal-bars-graph"><span></span><span></span><span></span></span>
+                <span class="mono">{selectedCandidate?.latencyMs ? `Свой · ${selectedCandidate.latencyMs} ms` : 'Свой прокси'}</span>
+              </span>
+            {:else if data.online}
+              <span class="signal-bars online">
+                <span class="signal-bars-graph"><span></span><span></span><span></span></span>
+                <span class="mono">{selectedCandidate?.latencyMs ? `Агент · ${selectedCandidate.latencyMs} ms` : 'Агент онлайн'}</span>
+              </span>
+            {:else}
+              <span class="signal-bars offline">
+                <span class="signal-dot"></span>
+                <span>Агент автономно</span>
+              </span>
+            {/if}
+          </span>
+          {#if !android && isServerTab}
+            <button type="button" class="small ghost" aria-label="Обновить данные сервера" title="Обновить данные сервера" onclick={() => adminRef?.refresh()}>
+              <RefreshCw size={14} />
+            </button>
           {/if}
         </div>
+      </header>
+
+      <main class="stage-body stack" class:agent-content={!android}>
+        {#if !android && !isServerTab}
+          <div class="between page-title">
+            <h1>{tabLabel}</h1>
+            {#if tab === 'resources'}
+              <button type="button" class="primary small" onclick={openAddResourceModal}>
+                <Plus size={14} /> Добавить ресурс
+              </button>
+            {/if}
+          </div>
+        {/if}
+        {#if !isServerTab}
+          {#if error}<p class="notice error" role="alert">{error}</p>{/if}
+          {#if data.error}<p class="notice warning" role="status">{data.error}</p>{/if}
+        {/if}
+
+        {#if tab === 'home'}
+          {#if android}
+            <div class="home-panel">
+              <div class="hp-card stack home-card">
+                <div class="power-zone">
+                  <button
+                    type="button"
+                    class="power-btn mobile"
+                    class:active={routingMode !== 'off'}
+                    class:hp-glow-active={routingMode !== 'off'}
+                    disabled={busy || data.alwaysOn === true || (configMode === 'subscription' && !data.revision)}
+                    aria-label={routingMode === 'off' ? 'Включить' : 'Выключить'}
+                    onclick={togglePower}
+                  >
+                    <CirclePower size={34} />
+                  </button>
+                  <div class="power-status">
+                    <div class="status-title">
+                      {routingMode === 'off' ? (data.alwaysOn ? 'Ожидание VPN' : 'Отключено') : 'Защищено'}
+                    </div>
+                    <div class="status-sub">
+                      {#if routingMode === 'off'}
+                        Нажмите для подключения
+                      {:else if configMode === 'custom' && data.customProxy}
+                        <span>{data.customProxy.host}:{data.customProxy.port}</span>
+                        {#if selectedCandidate?.latencyMs} · <span class="mono telemetry-txt">{selectedCandidate.latencyMs} ms</span>{/if}
+                      {:else}
+                        <span>{candidateTitle(selectedCandidate)}</span>
+                        {#if selectedCandidate?.latencyMs} · <span class="mono telemetry-txt">{selectedCandidate.latencyMs} ms</span>{/if}
+                        {#if data.route.fallback} · <span class="warn-txt">Резервный</span>{/if}
+                      {/if}
+                    </div>
+                  </div>
+                </div>
+
+                <div class="stack mode-box">
+                  <div class="hp-segmented three-cols" role="group" aria-label="Режим маршрутизации">
+                    <button
+                      type="button"
+                      class:active-muted={routingMode === 'off'}
+                      disabled={busy || data.alwaysOn === true}
+                      onclick={() => setMode('off')}
+                    >Выкл</button>
+                    <button
+                      type="button"
+                      class:active={routingMode === 'auto'}
+                      disabled={busy || (configMode === 'subscription' && !data.revision)}
+                      onclick={() => setMode('auto')}
+                    >Авто</button>
+                    <button
+                      type="button"
+                      class:active={routingMode === 'all'}
+                      disabled={busy || (configMode === 'subscription' && !data.revision)}
+                      onclick={() => setMode('all')}
+                    >Весь трафик</button>
+                  </div>
+
+                  {#if routingMode === 'auto'}
+                    <div class="base-route-bar between">
+                      <span class="muted">Основной трафик:</span>
+                      <div class="hp-segmented two-cols mini">
+                        <button type="button" class:active-muted={autoBaseRoute === 'direct'} disabled={busy} onclick={() => setBaseRoute('direct')}>Прямой</button>
+                        <button type="button" class:active-soft={autoBaseRoute === 'proxy'} disabled={busy} onclick={() => setBaseRoute('proxy')}>Через прокси</button>
+                      </div>
+                    </div>
+                  {/if}
+                </div>
+              </div>
+
+              {#if configMode === 'custom' && data.customProxy}
+                <section class="hp-card stack">
+                  <span class="node-label">Текущий прокси</span>
+                  <div class="proxy-pick selected between">
+                    <div class="card-head">
+                      <strong class="mono">{data.customProxy.host}:{data.customProxy.port}</strong>
+                      <small class="mono muted">{data.customProxy.protocol} · Свой прокси</small>
+                    </div>
+                    <span class="signal-bars" class:online={Boolean(selectedCandidate?.available)} class:offline={!selectedCandidate?.available}>
+                      <span class="signal-dot"></span>
+                      <span class="mono">{selectedCandidate?.latencyMs ? `${selectedCandidate.latencyMs} ms` : (selectedCandidate?.available ? 'Онлайн' : 'Ожидание')}</span>
+                    </span>
+                  </div>
+                </section>
+              {:else if data.route.candidates.length > 0}
+                <section class="hp-card stack node-list">
+                  <span class="node-label">Выходной узел</span>
+                  {#each data.route.candidates as cand (cand.tag)}
+                    {@const isSelected = data.route.selected === cand.tag}
+                    <button
+                      type="button"
+                      class="proxy-pick between"
+                      class:selected={isSelected}
+                      disabled={busy || !data.enabled}
+                      onclick={() => run('select-proxy', { tag: cand.tag })}
+                    >
+                      <span class="flex">
+                        <span class="node-dot" class:on={isSelected}></span>
+                        <span class="card-head">
+                          <strong>{candidateTitle(cand)}</strong>
+                          <small class="muted">{candidateSubtitle(cand)}</small>
+                        </span>
+                      </span>
+                      {#if cand.available}
+                        <span class="signal-bars online">
+                          <span class="signal-bars-graph"><span></span><span></span><span></span></span>
+                          <span class="mono">{cand.latencyMs ? `${cand.latencyMs} ms` : 'Онлайн'}</span>
+                        </span>
+                      {:else}
+                        <span class="signal-bars offline">
+                          <span class="signal-dot"></span>
+                          <span>Офлайн</span>
+                        </span>
+                      {/if}
+                    </button>
+                  {/each}
+                </section>
+              {/if}
+            </div>
+          {:else}
+            {@const totalResources = localGroups.length + remoteGroups.length + data.rules.length + (data.remoteRules?.length ?? 0)}
+            {@const homeGroups = [...localGroups, ...remoteGroups]}
+            <div class="home-list">
+              <section class="hp-card stack power-hero">
+                <div class="power-hero-top">
+                  <div class="power-hero-main">
+                    <button
+                      type="button"
+                      class="power-btn compact"
+                      class:active={routingMode !== 'off'}
+                      class:hp-glow-active={routingMode !== 'off'}
+                      disabled={busy || data.alwaysOn === true || (configMode === 'subscription' && !data.revision)}
+                      aria-label={routingMode === 'off' ? 'Включить' : 'Выключить'}
+                      onclick={togglePower}
+                    >
+                      <CirclePower size={26} />
+                    </button>
+                    <div class="power-status left">
+                      <div class="status-title">
+                        {routingMode === 'off' ? 'Подключение остановлено' : routingMode === 'auto' ? 'Авто-маршрутизация' : 'Весь трафик через прокси'}
+                      </div>
+                      <div class="status-sub">
+                        {#if routingMode === 'off'}
+                          Прямое соединение
+                        {:else if configMode === 'custom' && data.customProxy}
+                          <span>{data.customProxy.host}:{data.customProxy.port}</span>
+                          {#if selectedCandidate?.latencyMs} · <span class="mono telemetry-txt">{selectedCandidate.latencyMs} ms</span>{/if}
+                        {:else if isServerMode && serverProxiesCount === 0}
+                          <span class="warn-txt">Добавьте прокси-узел на сервере</span>
+                        {:else}
+                          <span>{candidateTitle(selectedCandidate)}</span>
+                          {#if selectedCandidate?.latencyMs} · <span class="mono telemetry-txt">{selectedCandidate.latencyMs} ms</span>{/if}
+                          {#if data.route.fallback} · <span class="warn-txt">Резервный</span>{/if}
+                        {/if}
+                      </div>
+                    </div>
+                  </div>
+
+                  <div class="hp-segmented three-cols hero-mode" role="group" aria-label="Режим маршрутизации">
+                    <button
+                      type="button"
+                      class:active-muted={routingMode === 'off'}
+                      disabled={busy || data.alwaysOn === true}
+                      onclick={() => setMode('off')}
+                    >Выкл</button>
+                    <button
+                      type="button"
+                      class:active={routingMode === 'auto'}
+                      disabled={busy || (configMode === 'subscription' && !data.revision)}
+                      onclick={() => setMode('auto')}
+                    >Авто</button>
+                    <button
+                      type="button"
+                      class:active={routingMode === 'all'}
+                      disabled={busy || (configMode === 'subscription' && !data.revision)}
+                      onclick={() => setMode('all')}
+                    >Весь трафик</button>
+                  </div>
+                </div>
+
+                {#if routingMode === 'auto'}
+                  <div class="base-route-bar between">
+                    <span class="muted">Основной трафик:</span>
+                    <div class="hp-segmented two-cols mini">
+                      <button type="button" class:active-muted={autoBaseRoute === 'direct'} disabled={busy} onclick={() => setBaseRoute('direct')}>Прямой</button>
+                      <button type="button" class:active-soft={autoBaseRoute === 'proxy'} disabled={busy} onclick={() => setBaseRoute('proxy')}>Через прокси</button>
+                    </div>
+                  </div>
+                {/if}
+              </section>
+
+              {#if isServerMode && !data.linked && configMode !== 'custom'}
+                <section class="hp-card stack banner-card banner-warn">
+                  <span class="node-label">Подключение этого ПК</span>
+                  <small class="muted">Подключите локальный агент к вашему серверу, чтобы этот ПК работал через прокси.</small>
+                  <button type="button" class="primary small banner-btn" disabled={busy} onclick={() => void handleLocalLink(true)}>
+                    Подключить к этому серверу
+                  </button>
+                </section>
+              {:else if isServerMode && data.linked && !isLocalServerLinked}
+                <section class="hp-card stack banner-card banner-warn">
+                  <span class="node-label">Внешний сервер</span>
+                  <small class="muted">Этот ПК сейчас подключён к внешнему серверу ({data.serverUrl}).</small>
+                  <button type="button" class="small banner-btn" disabled={busy} onclick={() => void handleLocalLink(true)}>
+                    Переключить на этот сервер
+                  </button>
+                </section>
+              {/if}
+
+              {#if isServerMode && serverProxiesCount === 0}
+                <section class="hp-card stack banner-card banner-warn">
+                  <span class="node-label">Прокси-узлы не настроены</span>
+                  <small class="muted">На сервере пока нет внешних прокси-узлов. Добавьте прокси, чтобы этот ПК и другие устройства работали через него.</small>
+                  <button type="button" class="primary small banner-btn" onclick={() => tab = 'srv-proxies'}>
+                    <Plus size={14} /> Добавить прокси-узел
+                  </button>
+                </section>
+              {:else if configMode === 'custom' && data.customProxy}
+                <section class="hp-card stack">
+                  <span class="node-label">Текущий прокси</span>
+                  <div class="proxy-pick selected between">
+                    <div class="card-head">
+                      <strong class="mono">{data.customProxy.host}:{data.customProxy.port}</strong>
+                      <small class="mono muted">{data.customProxy.protocol} · Свой прокси</small>
+                    </div>
+                    <span class="signal-bars" class:online={Boolean(selectedCandidate?.available)} class:offline={!selectedCandidate?.available}>
+                      <span class="signal-dot"></span>
+                      <span class="mono">{selectedCandidate?.latencyMs ? `${selectedCandidate.latencyMs} ms` : (selectedCandidate?.available ? 'Онлайн' : 'Ожидание')}</span>
+                    </span>
+                  </div>
+                </section>
+              {:else if data.route.candidates.length > 0}
+                <section class="hp-card stack node-list">
+                  <span class="node-label">Выходной узел</span>
+                  {#each data.route.candidates as cand (cand.tag)}
+                    {@const isSelected = data.route.selected === cand.tag}
+                    <button
+                      type="button"
+                      class="proxy-pick between"
+                      class:selected={isSelected}
+                      disabled={busy || !data.enabled}
+                      onclick={() => run('select-proxy', { tag: cand.tag })}
+                    >
+                      <span class="flex">
+                        <span class="node-dot" class:on={isSelected}></span>
+                        <span class="card-head">
+                          <strong>{candidateTitle(cand)}</strong>
+                          <small class="muted">{candidateSubtitle(cand)}</small>
+                        </span>
+                      </span>
+                      {#if cand.available}
+                        <span class="signal-bars online">
+                          <span class="signal-bars-graph"><span></span><span></span><span></span></span>
+                          <span class="mono">{cand.latencyMs ? `${cand.latencyMs} ms` : 'Онлайн'}</span>
+                        </span>
+                      {:else}
+                        <span class="signal-bars offline">
+                          <span class="signal-dot"></span>
+                          <span>Офлайн</span>
+                        </span>
+                      {/if}
+                    </button>
+                  {/each}
+                </section>
+              {:else}
+                <section class="hp-card stack">
+                  <span class="node-label">Состояние подключения</span>
+                  <small class="muted">
+                    {data.revision ? 'Конфигурация загружена, ожидание выходных узлов.' : 'Ожидание конфигурации сервера.'}
+                  </small>
+                </section>
+              {/if}
+
+              <section class="hp-card flush">
+                <div class="list-divide">
+                  <div class="home-row between">
+                    <div class="card-head">
+                      <span class="home-row-title">Локальный прокси</span>
+                      <small class="muted">
+                        <span class="mono">{data.proxyListen?.bind ?? '127.0.0.1'}:{data.proxyPort}</span>
+                        · {configMode === 'custom' ? 'Свой прокси' : isLocalServerLinked ? 'Локальный сервер' : data.linked ? 'Подписка' : 'Не подключено'}
+                      </small>
+                    </div>
+                    <button type="button" class="small" onclick={copyProxyAddress}>
+                      <Copy size={12} /> Копировать
+                    </button>
+                  </div>
+                  <div class="home-row between">
+                    <div class="card-head">
+                      <span class="home-row-title">Системный TUN</span>
+                      <small class="muted">Перехват всего сетевого трафика Windows без ручных настроек</small>
+                    </div>
+                    <button
+                      type="button"
+                      role="switch"
+                      aria-checked={data.tun}
+                      aria-label="Системный TUN"
+                      class="hp-toggle"
+                      class:on={data.tun}
+                      disabled={busy || data.strict || (!data.revision && configMode !== 'custom')}
+                      onclick={() => run('windows-tun', { tun: !data?.tun })}
+                    ></button>
+                  </div>
+                  <div class="home-row between">
+                    <div class="card-head">
+                      <span class="home-row-title">Ресурсы ПК ({totalResources})</span>
+                      <small class="muted">{localGroups.length} лок. · {remoteGroups.length} общ.</small>
+                    </div>
+                    <button type="button" class="small" onclick={() => tab = 'resources'}>Открыть</button>
+                  </div>
+                  {#if isServerMode}
+                    <div class="home-row between">
+                      <div class="card-head">
+                        <span class="home-row-title">Сервер ({serverOnlineDevices} онлайн)</span>
+                        <small class="muted">{serverProxiesCount ?? 0} прокси · {serverDevicesCount} ссылок</small>
+                      </div>
+                      <button type="button" class="small" onclick={() => tab = 'srv-overview'}>Обзор</button>
+                    </div>
+                  {:else if configMode === 'subscription'}
+                    <div class="home-row between">
+                      <div class="card-head">
+                        <span class="home-row-title">Подключение к серверу</span>
+                        <small class="muted">{data.online ? 'Связь с сервером активна' : 'Работа из автономного кэша'}</small>
+                      </div>
+                      <button type="button" class="small" disabled={busy || !data.linked} onclick={() => run('sync')}>Обновить</button>
+                    </div>
+                  {/if}
+                </div>
+              </section>
+
+              <section class="hp-card flush">
+                <div class="card-bar between">
+                  <span class="section-title">Активные ресурсы ({homeGroups.length})</span>
+                  <button type="button" class="small ghost" onclick={() => tab = 'resources'}>Все ресурсы</button>
+                </div>
+                {#if !homeGroups.length}
+                  <div class="pad stack compact-empty">
+                    <small class="muted">Добавьте сайты, домены или приложения в ресурсы, чтобы направлять их через прокси или напрямую.</small>
+                    <button type="button" class="small banner-btn" onclick={openAddResourceModal}>
+                      <Plus size={13} /> Добавить ресурс
+                    </button>
+                  </div>
+                {:else}
+                  <div class="list-divide">
+                    {#each homeGroups.slice(0, 5) as grp (grp.id ?? grp.name)}
+                      <div class="mini-res-row between">
+                        <span class="card-head">
+                          <strong>{grp.name}</strong>
+                          <small class="muted">{grp.entries.length} зап.</small>
+                        </span>
+                        <span class="route-pill {routePillClass(grp.action)}">{routeLabel(grp.action)}</span>
+                      </div>
+                    {/each}
+                  </div>
+                {/if}
+              </section>
+
+              <section class="hp-card stack">
+                <span class="node-label">Проверка маршрута домена</span>
+                <form class="inline-add" onsubmit={e => { e.preventDefault(); void run('explain', { host: testHost }) }}>
+                  <input class="mono" bind:value={testHost} placeholder="openai.com" required />
+                  <button type="submit" class="small" disabled={busy}>Проверить</button>
+                </form>
+                {#if explanation}
+                  <div class="diag-res">
+                    {actionNames[explanation.action]} · {explanation.groupName ? `Группа «${explanation.groupName}»` : explanation.scope}
+                  </div>
+                {/if}
+              </section>
+            </div>
+          {/if}
 
       {:else if tab === 'resources'}
         <div class="stack">
@@ -826,13 +1425,16 @@
               {/if}
             </section>
           {:else}
-            <div class="between">
-              <span></span>
-              <button type="button" class="primary small" onclick={openAddResourceModal}>
-                <Plus size={14} /> Добавить ресурс
-              </button>
-            </div>
+            {#if android}
+              <div class="between">
+                <span></span>
+                <button type="button" class="primary small" onclick={openAddResourceModal}>
+                  <Plus size={14} /> Добавить ресурс
+                </button>
+              </div>
+            {/if}
 
+            <div class="resources-grid" class:desktop-two-col={!android}>
             <!-- Локальные ресурсы -->
             <section class="hp-card flush">
               <div class="card-bar between">
@@ -1116,282 +1718,444 @@
                 {/if}
               </section>
             {/if}
+            </div>
           {/if}
         </div>
 
-      {:else}
+      {:else if tab === 'settings'}
         <div class="stack settings-panel">
-          <!-- Источник подключения -->
-          <section class="hp-card stack">
-            <div class="between">
-              <span class="section-title">Источник подключения</span>
-            </div>
-            <div class="hp-segmented two-cols">
-              <button
-                type="button"
-                class:active={configMode === 'subscription'}
-                disabled={busy}
-                onclick={() => run('set-config-mode', { mode: 'subscription' })}
-              >По подписке</button>
-              <button
-                type="button"
-                class:active={configMode === 'custom'}
-                disabled={busy}
-                onclick={() => run('set-config-mode', { mode: 'custom' })}
-              >Свой прокси</button>
-            </div>
+          {#if data.windows && desktop}
+            <section class="hp-card stack">
+              <div class="mode-switch-row">
+                <div class="card-head">
+                  <span class="section-title">Режим работы</span>
+                  <small class="muted">
+                    {isServerMode
+                      ? 'Этот ПК работает как сервер HomeProxy и одновременно как клиент-агент'
+                      : 'Этот ПК работает только как клиент-агент'}
+                  </small>
+                </div>
+                <div class="hp-segmented two-cols mode-switch-seg">
+                  <button
+                    type="button"
+                    class:active={!isServerMode}
+                    disabled={busy}
+                    onclick={() => { if (isServerMode) void switchAppMode('agent') }}
+                  >Агент</button>
+                  <button
+                    type="button"
+                    class:active={isServerMode}
+                    disabled={busy || !desktop.serverBinaryAvailable}
+                    onclick={() => { if (!isServerMode) void switchAppMode('server') }}
+                  >Сервер + Агент</button>
+                </div>
+              </div>
+              {#if !desktop.serverBinaryAvailable}
+                <small class="muted">Для режима сервера поместите homeproxy-server.exe рядом с приложением.</small>
+              {/if}
+            </section>
 
-            {#if configMode === 'subscription'}
-              <div class="stack sub-box">
-                <div class="between row-sm">
-                  <span class="muted">Кэш конфигурации <code class="mono">v{data.revision ?? '—'}</code></span>
-                  <span class="telemetry-txt">Работает автономно</span>
+            {#if isServerMode}
+              <div class="hp-segmented two-cols sub-tabs">
+                <button
+                  type="button"
+                  class:active-soft={settingsSub === 'agent'}
+                  onclick={() => settingsSub = 'agent'}
+                >Агент и приложение</button>
+                <button
+                  type="button"
+                  class:active-soft={settingsSub === 'server'}
+                  onclick={() => settingsSub = 'server'}
+                >Сервер и база данных</button>
+              </div>
+            {/if}
+          {/if}
+
+          {#snippet sourceCard()}
+            {#if isServerMode}
+              <section class="hp-card stack">
+                <div class="between">
+                  <span class="section-title">Подключение этого ПК</span>
+                  <span class="muted">
+                    {#if isLocalServerLinked}
+                      Локальный сервер
+                    {:else if data?.linked}
+                      Внешний сервер
+                    {:else}
+                      Не подключено
+                    {/if}
+                  </span>
                 </div>
                 <div class="flex">
-                  <button type="button" class="flex-1" disabled={busy || !data.linked} onclick={() => run('sync').then(() => { if (!error) notify('Конфигурация обновлена', 'success') })}>
-                    Обновить с сервера
+                  <button type="button" class="small primary" disabled={busy} onclick={() => void handleLocalLink(!isLocalServerLinked)}>
+                    {isLocalServerLinked ? 'Синхронизировать с сервером' : 'Подключить к этому серверу'}
                   </button>
-                  <button type="button" onclick={() => { showOnboarding = true; onboardingStep = 'sub' }}>Ссылка</button>
-                  {#if data.linked}
-                    <button
-                      type="button"
-                      class="ghost danger"
-                      disabled={busy || data.alwaysOn === true}
-                      onclick={() => { if (window.confirm('Удалить данные подписки с устройства?')) void run('disconnect') }}
-                    >Отвязать</button>
+                  {#if data?.linked}
+                    <button type="button" class="small" disabled={busy} onclick={() => run('sync').then(() => { if (!error) notify('Конфигурация обновлена', 'success') })}>
+                      Обновить
+                    </button>
                   {/if}
+                </div>
+              </section>
+            {:else}
+              <!-- Источник подключения -->
+              <section class="hp-card stack">
+                <div class="between">
+                  <span class="section-title">Источник подключения</span>
+                </div>
+                <div class="hp-segmented two-cols">
+                  <button
+                    type="button"
+                    class:active={configMode === 'subscription'}
+                    disabled={busy}
+                    onclick={() => run('set-config-mode', { mode: 'subscription' })}
+                  >По подписке</button>
+                  <button
+                    type="button"
+                    class:active={configMode === 'custom'}
+                    disabled={busy}
+                    onclick={() => run('set-config-mode', { mode: 'custom' })}
+                  >Свой прокси</button>
+                </div>
+
+                {#if configMode === 'subscription'}
+                  <div class="stack sub-box">
+                    <div class="between row-sm">
+                      <span class="muted">Кэш конфигурации <code class="mono">v{data?.revision ?? '—'}</code></span>
+                      <span class="telemetry-txt">Работает автономно</span>
+                    </div>
+                    <div class="flex">
+                      <button type="button" class="flex-1" disabled={busy || !data?.linked} onclick={() => run('sync').then(() => { if (!error) notify('Конфигурация обновлена', 'success') })}>
+                        Обновить с сервера
+                      </button>
+                      <button type="button" onclick={() => { showOnboarding = true; onboardingStep = 'sub' }}>Ссылка</button>
+                      {#if data?.linked}
+                        <button
+                          type="button"
+                          class="ghost danger"
+                          disabled={busy || data?.alwaysOn === true}
+                          onclick={() => { if (window.confirm('Удалить данные подписки с устройства?')) void run('disconnect') }}
+                        >Отвязать</button>
+                      {/if}
+                    </div>
+                  </div>
+                {:else}
+                  <form class="stack sub-box" onsubmit={e => { e.preventDefault(); void saveCustomProxyForm(false) }}>
+                    <div class="proto-row">
+                      <select bind:value={customProto} onchange={() => customDirty = true}>
+                        <option value="HTTP">HTTP</option>
+                        <option value="SOCKS5">SOCKS5</option>
+                        <option value="VLESS">VLESS</option>
+                      </select>
+                      <input class="mono" bind:value={customHost} oninput={() => customDirty = true} placeholder="Сервер" required />
+                    </div>
+                    <div class="field-row">
+                      <input type="number" min="1" max="65535" class="mono" bind:value={customPort} oninput={() => customDirty = true} placeholder="Порт" required />
+                      <input class="mono" bind:value={customUser} oninput={() => customDirty = true} placeholder={customProto === 'VLESS' ? 'UUID' : 'Логин'} />
+                    </div>
+                    {#if customProto !== 'VLESS'}
+                      <div class="pass-wrap">
+                        <input
+                          type={customShowPass ? 'text' : 'password'}
+                          class="mono"
+                          bind:value={customPass}
+                          oninput={() => customDirty = true}
+                          placeholder={customHasPass ? 'Сохранён (оставьте пустым)' : 'Пароль'}
+                        />
+                        <button type="button" class="eye-btn" aria-label="Показать пароль" onclick={() => customShowPass = !customShowPass}>
+                          {#if customShowPass}<EyeOff size={14} />{:else}<Eye size={14} />{/if}
+                        </button>
+                      </div>
+                    {/if}
+                    <button class="primary" disabled={busy}>Сохранить прокси</button>
+                  </form>
+                {/if}
+              </section>
+            {/if}
+          {/snippet}
+
+          {#snippet updatesCard()}
+            <section class="hp-card stack">
+              <div class="between">
+                <div class="card-head">
+                  <span class="section-title">Обновления</span>
+                  <small class="mono muted">{update ? `v${update.installed}` : 'Проверка версии'}</small>
+                </div>
+                <button type="button" class="small" disabled={busy || update?.active} onclick={() => run('update-check', { channel })}>
+                  <RefreshCw size={13} /> Проверить
+                </button>
+              </div>
+              {#if update?.paused}
+                <p class="notice warning">Администратор приостановил обновления.</p>
+              {:else if update?.notice}
+                <p class="muted">{update.notice}</p>
+              {/if}
+              {#if update?.confirm}
+                <button type="button" class="primary small" disabled={busy} onclick={() => run('update-confirm')}>Подтвердить установку</button>
+              {:else if update?.offer?.channel === channel}
+                <div class="between">
+                  <span>Доступна v{update.offer.version}</span>
+                  {#if update.allowed}
+                    <button type="button" class="primary small" disabled={busy} onclick={() => run('update-install', { channel, version: update?.offer?.version })}>
+                      <Download size={13} /> Установить
+                    </button>
+                  {:else}
+                    <button type="button" class="small" disabled={busy} onclick={() => run('update-permission')}>Разрешить установку</button>
+                  {/if}
+                </div>
+              {/if}
+            </section>
+          {/snippet}
+
+          {#if !isServerMode || settingsSub === 'agent'}
+            {#if !android}
+              <div class="settings-grid">
+                <div class="stack">
+                  {#if data.windows && desktop}
+                    <section class="hp-card flush">
+                      <div class="card-bar between">
+                        <div class="flex">
+                          <Monitor size={14} />
+                          <span class="section-title">Приложение Windows</span>
+                        </div>
+                        {#if desktop.appDir}
+                          <small class="mono muted path-chip" title={desktop.appDir}>{desktop.appDir}</small>
+                        {/if}
+                      </div>
+                      <div class="list-divide">
+                        <div class="setting-row between">
+                          <span>Запускать при входе в Windows</span>
+                          <button
+                            type="button"
+                            class="hp-toggle"
+                            role="switch"
+                            aria-checked={desktop.autostart}
+                            aria-label="Запускать при входе в Windows"
+                            disabled={busy}
+                            onclick={() => run('desktop-settings-set', { autostart: !desktop?.autostart })}
+                          ><span class="hp-toggle-thumb"></span></button>
+                        </div>
+                        <div class="setting-row between">
+                          <span>Запускать свёрнутым в трей</span>
+                          <button
+                            type="button"
+                            class="hp-toggle"
+                            role="switch"
+                            aria-checked={desktop.startMinimized}
+                            aria-label="Запускать свёрнутым в трей"
+                            disabled={busy}
+                            onclick={() => run('desktop-settings-set', { startMinimized: !desktop?.startMinimized })}
+                          ><span class="hp-toggle-thumb"></span></button>
+                        </div>
+                        <div class="setting-row between">
+                          <span>Включать прокси при запуске</span>
+                          <button
+                            type="button"
+                            class="hp-toggle"
+                            role="switch"
+                            aria-checked={desktop.autoConnect}
+                            aria-label="Включать прокси при запуске"
+                            disabled={busy}
+                            onclick={() => run('desktop-settings-set', { autoConnect: !desktop?.autoConnect })}
+                          ><span class="hp-toggle-thumb"></span></button>
+                        </div>
+                        {#if isServerMode}
+                          <div class="setting-row between">
+                            <span>Автовосстановление сервера при сбое</span>
+                            <button
+                              type="button"
+                              class="hp-toggle"
+                              role="switch"
+                              aria-checked={desktop.serverAutoRestart}
+                              aria-label="Автовосстановление сервера"
+                              disabled={busy}
+                              onclick={() => run('desktop-settings-set', { serverAutoRestart: !desktop?.serverAutoRestart })}
+                            ><span class="hp-toggle-thumb"></span></button>
+                          </div>
+                          <div class="setting-row between">
+                            <div class="card-head">
+                              <span>Управление и перенос</span>
+                              <small class="muted">Закройте через трей перед переносом папки</small>
+                            </div>
+                            <div class="flex">
+                              <button type="button" class="small" disabled={busy} onclick={() => void restartServerFromDesktop()}>
+                                <RefreshCw size={13} /> Перезапустить
+                              </button>
+                              <button type="button" class="small ghost" onclick={() => void openServerFolder()}>
+                                Папка
+                              </button>
+                            </div>
+                          </div>
+                        {/if}
+                      </div>
+                    </section>
+                  {/if}
+                  {@render sourceCard()}
+                </div>
+
+                <div class="stack">
+                  {#if data.windows}
+                    <section class="hp-card flush">
+                      <div class="card-bar between">
+                        <span class="section-title">Сеть и локальный прокси</span>
+                      </div>
+                      <div class="list-divide">
+                        <div class="setting-row between">
+                          <div class="card-head">
+                            <strong>Системный TUN</strong>
+                            <small class="muted">
+                              {desktop?.tunTaskInstalled ? 'Перехват всего ПК без запроса UAC' : 'Для работы без UAC настройте задачу Windows'}
+                            </small>
+                          </div>
+                          <div class="flex">
+                            {#if desktop && !desktop.tunTaskInstalled && !data.strict}
+                              <button type="button" class="small" disabled={busy} onclick={() => run('install-tun-task')}>Без UAC</button>
+                            {/if}
+                            {#if !data.strict}
+                              <button
+                                type="button"
+                                class="hp-toggle"
+                                role="switch"
+                                aria-checked={Boolean(data.tun)}
+                                aria-label="Системный TUN"
+                                disabled={busy || (configMode === 'subscription' && !data.revision)}
+                                onclick={() => run('windows-tun', { tun: !data?.tun })}
+                              ><span class="hp-toggle-thumb"></span></button>
+                            {/if}
+                          </div>
+                        </div>
+
+                        <div class="setting-row between">
+                          <span>Локальный порт</span>
+                          <input
+                            type="number"
+                            min="1024"
+                            max="65531"
+                            class="mono port-input"
+                            bind:value={proxyPortInput}
+                            oninput={() => proxyDirty = true}
+                            onchange={() => saveProxySettings()}
+                          />
+                        </div>
+                      </div>
+                      <details class="adv-details">
+                        <summary>Расширенные параметры локального прокси</summary>
+                        <form class="stack adv-form" onsubmit={saveProxySettings}>
+                          <div class="field-row">
+                            <label>Адрес
+                              <select bind:value={proxyBind} onchange={() => proxyDirty = true}>
+                                <option value="127.0.0.1">Только этот ПК (127.0.0.1)</option>
+                                <option value="0.0.0.0">Локальная сеть (0.0.0.0)</option>
+                              </select>
+                            </label>
+                            <label>Логин
+                              <input autocomplete="off" placeholder="Без авторизации" bind:value={proxyUser} oninput={() => proxyDirty = true} />
+                            </label>
+                          </div>
+                          <label>Пароль
+                            <input type="password" autocomplete="new-password" placeholder={proxyHasPass ? 'Сохранён' : 'Не задан'} bind:value={proxyPass} oninput={() => proxyDirty = true} />
+                          </label>
+                          <button type="submit" class="small" disabled={busy}>Сохранить</button>
+                        </form>
+                      </details>
+                    </section>
+                  {/if}
+                  {@render updatesCard()}
                 </div>
               </div>
             {:else}
-              <form class="stack sub-box" onsubmit={e => { e.preventDefault(); void saveCustomProxyForm(false) }}>
-                <div class="proto-row">
-                  <select bind:value={customProto} onchange={() => customDirty = true}>
-                    <option value="HTTP">HTTP</option>
-                    <option value="SOCKS5">SOCKS5</option>
-                    <option value="VLESS">VLESS</option>
-                  </select>
-                  <input class="mono" bind:value={customHost} oninput={() => customDirty = true} placeholder="Сервер" required />
-                </div>
-                <div class="field-row">
-                  <input type="number" min="1" max="65535" class="mono" bind:value={customPort} oninput={() => customDirty = true} placeholder="Порт" required />
-                  <input class="mono" bind:value={customUser} oninput={() => customDirty = true} placeholder={customProto === 'VLESS' ? 'UUID' : 'Логин'} />
-                </div>
-                {#if customProto !== 'VLESS'}
-                  <div class="pass-wrap">
-                    <input
-                      type={customShowPass ? 'text' : 'password'}
-                      class="mono"
-                      bind:value={customPass}
-                      oninput={() => customDirty = true}
-                      placeholder={customHasPass ? 'Сохранён (оставьте пустым)' : 'Пароль'}
-                    />
-                    <button type="button" class="eye-btn" aria-label="Показать пароль" onclick={() => customShowPass = !customShowPass}>
-                      {#if customShowPass}<EyeOff size={14} />{:else}<Eye size={14} />{/if}
-                    </button>
-                  </div>
-                {/if}
-                <button class="primary" disabled={busy}>Сохранить прокси</button>
-              </form>
-            {/if}
-          </section>
+              {@render sourceCard()}
 
-          {#if data.windows}
-            <section class="hp-card flush">
-              <div class="list-divide">
-                <div class="setting-row between">
-                  <div class="card-head">
-                    <strong>Системный TUN</strong>
-                    <small class="muted">
-                      {desktop?.tunTaskInstalled ? 'Перехват всего ПК без запроса UAC' : 'Для работы без UAC настройте задачу Windows'}
-                    </small>
-                  </div>
-                  <div class="flex">
-                    {#if desktop && !desktop.tunTaskInstalled && !data.strict}
-                      <button type="button" class="small" disabled={busy} onclick={() => run('install-tun-task')}>Без UAC</button>
-                    {/if}
-                    {#if !data.strict}
+              {#if android}
+                <section class="hp-card flush">
+                  <div class="list-divide">
+                    <div class="setting-row between">
+                      <span>Автозапуск после перезагрузки</span>
                       <button
                         type="button"
                         class="hp-toggle"
                         role="switch"
-                        aria-checked={Boolean(data.tun)}
-                        aria-label="Системный TUN"
-                        disabled={busy || (configMode === 'subscription' && !data.revision)}
-                        onclick={() => run('windows-tun', { tun: !data?.tun })}
+                        aria-checked={Boolean(data.autoStart)}
+                        aria-label="Автозапуск после перезагрузки"
+                        disabled={busy}
+                        onclick={() => run('android-autostart', { autoStart: !data?.autoStart })}
                       ><span class="hp-toggle-thumb"></span></button>
+                    </div>
+                    {#if data.alwaysOn != null}
+                      <div class="setting-row between">
+                        <span>Always-on VPN</span>
+                        <span class="badge" class:ok={data.alwaysOn}>{data.alwaysOn ? 'Включено' : 'Выключено'}</span>
+                      </div>
+                      <div class="setting-row between">
+                        <span>Блокировать без VPN</span>
+                        <span class="badge" class:ok={data.lockdown}>{data.lockdown ? 'Включено' : 'Выключено'}</span>
+                      </div>
                     {/if}
                   </div>
-                </div>
-
-                {#if desktop}
-                  <div class="setting-row between">
-                    <span>Запускать при входе в Windows</span>
-                    <button
-                      type="button"
-                      class="hp-toggle"
-                      role="switch"
-                      aria-checked={desktop.autostart}
-                      aria-label="Запускать при входе в Windows"
-                      disabled={busy}
-                      onclick={() => run('desktop-settings-set', { autostart: !desktop?.autostart })}
-                    ><span class="hp-toggle-thumb"></span></button>
+                  <div class="setting-row">
+                    <button type="button" class="small full-w" disabled={busy} onclick={() => run('vpn-settings')}>
+                      <Settings size={14} /> Настройки VPN Android
+                    </button>
                   </div>
-                  <div class="setting-row between">
-                    <span>Включать прокси при запуске</span>
-                    <button
-                      type="button"
-                      class="hp-toggle"
-                      role="switch"
-                      aria-checked={desktop.autoConnect}
-                      aria-label="Включать прокси при запуске"
-                      disabled={busy}
-                      onclick={() => run('desktop-settings-set', { autoConnect: !desktop?.autoConnect })}
-                    ><span class="hp-toggle-thumb"></span></button>
-                  </div>
-                {/if}
-
-                <div class="setting-row between">
-                  <span>Локальный порт</span>
-                  <input
-                    type="number"
-                    min="1024"
-                    max="65531"
-                    class="mono port-input"
-                    bind:value={proxyPortInput}
-                    oninput={() => proxyDirty = true}
-                    onchange={() => saveProxySettings()}
-                  />
-                </div>
-              </div>
-              <details class="adv-details">
-                <summary>Расширенные параметры локального прокси</summary>
-                <form class="stack adv-form" onsubmit={saveProxySettings}>
-                  <div class="field-row">
-                    <label>Адрес
-                      <select bind:value={proxyBind} onchange={() => proxyDirty = true}>
-                        <option value="127.0.0.1">Только этот ПК (127.0.0.1)</option>
-                        <option value="0.0.0.0">Локальная сеть (0.0.0.0)</option>
-                      </select>
-                    </label>
-                    <label>Логин
-                      <input autocomplete="off" placeholder="Без авторизации" bind:value={proxyUser} oninput={() => proxyDirty = true} />
-                    </label>
-                  </div>
-                  <label>Пароль
-                    <input type="password" autocomplete="new-password" placeholder={proxyHasPass ? 'Сохранён' : 'Не задан'} bind:value={proxyPass} oninput={() => proxyDirty = true} />
-                  </label>
-                  <button type="submit" class="small" disabled={busy}>Сохранить</button>
-                </form>
-              </details>
-            </section>
-          {/if}
-
-          {#if android}
-            <section class="hp-card flush">
-              <div class="list-divide">
-                <div class="setting-row between">
-                  <span>Автозапуск после перезагрузки</span>
-                  <button
-                    type="button"
-                    class="hp-toggle"
-                    role="switch"
-                    aria-checked={Boolean(data.autoStart)}
-                    aria-label="Автозапуск после перезагрузки"
-                    disabled={busy}
-                    onclick={() => run('android-autostart', { autoStart: !data?.autoStart })}
-                  ><span class="hp-toggle-thumb"></span></button>
-                </div>
-                {#if data.alwaysOn != null}
-                  <div class="setting-row between">
-                    <span>Always-on VPN</span>
-                    <span class="badge" class:ok={data.alwaysOn}>{data.alwaysOn ? 'Включено' : 'Выключено'}</span>
-                  </div>
-                  <div class="setting-row between">
-                    <span>Блокировать без VPN</span>
-                    <span class="badge" class:ok={data.lockdown}>{data.lockdown ? 'Включено' : 'Выключено'}</span>
-                  </div>
-                {/if}
-              </div>
-              <div class="setting-row">
-                <button type="button" class="small full-w" disabled={busy} onclick={() => run('vpn-settings')}>
-                  <Settings size={14} /> Настройки VPN Android
-                </button>
-              </div>
-              <details class="adv-details" ontoggle={e => { if (e.currentTarget.open && !apps.length) void run('list-apps') }}>
-                <summary>Исключения из VPN ({excludedApps.length})</summary>
-                <div class="stack adv-form">
-                  {#each excludedApps as name (name)}
-                    <div class="between row-sm">
-                      <span class="mono">{name}</span>
-                      <button type="button" class="small" disabled={busy} onclick={() => run('vpn-exclusion', { package: name, excluded: false })}>Вернуть</button>
-                    </div>
-                  {/each}
-                  <input type="search" placeholder="Поиск приложения для исключения" bind:value={exclusionSearch} />
-                  <div class="app-scroll">
-                    {#each availableExclusions.slice(0, 12) as item (item.path)}
-                      <div class="between row-sm">
-                        <span class="card-head">
-                          <strong>{item.name}</strong>
-                          <small class="mono muted">{item.path}</small>
-                        </span>
-                        <button type="button" class="small" disabled={!canExclude} onclick={() => run('vpn-exclusion', { package: item.path, excluded: true })}>Исключить</button>
+                  <details class="adv-details" ontoggle={e => { if (e.currentTarget.open && !apps.length) void run('list-apps') }}>
+                    <summary>Исключения из VPN ({excludedApps.length})</summary>
+                    <div class="stack adv-form">
+                      {#each excludedApps as name (name)}
+                        <div class="between row-sm">
+                          <span class="mono">{name}</span>
+                          <button type="button" class="small" disabled={busy} onclick={() => run('vpn-exclusion', { package: name, excluded: false })}>Вернуть</button>
+                        </div>
+                      {/each}
+                      <input type="search" placeholder="Поиск приложения для исключения" bind:value={exclusionSearch} />
+                      <div class="app-scroll">
+                        {#each availableExclusions.slice(0, 12) as item (item.path)}
+                          <div class="between row-sm">
+                            <span class="card-head">
+                              <strong>{item.name}</strong>
+                              <small class="mono muted">{item.path}</small>
+                            </span>
+                            <button type="button" class="small" disabled={!canExclude} onclick={() => run('vpn-exclusion', { package: item.path, excluded: true })}>Исключить</button>
+                          </div>
+                        {/each}
                       </div>
-                    {/each}
-                  </div>
-                  <form class="inline-add" onsubmit={updateExclusion}>
-                    <input class="mono" placeholder="com.example.app" bind:value={exclusionPackage} />
-                    <button type="submit" class="small" disabled={!canExclude || !exclusionPackage.trim()}>+</button>
-                  </form>
-                </div>
-              </details>
-            </section>
-          {/if}
-
-          {#if !android}
-            <section class="hp-card stack">
-              <span class="section-label">Проверка домена</span>
-              <form class="inline-add" onsubmit={e => { e.preventDefault(); void run('explain', { host: testHost }) }}>
-                <input class="mono" bind:value={testHost} placeholder="openai.com" required />
-                <button type="submit" class="small" disabled={busy}>Проверить</button>
-              </form>
-              {#if explanation}
-                <div class="diag-res">
-                  {actionNames[explanation.action]} · {explanation.groupName ? `Группа «${explanation.groupName}»` : explanation.scope}
-                </div>
+                      <form class="inline-add" onsubmit={updateExclusion}>
+                        <input class="mono" placeholder="com.example.app" bind:value={exclusionPackage} />
+                        <button type="submit" class="small" disabled={!canExclude || !exclusionPackage.trim()}>+</button>
+                      </form>
+                    </div>
+                  </details>
+                </section>
               {/if}
-            </section>
-          {/if}
 
-          <section class="hp-card stack">
-            <div class="between">
-              <div class="card-head">
-                <span class="section-title">Обновления</span>
-                <small class="mono muted">{update ? `v${update.installed}` : 'Проверка версии'}</small>
-              </div>
-              <button type="button" class="small" disabled={busy || update?.active} onclick={() => run('update-check', { channel })}>
-                <RefreshCw size={13} /> Проверить
-              </button>
-            </div>
-            {#if update?.paused}
-              <p class="notice warning">Администратор приостановил обновления.</p>
-            {:else if update?.notice}
-              <p class="muted">{update.notice}</p>
+              {@render updatesCard()}
             {/if}
-            {#if update?.confirm}
-              <button type="button" class="primary small" disabled={busy} onclick={() => run('update-confirm')}>Подтвердить установку</button>
-            {:else if update?.offer?.channel === channel}
-              <div class="between">
-                <span>Доступна v{update.offer.version}</span>
-                {#if update.allowed}
-                  <button type="button" class="primary small" disabled={busy} onclick={() => run('update-install', { channel, version: update?.offer?.version })}>
-                    <Download size={13} /> Установить
-                  </button>
-                {:else}
-                  <button type="button" class="small" disabled={busy} onclick={() => run('update-permission')}>Разрешить установку</button>
-                {/if}
-              </div>
-            {/if}
-          </section>
+          {/if}
+        </div>
+      {/if}
+      {#if isServerMode}
+        <div class="server-embed-wrap" hidden={!(isServerTab || (tab === 'settings' && settingsSub === 'server'))}>
+          <AdminApp
+            bind:this={adminRef}
+            embedded
+            externalView={adminExternalView}
+            hideDesktopAppSettings
+            onHealthChange={(ok: boolean) => { serverHealthOk = ok }}
+            onDataLoaded={(state: AdminState) => {
+              serverProxiesCount = state.proxies.length
+              const active = state.devices.filter(d => d.status !== 'revoked' && !d.expired)
+              serverDevicesCount = active.length
+              serverOnlineDevices = active.filter(d => d.online).length
+            }}
+            onNavigate={(next) => {
+              if (next === 'settings') {
+                tab = 'settings'
+                settingsSub = 'server'
+              } else {
+                tab = `srv-${next}`
+              }
+            }}
+            onStateMutated={() => { void syncAgentAfterServerChange() }}
+          />
         </div>
       {/if}
     </main>
@@ -1412,10 +2176,16 @@
         </button>
       </nav>
     {/if}
+    </div>
   </div>
 {/if}
 
-<dialog bind:this={resourceModal} onclick={e => { if (e.target === resourceModal) resourceModal?.close() }}>
+<dialog
+  bind:this={resourceModal}
+  onpointerdown={e => { resourceBackdropDown = e.target === resourceModal }}
+  onclick={e => { if (resourceBackdropDown && e.target === resourceModal) resourceModal?.close(); resourceBackdropDown = false }}
+  onclose={() => { resourceBackdropDown = false }}
+>
   <div class="stack">
     <div class="between">
       <h2>Добавить ресурс</h2>
@@ -1494,29 +2264,132 @@
 <style>
   .shell-frame {
     min-height: 100vh;
-    max-width: 720px;
-    margin: 0 auto;
+    width: 100%;
     display: flex;
     flex-direction: column;
     background: #0E0E11;
-    border-left: 1px solid rgba(255, 255, 255, 0.07);
-    border-right: 1px solid rgba(255, 255, 255, 0.07);
   }
-  .shell-frame.mobile-frame { max-width: 480px; background: var(--hp-bg); border: 0; }
+  .shell-frame.desktop-full { max-width: none; margin: 0; border: 0; }
+  .shell-frame.desktop-shell {
+    max-width: none;
+    margin: 0;
+    border: 0;
+    display: grid;
+    grid-template-columns: 230px minmax(0, 1fr);
+    min-height: 100vh;
+    background: var(--hp-bg);
+  }
+  .shell-frame.mobile-frame { max-width: 480px; margin: 0 auto; background: var(--hp-bg); border: 0; }
+
+  .agent-aside {
+    position: sticky;
+    top: 0;
+    height: 100vh;
+    overflow-y: auto;
+    padding: 16px 12px;
+    border-right: 1px solid var(--hp-border);
+    background: #09090B;
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+  }
+  .aside-brand { padding: 4px 8px 6px; }
+  .aside-nav { display: grid; gap: 3px; }
+  .aside-nav button {
+    justify-content: flex-start;
+    background: transparent;
+    border-color: transparent;
+    color: #A1A1AA;
+    width: 100%;
+    font-size: .82rem;
+    font-weight: 500;
+    border-radius: 10px;
+    padding: 8px 12px;
+  }
+  .aside-nav button:hover { color: #FFFFFF; background: rgba(255, 255, 255, 0.04); border-color: transparent; }
+  .aside-nav button.current {
+    background: rgba(255, 255, 255, 0.09);
+    color: #FFFFFF;
+    border-color: rgba(255, 255, 255, 0.08);
+  }
+  .aside-group-label {
+    font-size: .65rem;
+    font-weight: 600;
+    letter-spacing: .07em;
+    text-transform: uppercase;
+    color: #71717A;
+    padding: 4px 12px 2px;
+  }
+  .aside-group-label:not(:first-child) { margin-top: 10px; }
+  .aside-footer {
+    margin-top: auto;
+    padding: 6px;
+    border-radius: 12px;
+    border: 1px solid rgba(255, 255, 255, 0.06);
+    background: rgba(255, 255, 255, 0.02);
+    gap: 2px;
+  }
+  .aside-tun, .aside-addr { width: 100%; justify-content: flex-start; padding: 6px 8px; border-radius: 8px; }
+  .aside-addr { justify-content: space-between; }
+
+  .agent-workspace { min-width: 0; min-height: 100vh; display: flex; flex-direction: column; background: #0E0E11; }
+  .mobile-workspace { flex: 1; display: flex; flex-direction: column; min-width: 0; }
+
   .app-header {
-    padding: max(12px, env(safe-area-inset-top)) 18px 12px;
-    border-bottom: 1px solid rgba(255, 255, 255, 0.07);
-    background: #0E0E11;
+    min-height: 54px;
+    padding: max(10px, env(safe-area-inset-top)) clamp(18px, 3vw, 28px) 10px;
+    border-bottom: 1px solid var(--hp-border);
+    background: #09090B;
+    color: #A1A1AA;
+    font-size: .8rem;
     gap: 10px;
   }
+  .header-context { color: #D4D4D8; font-weight: 500; }
+  .header-statuses { gap: 8px; }
+  .status-chip {
+    display: inline-flex;
+    align-items: center;
+    padding: 4px 10px;
+    border-radius: 999px;
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    background: rgba(255, 255, 255, 0.035);
+  }
   .mobile-frame .app-header { background: var(--hp-surface); padding-inline: 14px; }
-  .top-tabs { display: inline-grid; grid-auto-flow: column; grid-auto-columns: max-content; }
+  .desktop-full .app-header { background: #09090B; }
   .stage-center { flex: 1; display: grid; place-items: center; padding: 24px; }
-  .stage-body { flex: 1; padding: 18px; overflow-y: auto; }
+  .stage-body { flex: 1; padding: 18px; overflow-y: auto; align-content: start; }
+  .agent-content {
+    width: 100%;
+    max-width: 1120px;
+    margin: 0 auto;
+    padding: 20px clamp(18px, 3vw, 28px) 32px;
+    gap: 16px;
+    align-content: start;
+  }
+  .page-title { min-height: 34px; }
+  .page-title h1 { font-size: 1.3rem; font-weight: 600; color: #FFFFFF; margin: 0; }
   .mobile-frame .stage-body { padding: 14px; padding-bottom: 84px; }
 
-  .onboarding-card { width: min(100%, 380px); padding: 24px; gap: 18px; }
-  .onboarding-wrap { max-width: 380px; margin: 16px auto; }
+  .banner-card { padding: 16px 18px; gap: 10px; }
+  .banner-warn {
+    border-color: rgba(245, 158, 11, 0.25);
+    background: linear-gradient(180deg, rgba(245, 158, 11, 0.06), rgba(18, 18, 21, 0.96));
+  }
+  .banner-btn { align-self: flex-start; }
+  .server-embed-wrap[hidden] { display: none; }
+
+  .mode-switch-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 16px;
+    flex-wrap: wrap;
+  }
+  .mode-switch-seg { min-width: 260px; }
+  .sub-tabs { width: fit-content; max-width: 100%; }
+
+  .onboarding-card { width: min(100%, 420px); padding: 24px; gap: 18px; }
+  .onboarding-wrap { width: min(100%, 460px); margin: 0 auto; }
   .center-stack { display: grid; gap: 8px; justify-items: center; text-align: center; }
   .center-row { justify-content: center; }
   .choice-card { width: 100%; text-align: left; padding: 14px 16px; border-radius: 14px; }
@@ -1524,8 +2397,57 @@
   .field-title { font-size: .82rem; font-weight: 600; color: #FFFFFF; }
   .flex-1 { flex: 1; }
 
-  .home-panel { max-width: 460px; margin: 4px auto; width: 100%; gap: 18px; }
-  .power-zone { display: grid; gap: 12px; justify-items: center; text-align: center; padding: 8px 0; }
+  .home-list {
+    max-width: 760px;
+    margin: 0 auto;
+    width: 100%;
+    display: grid;
+    gap: 12px;
+    align-content: start;
+  }
+  .home-panel { max-width: 460px; margin: 4px auto; width: 100%; display: grid; gap: 18px; }
+  .home-card { padding: 22px; gap: 18px; }
+  .power-hero { padding: 18px 20px; gap: 12px; }
+  .power-hero-top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 16px;
+    flex-wrap: wrap;
+  }
+  .power-hero-main {
+    display: flex;
+    align-items: center;
+    gap: 14px;
+    min-width: 0;
+  }
+  .power-btn.compact {
+    width: 54px;
+    height: 54px;
+    border-radius: 15px;
+    flex: none;
+  }
+  .power-status.left { text-align: left; min-width: 0; }
+  .hero-mode { min-width: 280px; flex: 0 1 320px; }
+  .home-row { padding: 12px 16px; gap: 12px; }
+  .home-row-title { font-size: .84rem; font-weight: 500; color: #F4F4F5; }
+  .mini-res-row { padding: 10px 16px; font-size: .8rem; }
+  .compact-empty { gap: 10px; }
+  .resources-grid { display: grid; gap: 16px; align-content: start; }
+  .resources-grid.desktop-two-col { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .settings-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 16px;
+    align-items: start;
+  }
+  .path-chip {
+    max-width: 210px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .power-zone { display: grid; gap: 12px; justify-items: center; text-align: center; padding: 4px 0; }
   .power-btn {
     width: 68px;
     height: 68px;
@@ -1560,8 +2482,14 @@
   .mini { padding: 2px; border-radius: 9px; }
   .mini > button { min-height: 24px; padding: 2px 9px; font-size: .74rem; border-radius: 7px; }
 
-  .node-list { gap: 6px; }
-  .node-label { font-size: .74rem; font-weight: 500; color: #A1A1AA; padding-left: 2px; }
+  .node-list { gap: 10px; }
+  .node-label {
+    font-size: .72rem;
+    font-weight: 600;
+    letter-spacing: .04em;
+    text-transform: uppercase;
+    color: #A1A1AA;
+  }
   .proxy-pick {
     width: 100%;
     padding: 10px 14px;
@@ -1575,12 +2503,7 @@
   .node-dot { width: 8px; height: 8px; border-radius: 999px; background: #52525B; flex: none; }
   .node-dot.on { background: #F4F4F5; }
 
-  .agent-footer {
-    padding-top: 12px;
-    border-top: 1px solid rgba(255, 255, 255, 0.06);
-    font-size: .76rem;
-  }
-  .tun-pill, .addr-copy {
+  .tun-pill {
     background: transparent;
     border-color: transparent;
     min-height: 28px;
@@ -1588,7 +2511,7 @@
     color: #A1A1AA;
     font-size: .76rem;
   }
-  .tun-pill:hover:not(:disabled), .addr-copy:hover:not(:disabled) {
+  .tun-pill:hover:not(:disabled) {
     background: rgba(255, 255, 255, 0.05);
     border-color: transparent;
     color: #FFFFFF;
@@ -1774,8 +2697,28 @@
   .toast-dot.success { background: #34D399; }
   .toast-dot.warn { background: #FBBF24; }
 
+  @media (max-width: 960px) {
+    .resources-grid.desktop-two-col, .settings-grid { grid-template-columns: 1fr; }
+  }
+  @media (max-width: 800px) {
+    .shell-frame.desktop-shell { display: flex; flex-direction: column; }
+    .agent-aside {
+      position: static;
+      height: auto;
+      gap: 10px;
+      padding: 12px;
+      border-right: 0;
+      border-bottom: 1px solid var(--hp-border);
+    }
+    .aside-nav { display: flex; flex-wrap: wrap; }
+    .aside-nav button { width: auto; min-height: 34px; }
+    .aside-group-label { display: none; }
+    .aside-footer { display: none; }
+  }
+  @media (max-width: 640px) {
+    .hero-mode { width: 100%; flex: 1 1 100%; min-width: 0; }
+  }
   @media (max-width: 420px) {
     .app-header { padding: 10px 12px; }
-    .top-tabs > button { padding: 5px 8px; font-size: .72rem; }
   }
 </style>

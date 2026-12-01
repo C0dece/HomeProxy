@@ -191,3 +191,72 @@ func TestUniversalInvitesAccessControlAndSharedGroups(t *testing.T) {
 		t.Fatalf("expected empty devices after clearing history, got %+v", st.Devices)
 	}
 }
+
+func TestUpdateDevice(t *testing.T) {
+	s, adminToken := testServer(t, "http://127.0.0.1:80/probe")
+	h := s.handler()
+
+	invRec := doJSON(t, h, "POST", "/api/v1/admin/invites", adminToken, map[string]any{
+		"label": "Laptop", "linkType": "temp", "durationMinutes": 60, "canEditGlobal": false, "universal": true,
+	})
+	if invRec.Code != 201 {
+		t.Fatalf("invite: %d %s", invRec.Code, invRec.Body.String())
+	}
+	var inv struct {
+		ID string `json:"id"`
+	}
+	_ = json.Unmarshal(invRec.Body.Bytes(), &inv)
+
+	updRec := doJSON(t, h, "PUT", "/api/v1/admin/devices/"+inv.ID, adminToken, map[string]any{
+		"label":         "Workstation",
+		"accessEnabled": false,
+		"canEditGlobal": true,
+		"linkType":      "permanent",
+	})
+	if updRec.Code != 200 {
+		t.Fatalf("update to permanent: %d %s", updRec.Code, updRec.Body.String())
+	}
+
+	readState := func() (string, bool, bool, string, int64) {
+		stRec := doJSON(t, h, "GET", "/api/v1/admin/state", adminToken, nil)
+		if stRec.Code != 200 {
+			t.Fatalf("state: %d %s", stRec.Code, stRec.Body.String())
+		}
+		var st struct {
+			Devices []struct {
+				ID            string `json:"id"`
+				Label         string `json:"label"`
+				AccessEnabled bool   `json:"accessEnabled"`
+				CanEditGlobal bool   `json:"canEditGlobal"`
+				LinkType      string `json:"linkType"`
+				AccessExpires int64  `json:"accessExpires"`
+			} `json:"devices"`
+		}
+		_ = json.Unmarshal(stRec.Body.Bytes(), &st)
+		for _, d := range st.Devices {
+			if d.ID == inv.ID {
+				return d.Label, d.AccessEnabled, d.CanEditGlobal, d.LinkType, d.AccessExpires
+			}
+		}
+		t.Fatalf("device %s not found in state", inv.ID)
+		return "", false, false, "", 0
+	}
+
+	lbl, acc, glob, ltype, exp := readState()
+	if lbl != "Workstation" || acc || !glob || ltype != "permanent" || exp != 0 {
+		t.Fatalf("unexpected permanent state: label=%q access=%v global=%v linkType=%q exp=%d", lbl, acc, glob, ltype, exp)
+	}
+
+	updTemp := doJSON(t, h, "PUT", "/api/v1/admin/devices/"+inv.ID, adminToken, map[string]any{
+		"accessEnabled":   true,
+		"linkType":        "temp",
+		"durationMinutes": 120,
+	})
+	if updTemp.Code != 200 {
+		t.Fatalf("update back to temp: %d %s", updTemp.Code, updTemp.Body.String())
+	}
+	lbl, acc, glob, ltype, exp = readState()
+	if lbl != "Workstation" || !acc || !glob || ltype != "temp" || exp <= time.Now().Unix() {
+		t.Fatalf("unexpected temp state: label=%q access=%v global=%v linkType=%q exp=%d", lbl, acc, glob, ltype, exp)
+	}
+}

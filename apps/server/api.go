@@ -431,7 +431,7 @@ func (s *server) invite(w http.ResponseWriter, r *http.Request) {
 	if !report(w, err) {
 		send(w, 201, obj{
 			"id":            id,
-			"link":          strings.TrimRight(s.cfg.PublicURL, "/") + "/connect#" + token,
+			"link":          strings.TrimRight(s.effectivePublicURL(), "/") + "/connect#" + token,
 			"subUrl":        s.subURL(token),
 			"expires":       expiry,
 			"accessExpires": accessExpires,
@@ -444,7 +444,7 @@ func (s *server) subURL(token string) string {
 	if token == "" {
 		return ""
 	}
-	return strings.TrimRight(s.cfg.PublicURL, "/") + "/api/sub/singbox?token=" + url.QueryEscape(token)
+	return strings.TrimRight(s.effectivePublicURL(), "/") + "/api/sub/singbox?token=" + url.QueryEscape(token)
 }
 
 func (s *server) connect(w http.ResponseWriter, r *http.Request) {
@@ -555,6 +555,103 @@ func (s *server) deviceAccess(w http.ResponseWriter, r *http.Request) {
 	})
 	if !report(w, err) {
 		w.WriteHeader(204)
+	}
+}
+
+func (s *server) updateDevice(w http.ResponseWriter, r *http.Request) {
+	var input struct {
+		Label           *string
+		AccessEnabled   *bool
+		CanEditGlobal   *bool
+		LinkType        *string
+		DurationMinutes *int
+		UserID          *string
+	}
+	if !decode(w, r, &input) {
+		return
+	}
+	id := r.PathValue("id")
+	var label string
+	if input.Label != nil {
+		label = strings.TrimSpace(*input.Label)
+		if label == "" || len(label) > 100 {
+			fail(w, 400, "invalid_device")
+			return
+		}
+	}
+	if input.LinkType != nil && *input.LinkType != "permanent" && *input.LinkType != "temp" {
+		fail(w, 400, "invalid_device")
+		return
+	}
+	if input.DurationMinutes != nil && (*input.DurationMinutes < 1 || *input.DurationMinutes > 525600) {
+		fail(w, 400, "invalid_device")
+		return
+	}
+	err := s.mutate("device.updated", true, func(tx *sql.Tx, _ int64) error {
+		var curLabel, curUserID, curLinkType string
+		var curAccessEnabled, curCanEditGlobal, connected bool
+		var curDurationSec, curAccessExpires, curExpires int64
+		err := tx.QueryRow(`SELECT label,user_id,link_type,access_enabled=1,can_edit_global=1,
+			link_duration_sec,access_expires,expires,token_hash IS NOT NULL
+			FROM devices WHERE id=? AND revoked=0`, id).Scan(
+			&curLabel, &curUserID, &curLinkType, &curAccessEnabled, &curCanEditGlobal,
+			&curDurationSec, &curAccessExpires, &curExpires, &connected,
+		)
+		if err != nil {
+			return err
+		}
+		if input.Label != nil {
+			curLabel = label
+		}
+		if input.AccessEnabled != nil {
+			curAccessEnabled = *input.AccessEnabled
+		}
+		if input.CanEditGlobal != nil {
+			curCanEditGlobal = *input.CanEditGlobal
+		}
+		if input.UserID != nil && *input.UserID != "" {
+			if err := ensure(tx, "SELECT 1 FROM users WHERE id=?", *input.UserID); err != nil {
+				return err
+			}
+			curUserID = *input.UserID
+		}
+		now := time.Now().Unix()
+		applyTempDuration := func(mins int) {
+			curDurationSec = int64(mins) * 60
+			curAccessExpires = now + curDurationSec
+			if !connected {
+				curExpires = now + max(int64(15*60), curDurationSec)
+			}
+		}
+		if input.LinkType != nil {
+			curLinkType = *input.LinkType
+			if curLinkType == "permanent" {
+				curDurationSec = 0
+				curAccessExpires = 0
+				curExpires = 0
+			} else {
+				mins := 0
+				if input.DurationMinutes != nil {
+					mins = *input.DurationMinutes
+				} else if curDurationSec > 0 {
+					mins = int(curDurationSec / 60)
+				}
+				if mins < 1 || mins > 525600 {
+					return apiError{400, "invalid_device"}
+				}
+				applyTempDuration(mins)
+			}
+		} else if input.DurationMinutes != nil && curLinkType == "temp" {
+			applyTempDuration(*input.DurationMinutes)
+		}
+		_, err = tx.Exec(`UPDATE devices SET label=?,user_id=?,link_type=?,access_enabled=?,can_edit_global=?,
+			link_duration_sec=?,access_expires=?,expires=? WHERE id=? AND revoked=0`,
+			curLabel, curUserID, curLinkType, curAccessEnabled, curCanEditGlobal,
+			curDurationSec, curAccessExpires, curExpires, id)
+		return err
+	})
+	if !report(w, err) {
+		send(w, 200, obj{"id": id})
 	}
 }
 
@@ -775,9 +872,10 @@ func (s *server) config(w http.ResponseWriter, r *http.Request) {
 		if report(w, err) {
 			return
 		}
+		tHost, tPort := s.effectiveTunnelEndpoint()
 		result["probeUrl"] = s.cfg.ProbeURL
 		result["proxies"] = backups
-		result["home"] = endpoint{s.cfg.TunnelHost, s.cfg.TunnelPort, d.primary, d.direct, s.cfg.ServerName,
+		result["home"] = endpoint{tHost, tPort, d.primary, d.direct, s.cfg.ServerName,
 			base64.RawURLEncoding.EncodeToString(s.key.PublicKey().Bytes()), s.shortID}
 	}
 	delivered = true

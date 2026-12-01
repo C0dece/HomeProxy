@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -20,6 +21,156 @@ import (
 const serviceName = "HomeProxyServer"
 
 type managedService struct{ service *mgr.Service }
+
+type portableProcess struct {
+	image      string
+	config     string
+	currentPID int
+}
+
+func openPortableInstallation(image, configPath string, initialPID int) (installation, func(), error) {
+	if strings.TrimSpace(image) == "" {
+		return installation{}, nil, errors.New("portable update requires -server-exe")
+	}
+	absImage, err := filepath.Abs(image)
+	if err != nil {
+		return installation{}, nil, err
+	}
+	absImage = filepath.Clean(absImage)
+	if !strings.EqualFold(filepath.Base(absImage), "homeproxy-server.exe") {
+		return installation{}, nil, errors.New("portable server executable must be homeproxy-server.exe")
+	}
+	if strings.TrimSpace(configPath) == "" {
+		configPath = filepath.Join(filepath.Dir(absImage), "server.json")
+	}
+	absConfig, err := filepath.Abs(configPath)
+	if err != nil {
+		return installation{}, nil, err
+	}
+	absConfig = filepath.Clean(absConfig)
+
+	probe, discover, err := localProbeAndDiscover(absConfig)
+	if err != nil {
+		return installation{}, nil, err
+	}
+	if initialPID <= 0 {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		if discoveredPID, discoverErr := discover(ctx); discoverErr == nil && processMatchesExecutable(discoveredPID, absImage) {
+			initialPID = discoveredPID
+		}
+		cancel()
+	}
+
+	proc := &portableProcess{
+		image:      absImage,
+		config:     absConfig,
+		currentPID: initialPID,
+	}
+	return installation{
+		service:      proc,
+		image:        absImage,
+		config:       absConfig,
+		probe:        probe,
+		stateDir:     filepath.Join(filepath.Dir(absImage), ".homeproxy-updates"),
+		startTimeout: 30 * time.Second,
+	}, func() {}, nil
+}
+
+func processMatchesExecutable(pid int, expectedImage string) bool {
+	if pid <= 0 {
+		return false
+	}
+	handle, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION, false, uint32(pid))
+	if err != nil {
+		return false
+	}
+	defer windows.CloseHandle(handle)
+	buf := make([]uint16, 1024)
+	size := uint32(len(buf))
+	if err := windows.QueryFullProcessImageName(handle, 0, &buf[0], &size); err != nil {
+		return false
+	}
+	actual := filepath.Clean(windows.UTF16ToString(buf[:size]))
+	return strings.EqualFold(actual, filepath.Clean(expectedImage))
+}
+
+func (p *portableProcess) pid() (int, error) {
+	if p.currentPID <= 0 {
+		return 0, nil
+	}
+	handle, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION, false, uint32(p.currentPID))
+	if err != nil {
+		p.currentPID = 0
+		return 0, nil
+	}
+	defer windows.CloseHandle(handle)
+	var code uint32
+	if err := windows.GetExitCodeProcess(handle, &code); err != nil || code != 259 {
+		p.currentPID = 0
+		return 0, nil
+	}
+	return p.currentPID, nil
+}
+
+func (p *portableProcess) start(_ health) error {
+	cmd := exec.Command(p.image, "-config", p.config)
+	cmd.Dir = filepath.Dir(p.config)
+	cmd.SysProcAttr = &syscall.SysProcAttr{
+		CreationFlags: windows.CREATE_NEW_PROCESS_GROUP | windows.DETACHED_PROCESS | windows.CREATE_NO_WINDOW,
+	}
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	p.currentPID = cmd.Process.Pid
+	_ = cmd.Process.Release()
+	return nil
+}
+
+func (p *portableProcess) stop(ctx context.Context) error {
+	if p.currentPID <= 0 {
+		return nil
+	}
+	handle, err := windows.OpenProcess(windows.SYNCHRONIZE|windows.PROCESS_TERMINATE|windows.PROCESS_QUERY_LIMITED_INFORMATION, false, uint32(p.currentPID))
+	if err != nil {
+		p.currentPID = 0
+		return nil
+	}
+	defer windows.CloseHandle(handle)
+
+	var code uint32
+	if err := windows.GetExitCodeProcess(handle, &code); err == nil && code != 259 {
+		p.currentPID = 0
+		return nil
+	}
+
+	if eventName, err := windows.UTF16PtrFromString(fmt.Sprintf(`Local\HomeProxyServerShutdown-%d`, p.currentPID)); err == nil {
+		if event, err := windows.OpenEvent(windows.EVENT_MODIFY_STATE, false, eventName); err == nil {
+			_ = windows.SetEvent(event)
+			_ = windows.CloseHandle(event)
+		}
+	}
+
+	gracefulDeadline := time.Now().Add(15 * time.Second)
+	for time.Now().Before(gracefulDeadline) {
+		wait, err := windows.WaitForSingleObject(handle, 100)
+		if err == nil && wait == windows.WAIT_OBJECT_0 {
+			p.currentPID = 0
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		default:
+		}
+	}
+
+	if err := windows.TerminateProcess(handle, 1); err != nil {
+		return err
+	}
+	_, _ = windows.WaitForSingleObject(handle, 5000)
+	p.currentPID = 0
+	return nil
+}
 
 func openInstallation() (installation, func(), error) {
 	manager, err := mgr.Connect()

@@ -50,6 +50,11 @@ func (h serviceHandler) Execute(args []string, requests <-chan svc.ChangeRequest
 	}
 }
 
+func isWindowsService() bool {
+	service, err := svc.IsWindowsService()
+	return err == nil && service
+}
+
 func runPlatform(ctx context.Context) error {
 	service, err := svc.IsWindowsService()
 	if err != nil {

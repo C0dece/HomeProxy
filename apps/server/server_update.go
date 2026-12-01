@@ -261,14 +261,37 @@ func (s *server) applyServerUpdate(w http.ResponseWriter, r *http.Request) {
 		fail(w, http.StatusConflict, "no_update_available")
 		return
 	}
-	if err := startDetached(
-		verifierPath,
-		"-apply-service",
-		"-manifest", serverReleaseFeed+"/release.json",
-		"-signature", serverReleaseFeed+"/release.sig",
-		"-public-key", pubKeyPath,
-		"-channel", "stable",
-	); err != nil {
+	var args []string
+	if isWindowsService() {
+		args = []string{
+			"-apply-service",
+			"-manifest", serverReleaseFeed + "/release.json",
+			"-signature", serverReleaseFeed + "/release.sig",
+			"-public-key", pubKeyPath,
+			"-channel", "stable",
+		}
+	} else {
+		exePath, exeErr := os.Executable()
+		if exeErr != nil {
+			fail(w, http.StatusInternalServerError, "update_launch_failed")
+			return
+		}
+		cfgPath := s.cfgPath
+		if cfgPath == "" {
+			cfgPath, _ = resolveConfigPath("server.json")
+		}
+		args = []string{
+			"-apply-portable",
+			"-server-exe", exePath,
+			"-config", cfgPath,
+			"-server-pid", strconv.Itoa(os.Getpid()),
+			"-manifest", serverReleaseFeed + "/release.json",
+			"-signature", serverReleaseFeed + "/release.sig",
+			"-public-key", pubKeyPath,
+			"-channel", "stable",
+		}
+	}
+	if err := startDetached(verifierPath, args...); err != nil {
 		fail(w, http.StatusInternalServerError, "update_launch_failed")
 		return
 	}

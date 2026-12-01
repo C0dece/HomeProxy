@@ -1,0 +1,1665 @@
+<!DOCTYPE html>
+<html lang="ru" class="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>HomeProxy — Unified Resources &amp; Carbon UI</title>
+  <script src="https://cdn.tailwindcss.com/3.4.17"></script>
+  <script src="https://unpkg.com/lucide@0.460.0/dist/umd/lucide.min.js"></script>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet">
+  <script>
+    tailwind.config = {
+      darkMode: 'class',
+      theme: {
+        extend: {
+          fontFamily: {
+            sans: ['Inter', 'system-ui', '-apple-system', 'sans-serif'],
+            mono: ['JetBrains Mono', 'ui-monospace', 'SFMono-Regular', 'monospace'],
+          }
+        }
+      }
+    };
+  </script>
+  <style>
+    :root {
+      --hp-bg: #09090B;
+      --hp-surface: #121215;
+      --hp-elevated: #1A1A1F;
+      --hp-accent: #F4F4F5;
+      --hp-emerald: #10B981;
+    }
+    * { box-sizing: border-box; }
+    body {
+      background-color: var(--hp-bg);
+      color: #F4F4F5;
+      font-family: 'Inter', system-ui, sans-serif;
+      -webkit-font-smoothing: antialiased;
+      margin: 0;
+    }
+    select.hp-input {
+      appearance: none;
+      -webkit-appearance: none;
+      background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='14' height='14' viewBox='0 0 24 24' fill='none' stroke='%23a1a1aa' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
+      background-repeat: no-repeat;
+      background-position: right 0.65rem center;
+      padding-right: 2rem !important;
+      cursor: pointer;
+    }
+    .hp-card {
+      background: var(--hp-surface);
+      border: 1px solid rgba(255, 255, 255, 0.08);
+      box-shadow: 0 12px 32px -14px rgba(0, 0, 0, 0.7);
+    }
+    .hp-input {
+      background: #09090B;
+      border: 1px solid rgba(255, 255, 255, 0.1);
+      color: #F4F4F5;
+      transition: border-color 0.15s, box-shadow 0.15s;
+    }
+    .hp-input:focus {
+      outline: none;
+      border-color: rgba(244, 244, 245, 0.45);
+      box-shadow: 0 0 0 3px rgba(244, 244, 245, 0.08);
+    }
+    .hp-glow-active {
+      box-shadow: 0 0 32px -10px rgba(16, 185, 129, 0.32), inset 0 1px 0 rgba(255, 255, 255, 0.08);
+    }
+    .hp-glow-accent {
+      box-shadow: 0 2px 12px -2px rgba(255, 255, 255, 0.16);
+    }
+    .signal-bar {
+      animation: signalPulse 1.8s ease-in-out infinite;
+    }
+    @keyframes signalPulse {
+      0%, 100% { opacity: 1; }
+      50% { opacity: 0.5; }
+    }
+    ::-webkit-scrollbar { width: 5px; height: 5px; }
+    ::-webkit-scrollbar-track { background: transparent; }
+    ::-webkit-scrollbar-thumb { background: rgba(161, 161, 170, 0.22); border-radius: 999px; }
+  </style>
+</head>
+<body class="min-h-screen flex flex-col">
+
+  <!-- Top Suite Switcher -->
+  <header class="sticky top-0 z-40 border-b border-white/[0.07] bg-[#09090B]/90 backdrop-blur-md">
+    <div class="max-w-[1360px] mx-auto px-4 py-2.5 flex flex-wrap items-center justify-between gap-3">
+      <div class="flex items-center gap-2.5">
+        <div id="brand-logo-top"></div>
+        <span class="font-semibold text-sm tracking-tight text-zinc-100">HomeProxy</span>
+        <span class="text-[10px] font-mono px-1.5 py-0.5 rounded bg-white/[0.04] text-zinc-400 border border-white/[0.08]">Carbon · Silver</span>
+      </div>
+
+      <div class="flex items-center gap-2.5 flex-wrap">
+        <button onclick="toggleCurrentUser()" class="px-2.5 py-1.5 rounded-xl bg-[#121215] border border-white/[0.08] hover:border-white/25 text-[11px] text-zinc-300 flex items-center gap-1.5 transition" title="Переключить профиль для проверки прав на общие ресурсы">
+          <i data-lucide="user-check" class="w-3.5 h-3.5 text-zinc-300"></i>
+          <span>Профиль: <span id="active-user-label" class="text-white font-medium"></span></span>
+        </button>
+
+        <nav id="suite-nav" class="flex items-center gap-1 p-1 rounded-xl bg-[#121215] border border-white/[0.08] overflow-x-auto max-w-full">
+          <button data-app="agent" class="suite-tab px-3 py-1.5 rounded-lg text-xs font-medium flex items-center gap-1.5 transition whitespace-nowrap">
+            <i data-lucide="monitor" class="w-3.5 h-3.5"></i> ПК-агент
+          </button>
+          <button data-app="android" class="suite-tab px-3 py-1.5 rounded-lg text-xs font-medium flex items-center gap-1.5 transition whitespace-nowrap">
+            <i data-lucide="smartphone" class="w-3.5 h-3.5"></i> Android
+          </button>
+          <button data-app="extension" class="suite-tab px-3 py-1.5 rounded-lg text-xs font-medium flex items-center gap-1.5 transition whitespace-nowrap">
+            <i data-lucide="puzzle" class="w-3.5 h-3.5"></i> Расширение
+          </button>
+          <button data-app="server" class="suite-tab px-3 py-1.5 rounded-lg text-xs font-medium flex items-center gap-1.5 transition whitespace-nowrap">
+            <i data-lucide="server" class="w-3.5 h-3.5"></i> Сервер
+          </button>
+          <button data-app="tokens" class="suite-tab px-3 py-1.5 rounded-lg text-xs font-medium flex items-center gap-1.5 transition whitespace-nowrap">
+            <i data-lucide="palette" class="w-3.5 h-3.5"></i> Стиль
+          </button>
+        </nav>
+      </div>
+    </div>
+  </header>
+
+  <!-- Main Stage -->
+  <main id="app-stage" class="flex-1 max-w-[1360px] w-full mx-auto p-4 sm:p-8 flex flex-col items-center justify-start"></main>
+
+  <!-- Toast Container -->
+  <div id="toast-container" class="fixed bottom-4 right-4 z-50 flex flex-col gap-2 pointer-events-none"></div>
+
+  <!-- Modal Container -->
+  <div id="modal-backdrop" class="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm hidden items-center justify-center p-4">
+    <div id="modal-content" class="hp-card rounded-2xl w-full max-w-md p-5 border border-white/15 shadow-2xl"></div>
+  </div>
+
+  <script>
+    const state = {
+      activeApp: 'agent',
+      agentTab: 'home', // 'home' | 'resources' | 'settings'
+      androidTab: 'home', // 'home' | 'resources' | 'settings'
+      androidResSub: 'groups', // 'groups' | 'live'
+      extView: 'home', // 'home' | 'settings'
+      extMode: 'agent', // 'agent' | 'standalone'
+      extShowPass: false,
+      serverTab: 'overview', // 'overview' | 'network' | 'access' | 'settings'
+      serverNetSub: 'resources', // 'proxies' | 'resources'
+      expandedGroupId: 'res1',
+
+      currentUserId: 'u1',
+      users: [
+        { id: 'u1', name: 'Алексей', role: 'Администратор', canEditGlobal: true, devices: 2 },
+        { id: 'u2', name: 'Мария', role: 'Пользователь', canEditGlobal: false, devices: 2 },
+      ],
+
+      routingMode: 'auto', // 'off' | 'auto' | 'all'
+      autoBaseRoute: 'direct', // 'direct' (Прямой) | 'proxy' (Через прокси)
+      activeProxyId: 'de1',
+      proxies: [
+        { id: 'de1', name: 'Германия Основной', protocol: 'HTTP CONNECT', host: 'de1.proxy.example:8443', latency: 34, status: 'online' },
+        { id: 'nl1', name: 'Нидерланды Резерв', protocol: 'SOCKS5', host: 'nl1.proxy.example:1080', latency: null, status: 'offline' },
+      ],
+
+      clientConfigMode: 'subscription', // 'subscription' | 'custom'
+      showOnboarding: false,
+      onboardingStep: 'choose', // 'choose' | 'sub' | 'custom'
+      customProxyProto: 'HTTP',
+      customProxyHost: 'my-proxy.example',
+      customProxyPort: '8443',
+      customProxyUser: 'alex',
+      customProxyPass: '••••••••',
+      customProxyShowPass: false,
+      agentTunEnabled: false,
+      agentProxyHost: '127.0.0.1',
+      agentProxyPort: '17770',
+      agentAutostart: true,
+      agentAutoConnect: true,
+      androidAutoBoot: true,
+      androidAlwaysOn: true,
+      androidBlockWithoutVpn: false,
+
+      // UNIFIED RESOURCES (Groups combining apps + domains + IPs, split by storage: 'local' vs 'global')
+      resources: [
+        {
+          id: 'res1',
+          name: 'ChatGPT',
+          kind: 'app', // 'app' | 'group' | 'site'
+          storage: 'global', // 'local' | 'global'
+          route: 'proxy', // 'proxy' | 'direct' | 'block'
+          enabled: true,
+          items: [
+            { id: 'i1', value: 'openai.com', type: 'domain', enabled: true },
+            { id: 'i2', value: 'chatgpt.com', type: 'domain', enabled: true },
+            { id: 'i3', value: 'oaistatic.com', type: 'domain', enabled: true },
+            { id: 'i4', value: 'com.openai.chatgpt', type: 'app', enabled: true },
+          ]
+        },
+        {
+          id: 'res2',
+          name: 'Discord',
+          kind: 'app',
+          storage: 'global',
+          route: 'proxy',
+          enabled: true,
+          items: [
+            { id: 'i5', value: 'Discord.exe', type: 'app', enabled: true },
+            { id: 'i6', value: 'discord.com', type: 'domain', enabled: true },
+            { id: 'i7', value: 'discord.gg', type: 'domain', enabled: true },
+          ]
+        },
+        {
+          id: 'res3',
+          name: 'Рабочие ресурсы',
+          kind: 'group',
+          storage: 'local',
+          route: 'direct',
+          enabled: true,
+          items: [
+            { id: 'i8', value: '10.20.0.0/16', type: 'cidr', enabled: true },
+            { id: 'i9', value: 'dev.local', type: 'domain', enabled: true },
+            { id: 'i10', value: 'corp-vpn.exe', type: 'app', enabled: true },
+          ]
+        },
+        {
+          id: 'res4',
+          name: 'СберБанк',
+          kind: 'app',
+          storage: 'local',
+          route: 'direct',
+          enabled: true,
+          items: [
+            { id: 'i11', value: 'ru.sberbankmobile', type: 'app', enabled: true },
+            { id: 'i12', value: 'online.sberbank.ru', type: 'domain', enabled: true },
+          ]
+        },
+      ],
+
+      // Running Windows apps & Android apps that auto-populate a Resource Group with their addresses
+      appTemplates: [
+        { name: 'Cursor IDE', exe: 'Cursor.exe', path: 'C:\\Users\\Alex\\AppData\\Local\\Programs\\cursor\\Cursor.exe', platform: 'win', addresses: ['C:\\Users\\Alex\\AppData\\Local\\Programs\\cursor\\Cursor.exe', 'api2.cursor.sh', 'cursor.com'] },
+        { name: 'Spotify', exe: 'Spotify.exe', path: 'C:\\Users\\Alex\\AppData\\Roaming\\Spotify\\Spotify.exe', platform: 'win', addresses: ['C:\\Users\\Alex\\AppData\\Roaming\\Spotify\\Spotify.exe', 'scdn.co', 'spotify.com'] },
+        { name: 'OBS Studio', exe: 'obs64.exe', path: 'C:\\Program Files\\obs-studio\\bin\\64bit\\obs64.exe', platform: 'win', addresses: ['C:\\Program Files\\obs-studio\\bin\\64bit\\obs64.exe', 'obsproject.com'] },
+        { name: 'YouTube', exe: 'com.google.android.youtube', path: 'com.google.android.youtube', platform: 'android', addresses: ['com.google.android.youtube', 'youtube.com', 'googlevideo.com'] },
+        { name: 'Telegram', exe: 'org.telegram.messenger', path: 'org.telegram.messenger', platform: 'android', addresses: ['org.telegram.messenger', 't.me', 'telegram.org'] },
+      ],
+
+      liveDomains: [
+        { domain: 'api.anthropic.com', hits: 31, route: 'DIRECT', selected: true },
+        { domain: 'youtubei.googleapis.com', hits: 63, route: 'PROXY', selected: false },
+        { domain: 'cdn.oaistatic.com', hits: 14, route: 'PROXY', selected: false },
+      ],
+
+      extSite: 'chat.openai.com',
+      extSiteRoute: 'proxy', // 'auto' | 'proxy' | 'direct' | 'block'
+      extSubresources: 3,
+      extStandaloneProto: 'HTTPS',
+      extStandaloneHost: 'de1.proxy.example',
+      extStandalonePort: '8443',
+      extStandaloneUser: 'alex',
+      extStandalonePass: '••••••••••',
+      extStandaloneRules: [
+        { id: 'er1', domain: 'chat.openai.com', route: 'proxy', enabled: true },
+        { id: 'er2', domain: '*.oaistatic.com', route: 'proxy', enabled: true },
+        { id: 'er3', domain: 'dev.local', route: 'direct', enabled: true },
+        { id: 'er4', domain: 'ads.tracker.example', route: 'block', enabled: false },
+      ],
+
+      serverOverviewSub: 'active', // 'active' | 'history'
+      devices: [
+        { id: 'd1', name: 'Рабочий ПК', user: 'Алексей', platform: 'Windows', status: 'online', latency: 14, linkType: 'permanent', linkExpiry: 'Бессрочная', accessEnabled: true },
+        { id: 'd2', name: 'Pixel 8', user: 'Алексей', platform: 'Android', status: 'online', latency: 5, linkType: 'permanent', linkExpiry: 'Бессрочная', accessEnabled: true },
+        { id: 'd3', name: 'Ноутбук Марии', user: 'Мария', platform: 'Windows', status: 'offline', latency: null, linkType: 'temp', linkExpiry: 'До 28.11 · 24ч', accessEnabled: true },
+      ],
+      deviceHistory: [
+        { id: 'h1', name: 'Старый планшет', user: 'Алексей', platform: 'Android', reason: 'Ссылка закрыта', closedAt: '22.11.2026' },
+        { id: 'h2', name: 'Гостевой ПК', user: 'Мария', platform: 'Windows', reason: 'Срок 24ч истёк', closedAt: '20.11.2026' },
+      ],
+      serverAutoUpdate: true,
+      clientAutoUpdate: true,
+      diagInput: 'openai.com',
+      diagResult: 'Через прокси · Группа ChatGPT (Общее)',
+    };
+
+    // New Split-Tunnel / Gateway Node SVG Emblem (No letters!)
+    function brandMark(size = 28) {
+      return `
+        <svg width="${size}" height="${size}" viewBox="0 0 32 32" fill="none" xmlns="http://www.w3.org/2000/svg" class="shrink-0">
+          <rect x="0.75" y="0.75" width="30.5" height="30.5" rx="8.25" fill="#16161A" stroke="rgba(255,255,255,0.16)" stroke-width="1.5"/>
+          <path d="M8 16H13.5L17.5 10.5H24" stroke="#F4F4F5" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+          <path d="M13.5 16L17.5 21.5H24" stroke="#10B981" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+          <circle cx="8" cy="16" r="2" fill="#F4F4F5"/>
+          <circle cx="24" cy="10.5" r="1.8" fill="#F4F4F5"/>
+          <circle cx="24" cy="21.5" r="1.8" fill="#10B981"/>
+        </svg>
+      `;
+    }
+
+    function currentUser() {
+      return state.users.find(u => u.id === state.currentUserId) || state.users[0];
+    }
+
+    function toggleCurrentUser() {
+      state.currentUserId = state.currentUserId === 'u1' ? 'u2' : 'u1';
+      const u = currentUser();
+      showToast(`Профиль: ${u.name} (${u.canEditGlobal ? 'может менять общие ресурсы' : 'только локальные ресурсы'})`, 'info');
+      render();
+    }
+
+    function showToast(msg, type = 'info') {
+      const c = document.getElementById('toast-container');
+      const dot = type === 'success' ? 'bg-emerald-400' : type === 'warn' ? 'bg-amber-400' : 'bg-zinc-200';
+      const el = document.createElement('div');
+      el.className = 'pointer-events-auto px-3.5 py-2.5 rounded-xl border border-white/10 bg-[#121215] shadow-2xl text-xs font-medium text-zinc-100 flex items-center gap-2 transition-all duration-200';
+      el.innerHTML = `<span class="w-1.5 h-1.5 rounded-full ${dot}"></span><span>${msg}</span>`;
+      c.appendChild(el);
+      setTimeout(() => {
+        el.style.opacity = '0';
+        el.style.transform = 'translateY(6px)';
+        setTimeout(() => el.remove(), 200);
+      }, 2400);
+    }
+
+    function openModal(html) {
+      document.getElementById('modal-content').innerHTML = html;
+      const b = document.getElementById('modal-backdrop');
+      b.classList.remove('hidden');
+      b.classList.add('flex');
+      lucide.createIcons();
+    }
+
+    function closeModal() {
+      const b = document.getElementById('modal-backdrop');
+      b.classList.add('hidden');
+      b.classList.remove('flex');
+    }
+
+    document.addEventListener('keydown', (e) => { if (e.key === 'Escape') closeModal(); });
+    function copyValue(txt) {
+      if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(txt).catch(() => {});
+      showToast(`Скопировано: ${txt}`, 'success');
+    }
+    document.getElementById('modal-backdrop').addEventListener('click', (e) => {
+      if (e.target.id === 'modal-backdrop') closeModal();
+    });
+
+    function renderToggle(checked, actionAttr, disabled = false) {
+      return `
+        <button ${disabled ? 'disabled' : actionAttr} role="switch" aria-checked="${checked}" class="relative inline-flex h-5 w-9 shrink-0 rounded-full border-2 border-transparent transition-colors duration-200 ${disabled ? 'opacity-40 cursor-not-allowed' : 'cursor-pointer'} ${checked ? 'bg-zinc-100' : 'bg-zinc-700'}">
+          <span class="pointer-events-none inline-block h-4 w-4 transform rounded-full shadow transition duration-200 ${checked ? 'translate-x-4 bg-zinc-950' : 'translate-x-0 bg-white'}"></span>
+        </button>
+      `;
+    }
+
+    function routePill(route) {
+      const m = {
+        proxy: ['Прокси', 'text-zinc-100 bg-white/10 border-white/20'],
+        direct: ['Прямой', 'text-zinc-300 bg-white/[0.04] border-white/10'],
+        block: ['Блок', 'text-rose-300 bg-rose-500/10 border-rose-500/25'],
+      };
+      const [label, cls] = m[route] || m.direct;
+      return `<span class="px-2 py-0.5 rounded-md text-[10px] font-medium border ${cls}">${label}</span>`;
+    }
+
+    function signalBars(status, latency) {
+      if (status === 'online') {
+        return `
+          <span class="inline-flex items-center gap-1.5 text-[11px] font-medium text-emerald-300">
+            <span class="inline-flex items-end gap-[2px] h-3">
+              <span class="w-[2.5px] h-1.5 rounded-full bg-emerald-400 signal-bar"></span>
+              <span class="w-[2.5px] h-2 rounded-full bg-emerald-400 signal-bar" style="animation-delay:0.2s"></span>
+              <span class="w-[2.5px] h-3 rounded-full bg-emerald-400 signal-bar" style="animation-delay:0.4s"></span>
+            </span>
+            <span class="font-mono">${latency ? `${latency} ms` : 'Онлайн'}</span>
+          </span>
+        `;
+      }
+      if (status === 'revoked') {
+        return `<span class="inline-flex items-center gap-1.5 text-[11px] font-medium text-rose-400"><span class="w-1.5 h-1.5 rounded-full bg-rose-400"></span>Отозвана</span>`;
+      }
+      return `<span class="inline-flex items-center gap-1.5 text-[11px] font-medium text-zinc-400"><span class="w-1.5 h-1.5 rounded-full bg-zinc-500"></span>Офлайн</span>`;
+    }
+
+    function renderModeSwitch(compact = false) {
+      return `
+        <div class="space-y-2">
+          <div class="grid grid-cols-3 gap-1 p-1 rounded-xl bg-[#09090B] border border-white/[0.08]">
+            ${[
+              { id: 'off', label: 'Выкл' },
+              { id: 'auto', label: 'Авто' },
+              { id: 'all', label: 'Весь трафик' },
+            ].map(m => `
+              <button onclick="setRoutingMode('${m.id}')" class="${compact ? 'py-1.5 text-[11px]' : 'py-2.5 text-xs'} px-2 rounded-lg font-semibold transition whitespace-nowrap ${
+                state.routingMode === m.id
+                  ? (m.id === 'off' ? 'bg-zinc-700 text-white' : 'bg-zinc-100 text-zinc-950 hp-glow-accent')
+                  : 'text-zinc-400 hover:text-zinc-100 hover:bg-white/[0.04]'
+              }">${m.label}</button>
+            `).join('')}
+          </div>
+          ${state.routingMode === 'auto' ? `
+            <div class="flex items-center justify-between gap-2 px-3 py-2 rounded-xl bg-white/[0.025] border border-white/[0.06] text-[11px]">
+              <span class="text-zinc-400">Основной трафик:</span>
+              <div class="inline-flex p-0.5 rounded-lg bg-[#09090B] border border-white/[0.08]">
+                <button onclick="state.autoBaseRoute='direct'; showToast('Основной трафик: Прямой', 'info'); render()" class="px-2 py-0.5 rounded-md font-medium transition ${state.autoBaseRoute === 'direct' ? 'bg-zinc-700 text-white' : 'text-zinc-400 hover:text-zinc-200'}">Прямой</button>
+                <button onclick="state.autoBaseRoute='proxy'; showToast('Основной трафик: Через прокси', 'info'); render()" class="px-2 py-0.5 rounded-md font-medium transition ${state.autoBaseRoute === 'proxy' ? 'bg-white/15 text-white' : 'text-zinc-400 hover:text-zinc-200'}">Через прокси</button>
+              </div>
+            </div>
+          ` : ''}
+        </div>
+      `;
+    }
+
+    function renderProxyPicker() {
+      if (state.clientConfigMode === 'custom') {
+        return `
+          <div class="px-3.5 py-2.5 rounded-xl border border-white/15 bg-white/[0.04] flex items-center justify-between">
+            <div class="min-w-0">
+              <div class="text-xs font-medium text-white truncate">${state.customProxyHost}:${state.customProxyPort}</div>
+              <div class="text-[10px] font-mono text-zinc-400">${state.customProxyProto} · Свой прокси</div>
+            </div>
+            ${signalBars('online', 28)}
+          </div>
+        `;
+      }
+      if (state.proxies.length <= 1) return '';
+      return `
+        <div class="space-y-1.5">
+          <div class="text-[11px] font-medium text-zinc-400 px-0.5">Выходной узел</div>
+          <div class="grid grid-cols-1 gap-1.5">
+            ${state.proxies.map(p => {
+              const selected = state.activeProxyId === p.id;
+              return `
+                <button onclick="selectProxy('${p.id}')" class="w-full px-3.5 py-2.5 rounded-xl border text-left transition flex items-center justify-between ${
+                  selected
+                    ? 'bg-white/[0.06] border-white/25 text-white'
+                    : 'bg-[#09090B]/60 border-white/[0.07] text-zinc-300 hover:border-white/15'
+                }">
+                  <div class="flex items-center gap-2.5 min-w-0">
+                    <span class="w-2 h-2 rounded-full shrink-0 ${selected ? 'bg-zinc-100' : 'bg-zinc-600'}"></span>
+                    <div class="truncate">
+                      <div class="text-xs font-medium truncate">${p.name}</div>
+                      <div class="text-[10px] font-mono text-zinc-400">${p.protocol}</div>
+                    </div>
+                  </div>
+                  ${signalBars(p.status, p.latency)}
+                </button>
+              `;
+            }).join('')}
+          </div>
+        </div>
+      `;
+    }
+
+    // =========================================================================
+    // UNIFIED RESOURCES VIEW (Apps + Domains Grouped, Local vs Server Storage)
+    // =========================================================================
+    function renderResourcesView(compact = false, platform = 'win', isServerAdmin = false) {
+      const user = currentUser();
+      const canEditGlobal = isServerAdmin || user.canEditGlobal;
+      const localRes = state.resources.filter(r => r.storage === 'local');
+      const globalRes = state.resources.filter(r => r.storage === 'global');
+
+      const renderGroupCard = (g, locked) => {
+        const expanded = state.expandedGroupId === g.id;
+        const activeCount = g.items.filter(i => i.enabled).length;
+        return `
+          <div class="border-b border-white/[0.06] last:border-b-0">
+            <!-- Group Header -->
+            <div class="${compact ? 'px-3.5 py-2.5' : 'px-4 py-3'} flex items-center justify-between gap-2 hover:bg-white/[0.02] transition">
+              <button onclick="toggleExpandGroup('${g.id}')" class="flex items-center gap-2.5 min-w-0 flex-1 text-left">
+                <i data-lucide="${expanded ? 'chevron-down' : 'chevron-right'}" class="w-3.5 h-3.5 text-zinc-500 shrink-0"></i>
+                <div class="w-7 h-7 rounded-lg bg-white/[0.05] border border-white/10 flex items-center justify-center shrink-0 text-zinc-300">
+                  <i data-lucide="${g.kind === 'app' ? 'app-window' : g.kind === 'group' ? 'layers' : 'globe'}" class="w-3.5 h-3.5"></i>
+                </div>
+                <div class="min-w-0">
+                  <div class="flex items-center gap-2">
+                    <span class="text-xs font-semibold text-white truncate">${g.name}</span>
+                    <span class="text-[10px] font-mono text-zinc-500">${activeCount}/${g.items.length}</span>
+                  </div>
+                  <div class="mt-0.5 flex items-center gap-1.5">
+                    ${routePill(g.route)}
+                  </div>
+                </div>
+              </button>
+              <div class="flex items-center gap-2 shrink-0">
+                ${renderToggle(g.enabled, `onclick="toggleResource('${g.id}')"`, locked)}
+              </div>
+            </div>
+
+            <!-- Expanded Group Addresses & Actions -->
+            ${expanded ? `
+              <div class="bg-[#09090B]/70 border-t border-white/[0.05] px-4 py-3 space-y-2.5">
+                <div class="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                  <div class="flex items-center gap-1">
+                    ${[
+                      { id: 'proxy', label: 'Прокси' },
+                      { id: 'direct', label: 'Прямой' },
+                      { id: 'block', label: 'Блок' },
+                    ].map(rt => `
+                      <button ${locked ? 'disabled' : `onclick="setResourceRoute('${g.id}', '${rt.id}')"`} class="px-2 py-0.5 rounded-md border transition ${g.route === rt.id ? 'bg-zinc-100 text-zinc-950 border-zinc-100 font-semibold' : 'border-white/10 text-zinc-400 hover:text-white'} ${locked ? 'opacity-50' : ''}">${rt.label}</button>
+                    `).join('')}
+                  </div>
+                  ${!locked ? `
+                    <div class="flex items-center gap-2">
+                      ${canEditGlobal ? `
+                        <button onclick="moveResourceStorage('${g.id}')" class="text-zinc-400 hover:text-white flex items-center gap-1" title="Переместить между устройством и сервером">
+                          <i data-lucide="arrow-left-right" class="w-3 h-3"></i>
+                          ${g.storage === 'local' ? 'На сервер' : 'Локально'}
+                        </button>
+                      ` : ''}
+                      <button onclick="deleteResource('${g.id}')" class="text-rose-400/80 hover:text-rose-300">Удалить</button>
+                    </div>
+                  ` : ''}
+                </div>
+
+                <!-- Addresses inside the group -->
+                <div class="divide-y divide-white/[0.05] rounded-xl border border-white/[0.06] bg-[#121215]/70">
+                  ${g.items.map(it => `
+                    <div class="px-3 py-2 flex items-center justify-between gap-2 text-xs">
+                      <div class="flex items-center gap-2 min-w-0">
+                        <span class="text-[9px] uppercase font-mono px-1.5 py-0.5 rounded bg-white/5 text-zinc-400">${it.type === 'app' ? 'app' : it.type === 'cidr' ? 'ip' : 'dns'}</span>
+                        <span class="font-mono text-[11px] truncate ${it.enabled ? 'text-zinc-200' : 'text-zinc-500 line-through'}">${it.value}</span>
+                      </div>
+                      ${!locked ? `
+                        <div class="flex items-center gap-2 shrink-0">
+                          <button onclick="toggleResourceItem('${g.id}', '${it.id}')" class="text-[10px] ${it.enabled ? 'text-emerald-400' : 'text-zinc-500'}">${it.enabled ? 'Вкл' : 'Выкл'}</button>
+                          <button onclick="removeResourceItem('${g.id}', '${it.id}')" class="text-zinc-500 hover:text-rose-400"><i data-lucide="x" class="w-3 h-3"></i></button>
+                        </div>
+                      ` : ''}
+                    </div>
+                  `).join('')}
+                </div>
+
+                ${!locked ? `
+                  <div class="flex gap-1.5">
+                    <input id="add-item-${g.id}" type="text" placeholder="Добавить домен или .exe в группу..." onkeydown="if(event.key==='Enter') addResourceItem('${g.id}')" class="hp-input flex-1 rounded-lg px-2.5 py-1.5 text-[11px] font-mono" />
+                    <button onclick="addResourceItem('${g.id}')" class="px-2.5 py-1.5 rounded-lg bg-white/10 hover:bg-white/15 text-[11px] font-medium text-white">+</button>
+                  </div>
+                ` : ''}
+              </div>
+            ` : ''}
+          </div>
+        `;
+      };
+
+      return `
+        <div class="space-y-4">
+          <div class="flex items-center justify-between gap-2">
+            <span></span>
+            <button onclick="openAddResourceModal('${platform}')" class="px-3 py-1.5 rounded-xl bg-zinc-100 hover:bg-white text-xs font-semibold text-zinc-950 flex items-center gap-1.5 shrink-0">
+              <i data-lucide="plus" class="w-3.5 h-3.5"></i> Добавить ресурс
+            </button>
+          </div>
+
+          <!-- Local Resources -->
+          <div class="hp-card rounded-2xl overflow-hidden">
+            <div class="px-4 py-2.5 bg-white/[0.02] border-b border-white/[0.06] flex items-center justify-between">
+              <div class="flex items-center gap-2">
+                <i data-lucide="hard-drive" class="w-3.5 h-3.5 text-zinc-400"></i>
+                <span class="text-xs font-semibold text-zinc-200">Локальные ресурсы</span>
+              </div>
+              <span class="text-[10px] text-zinc-500">Хранятся на устройстве</span>
+            </div>
+            <div>${localRes.length ? localRes.map(g => renderGroupCard(g, false)).join('') : '<div class="p-4 text-xs text-zinc-500">Нет локальных ресурсов</div>'}</div>
+          </div>
+
+          <!-- Server / Global Resources -->
+          <div class="hp-card rounded-2xl overflow-hidden">
+            <div class="px-4 py-2.5 bg-white/[0.02] border-b border-white/[0.06] flex items-center justify-between">
+              <div class="flex items-center gap-2">
+                <i data-lucide="globe" class="w-3.5 h-3.5 text-zinc-200"></i>
+                <span class="text-xs font-semibold text-zinc-200">Общие ресурсы</span>
+              </div>
+              ${canEditGlobal
+                ? `<span class="text-[10px] text-zinc-400">${isServerAdmin ? 'Редактирование с сервера · Все устройства' : 'На сервере · Все устройства'}</span>`
+                : `<span class="inline-flex items-center gap-1 text-[10px] text-amber-300"><i data-lucide="lock" class="w-3 h-3"></i>Только чтение</span>`
+              }
+            </div>
+            <div>${globalRes.length ? globalRes.map(g => renderGroupCard(g, !canEditGlobal)).join('') : '<div class="p-4 text-xs text-zinc-500">Нет общих ресурсов</div>'}</div>
+          </div>
+        </div>
+      `;
+    }
+
+    // =========================================================================
+    // 1. PC AGENT
+    // =========================================================================
+    function renderOnboarding(isMobile = false) {
+      return `
+        <div class="${isMobile ? 'h-full flex flex-col justify-center' : 'max-w-sm mx-auto py-8'} space-y-4">
+          <div class="text-center space-y-2">
+            <div class="flex justify-center">${brandMark(40)}</div>
+            <h3 class="text-base font-semibold text-white">Первый запуск</h3>
+            <p class="text-xs text-zinc-400">Выберите способ подключения</p>
+          </div>
+
+          ${state.onboardingStep === 'choose' ? `
+            <div class="space-y-2.5">
+              <button onclick="state.onboardingStep='sub'; render()" class="w-full p-3.5 rounded-2xl hp-card hover:border-white/25 text-left transition flex items-center justify-between">
+                <div>
+                  <div class="text-xs font-semibold text-white">По подписке (ссылка)</div>
+                  <div class="text-[11px] text-zinc-400 mt-0.5">Получить прокси и общие ресурсы с сервера</div>
+                </div>
+                <i data-lucide="chevron-right" class="w-4 h-4 text-zinc-500"></i>
+              </button>
+              <button onclick="state.onboardingStep='custom'; render()" class="w-full p-3.5 rounded-2xl hp-card hover:border-white/25 text-left transition flex items-center justify-between">
+                <div>
+                  <div class="text-xs font-semibold text-white">Свой прокси (без сервера)</div>
+                  <div class="text-[11px] text-zinc-400 mt-0.5">Ввести адрес, порт и логин вручную</div>
+                </div>
+                <i data-lucide="chevron-right" class="w-4 h-4 text-zinc-500"></i>
+              </button>
+            </div>
+          ` : state.onboardingStep === 'sub' ? `
+            <div class="hp-card rounded-2xl p-4 space-y-3 text-xs">
+              <div class="font-medium text-white">Вставьте ссылку подписки</div>
+              <input type="text" value="homeproxy://connect?server=hp.example.org:8443&token=perm_98f2a1c4" class="hp-input w-full rounded-xl px-3 py-2 font-mono text-[11px]" />
+              <div class="flex gap-2">
+                <button onclick="state.onboardingStep='choose'; render()" class="px-3 py-2 rounded-xl bg-white/5 text-zinc-300">Назад</button>
+                <button onclick="finishOnboarding('subscription')" class="flex-1 py-2 rounded-xl bg-zinc-100 text-zinc-950 font-semibold">Подключить</button>
+              </div>
+            </div>
+          ` : `
+            <div class="hp-card rounded-2xl p-4 space-y-2.5 text-xs">
+              <div class="font-medium text-white">Данные вашего прокси</div>
+              <input type="text" value="${state.customProxyHost}" onchange="state.customProxyHost=this.value" class="hp-input w-full rounded-xl px-3 py-2 font-mono" placeholder="Сервер" />
+              <div class="grid grid-cols-2 gap-2">
+                <input type="text" value="${state.customProxyPort}" onchange="state.customProxyPort=this.value" class="hp-input rounded-xl px-3 py-2 font-mono" placeholder="Порт" />
+                <input type="text" value="${state.customProxyUser}" onchange="state.customProxyUser=this.value" class="hp-input rounded-xl px-3 py-2 font-mono" placeholder="Логин" />
+              </div>
+              <input type="password" value="${state.customProxyPass}" onchange="state.customProxyPass=this.value" class="hp-input w-full rounded-xl px-3 py-2 font-mono" placeholder="Пароль" />
+              <div class="flex gap-2 pt-1">
+                <button onclick="state.onboardingStep='choose'; render()" class="px-3 py-2 rounded-xl bg-white/5 text-zinc-300">Назад</button>
+                <button onclick="finishOnboarding('custom')" class="flex-1 py-2 rounded-xl bg-zinc-100 text-zinc-950 font-semibold">Готово</button>
+              </div>
+            </div>
+          `}
+        </div>
+      `;
+    }
+
+    function renderAgent() {
+      const isOff = state.routingMode === 'off';
+      const activeProxy = state.proxies.find(p => p.id === state.activeProxyId) || state.proxies[0];
+
+      if (state.showOnboarding) {
+        return `<div class="w-full max-w-2xl rounded-2xl border border-white/10 bg-[#0E0E11] shadow-2xl p-6">${renderOnboarding(false)}</div>`;
+      }
+      let content = '';
+      if (state.agentTab === 'home') {
+        content = `
+          <div class="max-w-md mx-auto py-3 space-y-5">
+            <div class="text-center space-y-2">
+              <button onclick="togglePower()" class="mx-auto w-16 h-16 rounded-2xl flex items-center justify-center border transition-all duration-300 ${
+                isOff
+                  ? 'bg-white/[0.04] border-white/10 text-zinc-400 hover:text-white'
+                  : 'bg-emerald-500/10 border-emerald-500/40 text-emerald-300 hp-glow-active'
+              }">
+                <i data-lucide="power" class="w-7 h-7"></i>
+              </button>
+              <div>
+                <div class="text-base font-semibold text-white">
+                  ${isOff ? 'Подключение остановлено' : state.routingMode === 'auto' ? 'Авто-маршрутизация' : 'Весь трафик через прокси'}
+                </div>
+                <div class="text-xs text-zinc-400 mt-0.5 flex items-center justify-center gap-2">
+                  ${isOff ? 'Прямое соединение' : `<span>${activeProxy.name}</span> · <span class="font-mono text-emerald-300">↓ 4.2 MB/s</span>`}
+                </div>
+              </div>
+            </div>
+
+            ${renderModeSwitch(false)}
+            ${renderProxyPicker()}
+
+            <div class="pt-2 border-t border-white/[0.06] flex items-center justify-between text-xs text-zinc-400">
+              <button onclick="toggleTun()" class="flex items-center gap-2 hover:text-white transition">
+                <span class="w-2 h-2 rounded-full ${state.agentTunEnabled ? 'bg-emerald-400' : 'bg-zinc-600'}"></span>
+                TUN: ${state.agentTunEnabled ? 'Вкл' : 'Выкл'}
+              </button>
+              <button onclick="copyValue('${state.agentProxyHost}:${state.agentProxyPort}')" class="font-mono text-[11px] text-zinc-500 hover:text-zinc-200 transition flex items-center gap-1" title="Скопировать адрес прокси">${state.agentProxyHost}:${state.agentProxyPort} <i data-lucide="copy" class="w-3 h-3"></i></button>
+            </div>
+          </div>
+        `;
+      } else if (state.agentTab === 'resources') {
+        content = renderResourcesView(false, 'win');
+      } else {
+        content = renderUnifiedSettings('agent');
+      }
+
+      return `
+        <div class="w-full max-w-2xl rounded-2xl border border-white/10 bg-[#0E0E11] shadow-2xl overflow-hidden">
+          <div class="px-5 py-3.5 border-b border-white/[0.07] flex items-center justify-between">
+            <div class="flex items-center gap-2.5">
+              ${brandMark(28)}
+              <span class="text-sm font-semibold text-white">HomeProxy</span>
+            </div>
+            <div class="flex items-center gap-1 p-1 rounded-xl bg-[#09090B] border border-white/[0.08]">
+              ${[
+                { id: 'home', label: 'Главная' },
+                { id: 'resources', label: 'Ресурсы' },
+                { id: 'settings', label: 'Настройки' },
+              ].map(t => `
+                <button onclick="state.agentTab='${t.id}'; render()" class="px-3 py-1 rounded-lg text-xs font-medium transition ${state.agentTab === t.id ? 'bg-white/10 text-white' : 'text-zinc-400 hover:text-zinc-200'}">${t.label}</button>
+              `).join('')}
+            </div>
+            ${signalBars('online', 12)}
+          </div>
+          <div class="p-5">${content}</div>
+        </div>
+      `;
+    }
+
+    function renderUnifiedSettings(platform) {
+      return `
+        <div class="space-y-4">
+          <!-- Source Mode: Subscription (Server) vs Custom Proxy (Standalone) -->
+          <div class="hp-card rounded-2xl p-4 space-y-3 text-xs">
+            <div class="flex items-center justify-between gap-2">
+              <span class="font-medium text-white">Источник подключения</span>
+              <button onclick="state.showOnboarding=true; state.onboardingStep='choose'; render()" class="text-[11px] text-zinc-400 hover:text-white underline">Экран 1-го входа</button>
+            </div>
+            <div class="grid grid-cols-2 gap-1 p-1 rounded-xl bg-[#09090B] border border-white/[0.08]">
+              <button onclick="state.clientConfigMode='subscription'; render()" class="py-1.5 rounded-lg text-[11px] font-medium transition ${state.clientConfigMode === 'subscription' ? 'bg-zinc-100 text-zinc-950 font-semibold' : 'text-zinc-400 hover:text-white'}">По подписке</button>
+              <button onclick="state.clientConfigMode='custom'; render()" class="py-1.5 rounded-lg text-[11px] font-medium transition ${state.clientConfigMode === 'custom' ? 'bg-zinc-100 text-zinc-950 font-semibold' : 'text-zinc-400 hover:text-white'}">Свой прокси</button>
+            </div>
+
+            ${state.clientConfigMode === 'subscription' ? `
+              <div class="space-y-2 pt-1">
+                <div class="flex items-center justify-between">
+                  <span class="text-zinc-400">Кэш конфигурации <span class="font-mono text-zinc-200">v42</span></span>
+                  <span class="text-[10px] text-emerald-400">Работает автономно</span>
+                </div>
+                <div class="flex gap-2">
+                  <button onclick="showToast('Конфигурация обновлена с сервера (v42)', 'success')" class="flex-1 py-1.5 rounded-lg bg-white/10 hover:bg-white/15 text-white font-medium">Обновить с сервера</button>
+                  <button onclick="state.showOnboarding=true; state.onboardingStep='sub'; render()" class="px-3 py-1.5 rounded-lg bg-white/5 hover:bg-white/10 text-zinc-300">Ссылка</button>
+                </div>
+              </div>
+            ` : `
+              <div class="space-y-2 pt-1">
+                <div class="grid grid-cols-3 gap-2">
+                  <select onchange="state.customProxyProto=this.value" class="hp-input rounded-lg px-2 py-1.5">
+                    <option ${state.customProxyProto === 'HTTP' ? 'selected' : ''}>HTTP</option>
+                    <option ${state.customProxyProto === 'SOCKS5' ? 'selected' : ''}>SOCKS5</option>
+                    <option ${state.customProxyProto === 'VLESS' ? 'selected' : ''}>VLESS</option>
+                  </select>
+                  <input type="text" value="${state.customProxyHost}" onchange="state.customProxyHost=this.value" class="hp-input col-span-2 rounded-lg px-2.5 py-1.5 font-mono" placeholder="Сервер" />
+                </div>
+                <div class="grid grid-cols-2 gap-2">
+                  <input type="text" value="${state.customProxyPort}" onchange="state.customProxyPort=this.value" class="hp-input rounded-lg px-2.5 py-1.5 font-mono" placeholder="Порт" />
+                  <input type="text" value="${state.customProxyUser}" onchange="state.customProxyUser=this.value" class="hp-input rounded-lg px-2.5 py-1.5 font-mono" placeholder="Логин" />
+                </div>
+                <div class="relative">
+                  <input type="${state.customProxyShowPass ? 'text' : 'password'}" value="${state.customProxyPass}" onchange="state.customProxyPass=this.value" class="hp-input w-full rounded-lg px-2.5 py-1.5 pr-8 font-mono" placeholder="Пароль" />
+                  <button onclick="state.customProxyShowPass=!state.customProxyShowPass; render()" class="absolute right-2 top-1.5 text-zinc-400 hover:text-white">
+                    <i data-lucide="${state.customProxyShowPass ? 'eye-off' : 'eye'}" class="w-3.5 h-3.5"></i>
+                  </button>
+                </div>
+                <button onclick="showToast('Свой прокси сохранён', 'success')" class="w-full py-1.5 rounded-lg bg-zinc-100 text-zinc-950 font-semibold">Сохранить прокси</button>
+              </div>
+            `}
+          </div>
+
+          ${platform === 'agent' ? `
+            <div class="hp-card rounded-2xl divide-y divide-white/[0.06]">
+              <div class="px-4 py-3 flex items-center justify-between text-xs">
+                <div>
+                  <div class="font-medium text-white">Системный TUN</div>
+                  <div class="text-[11px] text-zinc-400">Перехват всего ПК без запроса UAC</div>
+                </div>
+                ${renderToggle(state.agentTunEnabled, 'onclick="toggleTun()"')}
+              </div>
+              <div class="px-4 py-3 flex items-center justify-between text-xs">
+                <span class="text-zinc-200">Запускать при входе в Windows</span>
+                ${renderToggle(state.agentAutostart, 'onclick="state.agentAutostart=!state.agentAutostart; render()"')}
+              </div>
+              <div class="px-4 py-3 flex items-center justify-between text-xs">
+                <span class="text-zinc-200">Включать прокси при запуске</span>
+                ${renderToggle(state.agentAutoConnect, 'onclick="state.agentAutoConnect=!state.agentAutoConnect; render()"')}
+              </div>
+              <div class="px-4 py-3 flex items-center justify-between gap-3 text-xs">
+                <span class="text-zinc-200">Локальный порт</span>
+                <input type="text" value="${state.agentProxyPort}" onchange="state.agentProxyPort=this.value; showToast('Порт сохранён', 'success')" class="hp-input w-24 rounded-lg px-2.5 py-1 text-xs font-mono text-right" />
+              </div>
+            </div>
+          ` : `
+            <div class="hp-card rounded-2xl divide-y divide-white/[0.06]">
+              <div class="px-4 py-3 flex items-center justify-between text-xs">
+                <span class="text-zinc-200">Автозапуск после перезагрузки</span>
+                ${renderToggle(state.androidAutoBoot, 'onclick="state.androidAutoBoot=!state.androidAutoBoot; render()"')}
+              </div>
+              <div class="px-4 py-3 flex items-center justify-between text-xs">
+                <span class="text-zinc-200">Always-on VPN</span>
+                ${renderToggle(state.androidAlwaysOn, 'onclick="state.androidAlwaysOn=!state.androidAlwaysOn; render()"')}
+              </div>
+              <div class="px-4 py-3 flex items-center justify-between text-xs">
+                <span class="text-zinc-200">Блокировать без VPN</span>
+                ${renderToggle(state.androidBlockWithoutVpn, 'onclick="state.androidBlockWithoutVpn=!state.androidBlockWithoutVpn; render()"')}
+              </div>
+            </div>
+          `}
+
+          <div class="hp-card rounded-2xl p-4 space-y-2.5">
+            <div class="text-[11px] font-medium uppercase tracking-wider text-zinc-400">Проверка домена</div>
+            <div class="flex gap-2">
+              <input type="text" value="${state.diagInput}" oninput="state.diagInput=this.value" class="hp-input flex-1 rounded-xl px-3 py-1.5 text-xs font-mono" />
+              <button onclick="checkDiag()" class="px-3 py-1.5 rounded-xl bg-white/10 hover:bg-white/15 text-xs font-medium text-white">Проверить</button>
+            </div>
+            <div class="text-xs text-zinc-200 font-medium">${state.diagResult}</div>
+          </div>
+        </div>
+      `;
+    }
+
+    // =========================================================================
+    // 2. ANDROID MOBILE
+    // =========================================================================
+    function renderAndroid() {
+      const isOff = state.routingMode === 'off';
+      const activeProxy = state.proxies.find(p => p.id === state.activeProxyId) || state.proxies[0];
+
+      let content = '';
+      if (state.showOnboarding) { content = renderOnboarding(true); } else if (state.androidTab === 'home') {
+        content = `
+          <div class="h-full flex flex-col justify-center space-y-5 py-2">
+            <div class="text-center space-y-3">
+              <button onclick="togglePower()" class="mx-auto w-24 h-24 rounded-full flex items-center justify-center border-2 transition-all duration-300 ${
+                isOff
+                  ? 'bg-white/[0.04] border-white/15 text-zinc-400'
+                  : 'bg-emerald-500/10 border-emerald-400/70 text-emerald-300 hp-glow-active'
+              }">
+                <i data-lucide="power" class="w-9 h-9"></i>
+              </button>
+              <div>
+                <div class="text-lg font-semibold text-white">${isOff ? 'Отключено' : 'Защищено'}</div>
+                <div class="text-xs text-zinc-400 mt-0.5">${isOff ? 'Нажмите для подключения' : `${activeProxy.name} · ${activeProxy.latency} ms`}</div>
+              </div>
+            </div>
+
+            ${renderModeSwitch(false)}
+            ${renderProxyPicker()}
+          </div>
+        `;
+      } else if (state.androidTab === 'resources') {
+        content = `
+          <div class="space-y-3">
+            <div class="grid grid-cols-2 gap-1 p-1 rounded-xl bg-[#09090B] border border-white/[0.08]">
+              <button onclick="state.androidResSub='groups'; render()" class="py-1.5 rounded-lg text-[11px] font-medium transition ${state.androidResSub === 'groups' ? 'bg-white/10 text-white' : 'text-zinc-400'}">Ресурсы и группы</button>
+              <button onclick="state.androidResSub='live'; render()" class="py-1.5 rounded-lg text-[11px] font-medium transition ${state.androidResSub === 'live' ? 'bg-white/10 text-white' : 'text-zinc-400'}">Поток DNS</button>
+            </div>
+
+            ${state.androidResSub === 'groups' ? renderResourcesView(true, 'android') : `
+              <div class="hp-card rounded-2xl p-3 space-y-2.5">
+                
+                <div class="divide-y divide-white/[0.06]">
+                  ${state.liveDomains.map(d => `
+                    <label class="py-2 flex items-center gap-2.5 cursor-pointer">
+                      <input type="checkbox" ${d.selected ? 'checked' : ''} onchange="toggleLiveDomain('${d.domain}')" class="rounded border-white/20 bg-[#09090B] text-zinc-100" />
+                      <div class="min-w-0 flex-1">
+                        <div class="text-xs font-mono text-white truncate">${d.domain}</div>
+                        <div class="text-[10px] text-zinc-400">${d.hits} зап. · ${d.route}</div>
+                      </div>
+                    </label>
+                  `).join('')}
+                </div>
+                <button onclick="addSelectedLive()" class="w-full py-2 rounded-xl bg-zinc-100 text-xs font-semibold text-zinc-950">Создать ресурс из выбранных</button>
+              </div>
+            `}
+          </div>
+        `;
+      } else {
+        content = renderUnifiedSettings('android');
+      }
+
+      return `
+        <div class="w-full max-w-[375px] mx-auto rounded-[34px] border-[3px] border-zinc-700/60 bg-[#09090B] shadow-2xl overflow-hidden flex flex-col h-[700px]">
+          <div class="px-4 py-3 bg-[#121215] border-b border-white/[0.07] flex items-center justify-between">
+            <div class="flex items-center gap-2">
+              ${brandMark(24)}
+              <span class="text-xs font-semibold text-white">HomeProxy</span>
+            </div>
+            ${signalBars('online', 34)}
+          </div>
+
+          <div class="flex-1 overflow-y-auto p-4">${content}</div>
+
+          <div class="px-3 py-2 bg-[#121215] border-t border-white/[0.07] grid grid-cols-3 gap-1">
+            ${[
+              { id: 'home', label: 'Главная', icon: 'shield' },
+              { id: 'resources', label: 'Ресурсы', icon: 'layers' },
+              { id: 'settings', label: 'Настройки', icon: 'settings' },
+            ].map(n => `
+              <button onclick="state.androidTab='${n.id}'; render()" class="py-1.5 rounded-xl flex flex-col items-center gap-0.5 transition ${state.androidTab === n.id ? 'text-white bg-white/10' : 'text-zinc-400'}">
+                <i data-lucide="${n.icon}" class="w-4 h-4"></i>
+                <span class="text-[10px] font-medium">${n.label}</span>
+              </button>
+            `).join('')}
+          </div>
+        </div>
+      `;
+    }
+
+    // =========================================================================
+    // 3. BROWSER EXTENSION
+    // =========================================================================
+    function renderExtension() {
+      const routeOpts = [
+        { id: 'auto', label: 'Авто' },
+        { id: 'proxy', label: 'Прокси' },
+        { id: 'direct', label: 'Прямой' },
+        { id: 'block', label: 'Блок' },
+      ];
+      return `
+        <div class="w-full max-w-[360px] mx-auto rounded-2xl border border-white/10 bg-[#0E0E11] shadow-2xl overflow-hidden">
+          <div class="px-4 py-3 border-b border-white/[0.07] flex items-center justify-between">
+            <div class="flex items-center gap-2">
+              ${brandMark(24)}
+              <span class="text-xs font-semibold text-white">HomeProxy</span>
+            </div>
+            <div class="flex items-center gap-2">
+              ${signalBars(state.routingMode === 'off' ? 'offline' : 'online', state.extMode === 'agent' ? 12 : 34)}
+              <button onclick="state.extView = state.extView === 'home' ? 'settings' : 'home'; render()" class="p-1.5 rounded-lg bg-white/5 hover:bg-white/10 text-zinc-300" title="Настройки">
+                <i data-lucide="${state.extView === 'home' ? 'settings' : 'arrow-left'}" class="w-3.5 h-3.5"></i>
+              </button>
+            </div>
+          </div>
+
+          <div class="p-4 space-y-4">
+            ${state.extView === 'home' ? `
+              <!-- Top: Global Extension / Agent Mode -->
+              <div class="space-y-1.5">
+                <div class="text-[10px] uppercase tracking-wider text-zinc-500 font-medium px-0.5">Общий режим</div>
+                ${renderModeSwitch(true)}
+              </div>
+
+              <!-- Bottom: Current Active Tab Settings -->
+              <div class="hp-card rounded-2xl p-3.5 space-y-3">
+                <div class="flex items-center justify-between gap-2">
+                  <div class="min-w-0">
+                    <div class="text-[10px] uppercase tracking-wider text-zinc-500 font-medium">Текущая страница</div>
+                    <div class="text-sm font-mono font-semibold text-white truncate mt-0.5">${state.extSite}</div>
+                  </div>
+                  <span class="text-[10px] px-2 py-0.5 rounded-md bg-white/[0.06] border border-white/10 text-zinc-300 shrink-0">
+                    ${state.extMode === 'agent' ? 'Агент' : 'Автономно'}
+                  </span>
+                </div>
+
+                <!-- Per-site 4-way Route Switcher (allows switching an already-added site to Direct/Proxy/Block in 1 click) -->
+                <div class="grid grid-cols-4 gap-1 p-1 rounded-xl bg-[#09090B] border border-white/[0.08]">
+                  ${routeOpts.map(o => `
+                    <button onclick="setExtSiteRoute('${o.id}')" class="py-1.5 rounded-lg text-[11px] font-medium transition ${
+                      state.extSiteRoute === o.id
+                        ? (o.id === 'block' ? 'bg-rose-500/20 text-rose-300 border border-rose-500/30' : 'bg-zinc-100 text-zinc-950 font-semibold')
+                        : 'text-zinc-400 hover:text-white'
+                    }">${o.label}</button>
+                  `).join('')}
+                </div>
+
+                <button onclick="showToast('Группа «${state.extSite}» + ${state.extSubresources} внешних домена', 'success')" class="w-full py-2 rounded-xl bg-white/5 hover:bg-white/10 border border-white/10 text-xs font-medium text-zinc-200 transition">
+                  Весь сайт + внешние (${state.extSubresources})
+                </button>
+              </div>
+            ` : `
+              <div class="space-y-3">
+                <div class="grid grid-cols-2 gap-1 p-1 rounded-xl bg-[#09090B] border border-white/[0.08]">
+                  <button onclick="state.extMode='agent'; render()" class="py-1.5 rounded-lg text-xs font-medium ${state.extMode === 'agent' ? 'bg-zinc-100 text-zinc-950 font-semibold' : 'text-zinc-400'}">С агентом</button>
+                  <button onclick="state.extMode='standalone'; render()" class="py-1.5 rounded-lg text-xs font-medium ${state.extMode === 'standalone' ? 'bg-zinc-100 text-zinc-950 font-semibold' : 'text-zinc-400'}">Автономный</button>
+                </div>
+                ${state.extMode === 'agent' ? `
+                  <div class="hp-card rounded-xl p-3.5 space-y-2.5 text-xs">
+                    <div class="flex items-center gap-2 text-emerald-300 text-[11px]">
+                      <span class="w-1.5 h-1.5 rounded-full bg-emerald-400"></span>
+                      ПК-агент подключён автоматически
+                    </div>
+                    <div class="flex items-center justify-between">
+                      <span class="text-zinc-300">Локальный порт</span>
+                      <input type="text" value="${state.agentProxyPort}" onchange="state.agentProxyPort=this.value" class="hp-input w-20 rounded-lg px-2 py-1 font-mono text-right" />
+                    </div>
+                    <button onclick="showToast('Синхронизировано с агентом', 'success')" class="w-full py-1.5 rounded-lg bg-white/10 text-white">Синхронизировать</button>
+                  </div>
+                ` : `
+                  <div class="space-y-3">
+                    <div class="hp-card rounded-xl p-3.5 space-y-2 text-xs">
+                      <div class="grid grid-cols-3 gap-2">
+                        <select onchange="state.extStandaloneProto=this.value" class="hp-input rounded-lg px-2 py-1.5">
+                          <option ${state.extStandaloneProto === 'HTTPS' ? 'selected' : ''}>HTTPS</option>
+                          <option ${state.extStandaloneProto === 'SOCKS5' ? 'selected' : ''}>SOCKS5</option>
+                        </select>
+                        <input type="text" value="${state.extStandaloneHost}" onchange="state.extStandaloneHost=this.value" class="hp-input col-span-2 rounded-lg px-2.5 py-1.5 font-mono" placeholder="Сервер" />
+                      </div>
+                      <div class="grid grid-cols-2 gap-2">
+                        <input type="text" value="${state.extStandalonePort}" onchange="state.extStandalonePort=this.value" class="hp-input rounded-lg px-2.5 py-1.5 font-mono" placeholder="Порт" />
+                        <input type="text" value="${state.extStandaloneUser}" onchange="state.extStandaloneUser=this.value" class="hp-input rounded-lg px-2.5 py-1.5 font-mono" placeholder="Логин" />
+                      </div>
+                      <div class="relative">
+                        <input type="${state.extShowPass ? 'text' : 'password'}" value="${state.extStandalonePass}" onchange="state.extStandalonePass=this.value" class="hp-input w-full rounded-lg px-2.5 py-1.5 pr-8 font-mono" placeholder="Пароль прокси" />
+                        <button onclick="state.extShowPass=!state.extShowPass; render()" class="absolute right-2 top-1.5 text-zinc-400 hover:text-white">
+                          <i data-lucide="${state.extShowPass ? 'eye-off' : 'eye'}" class="w-3.5 h-3.5"></i>
+                        </button>
+                      </div>
+                      <button onclick="showToast('Параметры прокси сохранены', 'success')" class="w-full py-1.5 rounded-lg bg-zinc-100 text-zinc-950 font-semibold">Сохранить</button>
+                    </div>
+
+                    <!-- Standalone Rules List -->
+                    <div class="hp-card rounded-xl overflow-hidden">
+                      <div class="px-3 py-2 border-b border-white/[0.06] flex items-center justify-between text-[11px]">
+                        <span class="font-medium text-zinc-300">Список сайтов</span>
+                        <span class="text-zinc-500 font-mono">${state.extStandaloneRules.length}</span>
+                      </div>
+                      <div class="divide-y divide-white/[0.05] max-h-40 overflow-y-auto">
+                        ${state.extStandaloneRules.map(r => `
+                          <div class="px-3 py-2 flex items-center justify-between gap-2 text-[11px]">
+                            <div class="min-w-0">
+                              <div class="font-mono text-zinc-100 truncate">${r.domain}</div>
+                            </div>
+                            <div class="flex items-center gap-1.5 shrink-0">
+                              <button onclick="cycleExtRuleRoute('${r.id}')" class="px-1.5 py-0.5 rounded bg-white/[0.06] border border-white/10 text-[10px] text-zinc-200">
+                                ${r.route === 'proxy' ? 'Прокси' : r.route === 'direct' ? 'Прямой' : 'Блок'}
+                              </button>
+                              ${renderToggle(r.enabled, `onclick="toggleExtRule('${r.id}')"`)}
+                              <button onclick="deleteExtRule('${r.id}')" class="text-zinc-500 hover:text-rose-400"><i data-lucide="x" class="w-3 h-3"></i></button>
+                            </div>
+                          </div>
+                        `).join('')}
+                      </div>
+                    </div>
+                  </div>
+                `}
+              </div>
+            `}
+          </div>
+        </div>
+      `;
+    }
+
+    // =========================================================================
+    // 4. SERVER ADMIN
+    // =========================================================================
+    function renderServer() {
+      const nav = [
+        { id: 'overview', label: 'Обзор', icon: 'layout-dashboard' },
+        { id: 'network', label: 'Ресурсы и сеть', icon: 'layers' },
+        { id: 'access', label: 'Доступ и ссылки', icon: 'key-round' },
+        { id: 'settings', label: 'Система', icon: 'settings' },
+      ];
+
+      let body = '';
+      if (state.serverTab === 'overview') {
+        const online = state.devices.filter(d => d.status === 'online').length;
+        body = `
+          <div class="space-y-4">
+            <div class="grid grid-cols-3 gap-3">
+              <div class="hp-card rounded-2xl p-4">
+                <div class="text-2xl font-bold text-white">${online} / ${state.devices.length}</div>
+                <div class="text-xs text-zinc-400 mt-0.5">Устройства онлайн</div>
+              </div>
+              <div class="hp-card rounded-2xl p-4">
+                <div class="text-2xl font-bold text-white">${state.proxies.length}</div>
+                <div class="text-xs text-zinc-400 mt-0.5">Прокси-узла</div>
+              </div>
+              <div class="hp-card rounded-2xl p-4">
+                <div class="text-2xl font-bold text-white font-mono">v42</div>
+                <div class="text-xs text-zinc-400 mt-0.5">Конфигурация</div>
+              </div>
+            </div>
+
+            <div class="hp-card rounded-2xl overflow-hidden">
+              <div class="px-4 py-3 border-b border-white/[0.06] flex items-center justify-between gap-2">
+                <div class="inline-flex p-0.5 rounded-lg bg-[#09090B] border border-white/[0.08]">
+                  <button onclick="state.serverOverviewSub='active'; render()" class="px-3 py-1 rounded-md text-xs font-medium transition ${state.serverOverviewSub === 'active' ? 'bg-white/10 text-white' : 'text-zinc-400 hover:text-white'}">
+                    Активные устройства (${state.devices.length})
+                  </button>
+                  <button onclick="state.serverOverviewSub='history'; render()" class="px-3 py-1 rounded-md text-xs font-medium transition ${state.serverOverviewSub === 'history' ? 'bg-white/10 text-white' : 'text-zinc-400 hover:text-white'}">
+                    История (${state.deviceHistory.length})
+                  </button>
+                </div>
+                ${state.serverOverviewSub === 'history' && state.deviceHistory.length ? `
+                  <button onclick="clearDeviceHistory()" class="text-[11px] text-rose-300 hover:text-rose-200 flex items-center gap-1">
+                    <i data-lucide="trash-2" class="w-3 h-3"></i> Очистить
+                  </button>
+                ` : ''}
+              </div>
+
+              ${state.serverOverviewSub === 'active' ? `
+                <div class="divide-y divide-white/[0.06]">
+                  ${state.devices.length ? state.devices.map(d => `
+                    <div class="px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-xs">
+                      <div class="min-w-0">
+                        <div class="flex items-center gap-2">
+                          <span class="font-medium text-white">${d.name}</span>
+                          <span class="text-[10px] px-1.5 py-0.5 rounded border ${d.linkType === 'permanent' ? 'bg-white/[0.06] border-white/15 text-zinc-200' : 'bg-amber-500/10 border-amber-500/25 text-amber-300'}">${d.linkExpiry}</span>
+                        </div>
+                        <div class="text-[11px] text-zinc-400 mt-0.5">${d.user} · ${d.platform}</div>
+                      </div>
+                      <div class="flex items-center gap-3 shrink-0">
+                        ${signalBars(d.status, d.latency)}
+                        ${renderToggle(d.accessEnabled, `onclick="toggleDeviceAccess('${d.id}')"`)}
+                        <button onclick="revokeDevice('${d.id}')" class="p-1.5 rounded-lg text-zinc-400 hover:text-rose-300 hover:bg-rose-500/10 transition" title="Закрыть ссылку">
+                          <i data-lucide="x-circle" class="w-3.5 h-3.5"></i>
+                        </button>
+                      </div>
+                    </div>
+                  `).join('') : '<div class="p-4 text-xs text-zinc-500">Нет активных устройств</div>'}
+                </div>
+              ` : `
+                <div class="divide-y divide-white/[0.06]">
+                  ${state.deviceHistory.length ? state.deviceHistory.map(h => `
+                    <div class="px-4 py-2.5 flex items-center justify-between text-xs">
+                      <div>
+                        <span class="font-medium text-zinc-300">${h.name}</span>
+                        <span class="text-zinc-500 ml-2">${h.user} · ${h.platform}</span>
+                      </div>
+                      <div class="text-[11px] text-zinc-500">${h.reason} · ${h.closedAt}</div>
+                    </div>
+                  `).join('') : '<div class="p-4 text-xs text-zinc-500">История пуста</div>'}
+                </div>
+              `}
+            </div>
+          </div>
+        `;
+      } else if (state.serverTab === 'network') {
+        body = `
+          <div class="space-y-4">
+            <div class="inline-flex p-1 rounded-xl bg-[#09090B] border border-white/[0.08]">
+              <button onclick="state.serverNetSub='resources'; render()" class="px-3 py-1.5 rounded-lg text-xs font-medium ${state.serverNetSub === 'resources' ? 'bg-white/10 text-white' : 'text-zinc-400'}">Общие и локальные ресурсы</button>
+              <button onclick="state.serverNetSub='proxies'; render()" class="px-3 py-1.5 rounded-lg text-xs font-medium ${state.serverNetSub === 'proxies' ? 'bg-white/10 text-white' : 'text-zinc-400'}">Прокси-узлы</button>
+            </div>
+
+            ${state.serverNetSub === 'resources' ? renderResourcesView(false, 'win', true) : `
+              <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                ${state.proxies.map(p => `
+                  <div class="hp-card rounded-2xl p-4 flex items-center justify-between">
+                    <div>
+                      <div class="text-sm font-medium text-white">${p.name}</div>
+                      <div class="text-[11px] font-mono text-zinc-400 mt-0.5">${p.protocol} · ${p.host}</div>
+                    </div>
+                    ${signalBars(p.status, p.latency)}
+                  </div>
+                `).join('')}
+              </div>
+            `}
+          </div>
+        `;
+      } else if (state.serverTab === 'access') {
+        body = `
+          <div class="space-y-4">
+            <div class="hp-card rounded-2xl px-4 py-3 flex items-center justify-between text-xs">
+              <div>
+                <div class="font-medium text-white">Админ-панель без пароля</div>
+                <div class="text-[11px] text-zinc-400">Единственный администратор сервера · ссылки выдаются клиентам</div>
+              </div>
+              <span class="px-2 py-0.5 rounded-md bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 text-[10px]">Активно</span>
+            </div>
+
+            <div class="hp-card rounded-2xl divide-y divide-white/[0.06]">
+              ${state.users.map(u => `
+                <div class="px-4 py-3 flex items-center justify-between gap-3 text-xs">
+                  <div>
+                    <div class="font-medium text-white">${u.name}</div>
+                    <div class="text-[11px] text-zinc-400 mt-0.5">Разрешить изменять общие ресурсы</div>
+                  </div>
+                  ${renderToggle(u.canEditGlobal, `onclick="toggleUserGlobalPerm('${u.id}')"`)}
+                </div>
+              `).join('')}
+            </div>
+          </div>
+        `;
+      } else {
+        body = `
+          <div class="hp-card rounded-2xl divide-y divide-white/[0.06] text-xs">
+            <div class="px-4 py-3 flex items-center justify-between">
+              <span class="text-zinc-200">Автообновления сервера (v0.3.0)</span>
+              ${renderToggle(state.serverAutoUpdate, 'onclick="state.serverAutoUpdate=!state.serverAutoUpdate; render()"')}
+            </div>
+            <div class="px-4 py-3 flex items-center justify-between">
+              <span class="text-zinc-200">Автообновления клиентов</span>
+              ${renderToggle(state.clientAutoUpdate, 'onclick="state.clientAutoUpdate=!state.clientAutoUpdate; render()"')}
+            </div>
+          </div>
+        `;
+      }
+
+      return `
+        <div class="w-full max-w-4xl rounded-2xl border border-white/10 bg-[#0E0E11] shadow-2xl overflow-hidden grid grid-cols-1 md:grid-cols-12 min-h-[540px]">
+          <aside class="md:col-span-3 bg-[#09090B] border-b md:border-b-0 md:border-r border-white/[0.07] p-3 space-y-1">
+            <div class="px-2.5 py-2 mb-2 flex items-center gap-2">
+              ${brandMark(24)}
+              <span class="text-xs font-semibold text-white">HomeProxy Server</span>
+            </div>
+            ${nav.map(n => `
+              <button onclick="state.serverTab='${n.id}'; render()" class="w-full px-3 py-2 rounded-xl text-xs font-medium flex items-center gap-2.5 transition ${state.serverTab === n.id ? 'bg-white/10 text-white' : 'text-zinc-400 hover:text-white hover:bg-white/[0.04]'}">
+                <i data-lucide="${n.icon}" class="w-3.5 h-3.5"></i> ${n.label}
+              </button>
+            `).join('')}
+          </aside>
+          <section class="md:col-span-9 p-5 space-y-4">
+            <div class="flex items-center justify-between">
+              <h2 class="text-lg font-semibold text-white">${nav.find(n => n.id === state.serverTab).label}</h2>
+              <button onclick="openInviteModal()" class="px-3 py-1.5 rounded-xl bg-zinc-100 text-xs font-semibold text-zinc-950">+ Создать ссылку</button>
+            </div>
+            ${body}
+          </section>
+        </div>
+      `;
+    }
+
+    // =========================================================================
+    // 5. DESIGN SYSTEM
+    // =========================================================================
+    function renderTokens() {
+      const sw = [
+        ['Carbon Canvas', '#09090B'],
+        ['Surface Card', '#121215'],
+        ['Silver Accent', '#F4F4F5'],
+        ['Online Telemetry', '#10B981'],
+      ];
+      return `
+        <div class="w-full max-w-2xl hp-card rounded-2xl p-6 space-y-5">
+          <div class="flex items-center gap-3">
+            ${brandMark(36)}
+            <div>
+              <h2 class="text-base font-semibold text-white">Единая концепция «Ресурсы» &amp; Carbon UI</h2>
+              <p class="text-xs text-zinc-400">Монохромная инженерная палитра с разделением ресурсов на локальные и серверные</p>
+            </div>
+          </div>
+          <div class="grid grid-cols-2 sm:grid-cols-4 gap-3">
+            ${sw.map(([n, hex]) => `
+              <div class="p-2.5 rounded-xl bg-[#09090B] border border-white/[0.08]">
+                <div class="h-9 rounded-lg mb-2 border border-white/10" style="background:${hex}"></div>
+                <div class="text-[11px] font-medium text-white">${n}</div>
+                <div class="text-[10px] font-mono text-zinc-400">${hex}</div>
+              </div>
+            `).join('')}
+          </div>
+          <ul class="text-xs text-zinc-300 space-y-2 list-disc pl-4 leading-relaxed">
+            <li><strong>Единые «Ресурсы» вместо отдельных «Сайтов» и «Приложений»:</strong> при добавлении приложения (например, <span class="font-mono">Cursor.exe</span> или <span class="font-mono">YouTube</span>) создаётся группа со всеми его адресами.</li>
+            <li><strong>Гибкое управление внутри группы:</strong> любой адрес или процесс внутри группы можно отдельно включить, выключить, удалить или добавить вручную.</li>
+            <li><strong>Локальные vs Общие:</strong> каждый ресурс хранится либо локально на устройстве, либо на сервере (переносится в один клик при наличии прав).</li>
+          </ul>
+        </div>
+      `;
+    }
+
+    // =========================================================================
+    // INTERACTIONS & MODALS
+    // =========================================================================
+    function finishOnboarding(mode) {
+      state.clientConfigMode = mode;
+      state.showOnboarding = false;
+      state.agentTab = 'home';
+      state.androidTab = 'home';
+      showToast(mode === 'subscription' ? 'Конфигурация получена по подписке' : 'Свой прокси настроен', 'success');
+      render();
+    }
+    function togglePower() {
+      state.routingMode = state.routingMode === 'off' ? 'auto' : 'off';
+      showToast(state.routingMode === 'off' ? 'Отключено' : 'Включено (Авто)', state.routingMode === 'off' ? 'warn' : 'success');
+      render();
+    }
+    function setRoutingMode(m) { state.routingMode = m; render(); }
+    function selectProxy(id) {
+      state.activeProxyId = id;
+      const p = state.proxies.find(x => x.id === id);
+      showToast(`Узел: ${p.name}`, p.status === 'online' ? 'success' : 'warn');
+      render();
+    }
+    function toggleTun() {
+      state.agentTunEnabled = !state.agentTunEnabled;
+      showToast(state.agentTunEnabled ? 'Системный TUN включён' : 'Системный TUN выключен', 'info');
+      render();
+    }
+
+    // Resource Group Actions
+    function toggleExpandGroup(id) {
+      state.expandedGroupId = state.expandedGroupId === id ? null : id;
+      render();
+    }
+    function toggleResource(id) {
+      const g = state.resources.find(x => x.id === id);
+      if (!g) return;
+      if (g.storage === 'global' && state.activeApp !== 'server' && !currentUser().canEditGlobal) {
+        showToast('Нет прав на изменение общих ресурсов', 'warn');
+        return;
+      }
+      g.enabled = !g.enabled;
+      render();
+    }
+    function setResourceRoute(id, route) {
+      const g = state.resources.find(x => x.id === id);
+      if (g) { g.route = route; showToast(`${g.name}: ${route === 'proxy' ? 'Прокси' : route === 'direct' ? 'Прямой' : 'Блок'}`, 'info'); }
+      render();
+    }
+    function moveResourceStorage(id) {
+      const g = state.resources.find(x => x.id === id);
+      if (!g) return;
+      g.storage = g.storage === 'local' ? 'global' : 'local';
+      showToast(`«${g.name}» перемещён в ${g.storage === 'global' ? 'Общие (сервер)' : 'Локальные'}`, 'success');
+      render();
+    }
+    function deleteResource(id) {
+      state.resources = state.resources.filter(x => x.id !== id);
+      showToast('Ресурс удалён', 'info');
+      render();
+    }
+    function toggleResourceItem(gid, iid) {
+      const g = state.resources.find(x => x.id === gid);
+      const it = g && g.items.find(x => x.id === iid);
+      if (it) it.enabled = !it.enabled;
+      render();
+    }
+    function removeResourceItem(gid, iid) {
+      const g = state.resources.find(x => x.id === gid);
+      if (g) g.items = g.items.filter(x => x.id !== iid);
+      render();
+    }
+    function addResourceItem(gid) {
+      const inp = document.getElementById('add-item-' + gid);
+      const val = inp ? inp.value.trim() : '';
+      if (!val) return;
+      const g = state.resources.find(x => x.id === gid);
+      if (g) {
+        const type = val.endsWith('.exe') || val.startsWith('com.') ? 'app' : val.includes('/') ? 'cidr' : 'domain';
+        g.items.push({ id: 'i' + Date.now(), value: val, type, enabled: true });
+        showToast(`Добавлено в «${g.name}»: ${val}`, 'success');
+      }
+      render();
+    }
+
+    function openAddResourceModal(platform) {
+      const canGlobal = currentUser().canEditGlobal;
+      const apps = state.appTemplates.filter(a => a.platform === platform);
+      openModal(`
+        <div class="flex items-center justify-between mb-3">
+          <h3 class="text-sm font-semibold text-white">Добавить ресурс</h3>
+          <button onclick="closeModal()" class="text-zinc-400 hover:text-white"><i data-lucide="x" class="w-4 h-4"></i></button>
+        </div>
+        <div class="space-y-3.5 text-xs">
+          <div class="space-y-1.5">
+            <div class="text-[11px] text-zinc-400 font-medium">${platform === 'win' ? 'Открытые приложения' : 'Установленные приложения'}</div>
+            <div class="divide-y divide-white/[0.06] rounded-xl border border-white/[0.08] bg-[#09090B] max-h-36 overflow-y-auto">
+              ${apps.map(a => `
+                <button onclick="addResourceFromApp('${a.name}')" class="w-full px-3 py-2 text-left hover:bg-white/[0.05] flex items-center justify-between gap-2">
+                  <div class="min-w-0">
+                    <div class="font-medium text-white">${a.name}</div>
+                    <div class="text-[10px] font-mono text-zinc-500 truncate">${a.path}</div>
+                  </div>
+                  <span class="text-[10px] text-zinc-200 shrink-0">Выбрать</span>
+                </button>
+              `).join('')}
+            </div>
+          </div>
+
+          ${platform === 'win' ? `
+            <div class="space-y-1.5">
+              <div class="text-[11px] text-zinc-400 font-medium">Или путь к программе (.exe)</div>
+              <div class="flex gap-2">
+                <input id="new-app-path" type="text" placeholder="C:\\Program Files\\App\\app.exe" class="hp-input flex-1 rounded-xl px-3 py-2 font-mono text-[11px]" />
+                <button onclick="addResourceFromPath()" class="px-3 py-2 rounded-xl bg-white/10 hover:bg-white/15 text-white font-medium shrink-0">Добавить</button>
+              </div>
+            </div>
+          ` : ''}
+
+          <div class="pt-2.5 border-t border-white/[0.08] space-y-2">
+            <div class="text-[11px] text-zinc-400 font-medium">Сайт или группа</div>
+            <input id="new-res-name" type="text" placeholder="Название (YouTube, dev.local)" class="hp-input w-full rounded-xl px-3 py-2" />
+            <input id="new-res-addr" type="text" placeholder="Домены через запятую" class="hp-input w-full rounded-xl px-3 py-2 font-mono text-[11px]" />
+            <div class="grid grid-cols-2 gap-2">
+              <select id="new-res-storage" class="hp-input rounded-xl px-2.5 py-2">
+                <option value="local">Локально</option>
+                ${canGlobal ? '<option value="global">На сервер</option>' : ''}
+              </select>
+              <select id="new-res-route" class="hp-input rounded-xl px-2.5 py-2">
+                <option value="proxy">Прокси</option>
+                <option value="direct">Прямой</option>
+                <option value="block">Блок</option>
+              </select>
+            </div>
+            <button onclick="confirmAddCustomResource()" class="w-full py-2 rounded-xl bg-zinc-100 text-zinc-950 font-semibold">Создать</button>
+          </div>
+        </div>
+      `);
+    }
+
+    function addResourceFromPath() {
+      const fullPath = document.getElementById('new-app-path').value.trim();
+      if (!fullPath) return;
+      const exe = fullPath.split('\\').pop().split('/').pop() || fullPath;
+      const name = exe.replace(/\.exe$/i, '');
+      const newId = 'res' + Date.now();
+      state.resources.unshift({
+        id: newId,
+        name,
+        kind: 'app',
+        storage: 'local',
+        route: 'proxy',
+        enabled: true,
+        items: [{ id: 'it' + Date.now(), value: fullPath, type: 'app', enabled: true }],
+      });
+      state.expandedGroupId = newId;
+      closeModal();
+      showToast(`Добавлен процесс: ${exe}`, 'success');
+      render();
+    }
+
+    function addResourceFromApp(appName) {
+      const tpl = state.appTemplates.find(a => a.name === appName);
+      if (!tpl) return;
+      const newId = 'res' + Date.now();
+      state.resources.unshift({
+        id: newId,
+        name: tpl.name,
+        kind: 'app',
+        storage: 'local',
+        route: 'proxy',
+        enabled: true,
+        items: tpl.addresses.map((addr, idx) => ({
+          id: 'it' + Date.now() + idx,
+          value: addr,
+          type: addr.endsWith('.exe') || addr.startsWith('com.') ? 'app' : 'domain',
+          enabled: true,
+        })),
+      });
+      state.expandedGroupId = newId;
+      closeModal();
+      showToast(`Создана группа «${tpl.name}» (${tpl.addresses.length} адр.)`, 'success');
+      render();
+    }
+
+    function confirmAddCustomResource() {
+      const name = document.getElementById('new-res-name').value.trim();
+      const addrStr = document.getElementById('new-res-addr').value.trim();
+      const storage = document.getElementById('new-res-storage').value;
+      const route = document.getElementById('new-res-route').value;
+      if (!name) return;
+      const list = (addrStr || name).split(',').map(x => x.trim()).filter(Boolean);
+      const newId = 'res' + Date.now();
+      state.resources.unshift({
+        id: newId,
+        name,
+        kind: list.length > 1 ? 'group' : 'site',
+        storage,
+        route,
+        enabled: true,
+        items: list.map((v, i) => ({ id: 'it' + Date.now() + i, value: v, type: 'domain', enabled: true })),
+      });
+      state.expandedGroupId = newId;
+      closeModal();
+      showToast(`Ресурс «${name}» добавлен`, 'success');
+      render();
+    }
+
+    function toggleLiveDomain(domain) {
+      const d = state.liveDomains.find(x => x.domain === domain);
+      if (d) d.selected = !d.selected;
+      render();
+    }
+    function addSelectedLive() {
+      const sel = state.liveDomains.filter(d => d.selected);
+      if (!sel.length) return;
+      const newId = 'res' + Date.now();
+      state.resources.unshift({
+        id: newId,
+        name: sel[0].domain,
+        kind: sel.length > 1 ? 'group' : 'site',
+        storage: 'local',
+        route: 'proxy',
+        enabled: true,
+        items: sel.map((d, i) => ({ id: 'it' + Date.now() + i, value: d.domain, type: 'domain', enabled: true })),
+      });
+      sel.forEach(d => d.selected = false);
+      state.androidResSub = 'groups';
+      state.expandedGroupId = newId;
+      showToast(`Создан ресурс из ${sel.length} доменов`, 'success');
+      render();
+    }
+
+    function toggleUserGlobalPerm(id) {
+      const u = state.users.find(x => x.id === id);
+      if (u) {
+        u.canEditGlobal = !u.canEditGlobal;
+        showToast(`${u.name}: общие ресурсы ${u.canEditGlobal ? 'разрешены' : 'только чтение'}`, 'info');
+      }
+      render();
+    }
+    function toggleDeviceAccess(id) {
+      const d = state.devices.find(x => x.id === id);
+      if (d) {
+        d.accessEnabled = !d.accessEnabled;
+        showToast(`${d.name}: доступ ${d.accessEnabled ? 'включён' : 'приостановлен'}`, d.accessEnabled ? 'success' : 'warn');
+      }
+      render();
+    }
+    function revokeDevice(id) {
+      const idx = state.devices.findIndex(x => x.id === id);
+      if (idx !== -1) {
+        const d = state.devices[idx];
+        state.devices.splice(idx, 1);
+        state.deviceHistory.unshift({
+          id: 'h' + Date.now(),
+          name: d.name,
+          user: d.user,
+          platform: d.platform,
+          reason: 'Ссылка закрыта',
+          closedAt: 'Сегодня',
+        });
+        showToast(`Ссылка «${d.name}» закрыта и перенесена в историю`, 'warn');
+      }
+      render();
+    }
+    function clearDeviceHistory() {
+      state.deviceHistory = [];
+      showToast('История очищена', 'info');
+      render();
+    }
+    function checkDiag() {
+      const dom = state.diagInput.trim() || 'openai.com';
+      const found = state.resources.find(g => g.items.some(i => dom.includes(i.value)));
+      state.diagResult = found
+        ? `${found.route === 'proxy' ? 'Через прокси' : found.route === 'block' ? 'Блокировать' : 'Прямой'} · Группа «${found.name}» (${found.storage === 'global' ? 'Общее' : 'Локальное'})`
+        : `Основной трафик (${state.autoBaseRoute === 'proxy' ? 'Через прокси' : 'Прямой'})`;
+      render();
+    }
+
+    function openInviteModal() {
+      openModal(`
+        <div class="flex items-center justify-between mb-3">
+          <h3 class="text-sm font-semibold text-white">Новая ссылка</h3>
+          <button onclick="closeModal()" class="text-zinc-400 hover:text-white"><i data-lucide="x" class="w-4 h-4"></i></button>
+        </div>
+        <div class="space-y-3 text-xs">
+          <input id="inv-label" type="text" class="hp-input w-full rounded-xl px-3 py-2" placeholder="Для кого (например, Мария, Планшет, Гость)" />
+          <div class="grid grid-cols-2 gap-1 p-1 rounded-xl bg-[#09090B] border border-white/[0.08]">
+            <button id="btn-perm" onclick="setInviteMode('permanent')" class="py-1.5 rounded-lg font-semibold bg-zinc-100 text-zinc-950 transition">Бессрочная</button>
+            <button id="btn-temp" onclick="setInviteMode('temp')" class="py-1.5 rounded-lg font-medium text-zinc-400 hover:text-white transition">Временная</button>
+          </div>
+          <div id="inv-temp-row" class="hidden grid grid-cols-2 gap-2">
+            <input id="inv-dur-val" type="number" min="1" value="24" class="hp-input rounded-xl px-3 py-2 font-mono" />
+            <select id="inv-dur-unit" class="hp-input rounded-xl px-2.5 py-2">
+              <option value="ч">часов</option>
+              <option value="д">дней</option>
+              <option value="мин">минут</option>
+            </select>
+          </div>
+          <input id="inv-mode-val" type="hidden" value="permanent" />
+          <div class="p-3 rounded-xl bg-[#09090B] border border-white/10 font-mono text-[11px] text-zinc-200 break-all">
+            homeproxy://connect?server=hp.example.org:8443&token=hp_98f2a1c4
+          </div>
+          <div class="flex justify-end gap-2">
+            <button onclick="closeModal()" class="px-3 py-1.5 rounded-xl bg-white/5 text-zinc-300">Отмена</button>
+            <button onclick="createAndCopyLink()" class="px-3.5 py-1.5 rounded-xl bg-zinc-100 text-zinc-950 font-semibold">Создать и скопировать</button>
+          </div>
+        </div>
+      `);
+    }
+    function setInviteMode(mode) {
+      document.getElementById('inv-mode-val').value = mode;
+      const permBtn = document.getElementById('btn-perm');
+      const tempBtn = document.getElementById('btn-temp');
+      const row = document.getElementById('inv-temp-row');
+      if (mode === 'permanent') {
+        permBtn.className = 'py-1.5 rounded-lg font-semibold bg-zinc-100 text-zinc-950 transition';
+        tempBtn.className = 'py-1.5 rounded-lg font-medium text-zinc-400 hover:text-white transition';
+        row.classList.add('hidden');
+      } else {
+        tempBtn.className = 'py-1.5 rounded-lg font-semibold bg-zinc-100 text-zinc-950 transition';
+        permBtn.className = 'py-1.5 rounded-lg font-medium text-zinc-400 hover:text-white transition';
+        row.classList.remove('hidden');
+      }
+    }
+    function createAndCopyLink() {
+      const label = document.getElementById('inv-label').value.trim() || 'Без подписи';
+      const isPerm = document.getElementById('inv-mode-val').value === 'permanent';
+      const val = document.getElementById('inv-dur-val').value || '24';
+      const unit = document.getElementById('inv-dur-unit').value || 'ч';
+      state.devices.unshift({
+        id: 'd' + Date.now(),
+        name: label,
+        user: 'Универсальная ссылка',
+        platform: 'Автоопределение',
+        status: 'offline',
+        latency: null,
+        linkType: isPerm ? 'permanent' : 'temp',
+        linkExpiry: isPerm ? 'Бессрочная' : `Временная · ${val}${unit}`,
+        accessEnabled: true,
+      });
+      copyLink();
+      closeModal();
+      render();
+    }
+    function copyLink() {
+      const txt = 'homeproxy://connect?server=hp.example.org:8443&token=perm_98f2a1c4';
+      if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(txt).catch(() => {});
+      showToast('Бессрочная ссылка скопирована', 'success');
+    }
+
+    function setExtSiteRoute(route) {
+      state.extSiteRoute = route;
+      const labels = { auto: 'Авто', proxy: 'Прокси', direct: 'Прямой', block: 'Блок' };
+      showToast(`${state.extSite} → ${labels[route]}`, 'success');
+      render();
+    }
+    function toggleExtRule(id) {
+      const r = state.extStandaloneRules.find(x => x.id === id);
+      if (r) r.enabled = !r.enabled;
+      render();
+    }
+    function cycleExtRuleRoute(id) {
+      const r = state.extStandaloneRules.find(x => x.id === id);
+      if (!r) return;
+      const order = ['proxy', 'direct', 'block'];
+      r.route = order[(order.indexOf(r.route) + 1) % order.length];
+      render();
+    }
+    function deleteExtRule(id) {
+      state.extStandaloneRules = state.extStandaloneRules.filter(x => x.id !== id);
+      render();
+    }
+
+    document.querySelectorAll('.suite-tab').forEach(btn => {
+      btn.addEventListener('click', () => {
+        state.activeApp = btn.dataset.app;
+        render();
+      });
+    });
+
+    function render() {
+      document.getElementById('brand-logo-top').innerHTML = brandMark(26);
+      const u = currentUser();
+      document.getElementById('active-user-label').textContent = u.name;
+
+      function setExtSiteRoute(route) {
+      state.extSiteRoute = route;
+      const labels = { auto: 'Авто', proxy: 'Прокси', direct: 'Прямой', block: 'Блок' };
+      showToast(`${state.extSite} → ${labels[route]}`, 'success');
+      render();
+    }
+    function toggleExtRule(id) {
+      const r = state.extStandaloneRules.find(x => x.id === id);
+      if (r) r.enabled = !r.enabled;
+      render();
+    }
+    function cycleExtRuleRoute(id) {
+      const r = state.extStandaloneRules.find(x => x.id === id);
+      if (!r) return;
+      const order = ['proxy', 'direct', 'block'];
+      r.route = order[(order.indexOf(r.route) + 1) % order.length];
+      render();
+    }
+    function deleteExtRule(id) {
+      state.extStandaloneRules = state.extStandaloneRules.filter(x => x.id !== id);
+      render();
+    }
+
+    document.querySelectorAll('.suite-tab').forEach(btn => {
+        const active = btn.dataset.app === state.activeApp;
+        btn.className = `suite-tab px-3 py-1.5 rounded-lg text-xs font-medium flex items-center gap-1.5 transition whitespace-nowrap ${
+          active ? 'bg-zinc-100 text-zinc-950 font-semibold hp-glow-accent' : 'text-zinc-400 hover:text-zinc-200 hover:bg-white/5'
+        }`;
+      });
+      const stage = document.getElementById('app-stage');
+      if (state.activeApp === 'agent') stage.innerHTML = renderAgent();
+      else if (state.activeApp === 'android') stage.innerHTML = renderAndroid();
+      else if (state.activeApp === 'extension') stage.innerHTML = renderExtension();
+      else if (state.activeApp === 'server') stage.innerHTML = renderServer();
+      else stage.innerHTML = renderTokens();
+      lucide.createIcons();
+    }
+
+    render();
+  </script>
+</body>
+</html>

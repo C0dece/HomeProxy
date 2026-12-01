@@ -12,10 +12,63 @@ use windows_sys::Win32::{
 const RUN_KEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 const VALUE_NAME: &str = "HomeProxyAgent";
 
-#[derive(Clone, Default, Serialize, Deserialize)]
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct DesktopSettings {
+    pub app_mode: Option<String>,
     pub auto_connect: bool,
+    pub start_minimized: bool,
+    #[serde(default = "default_true")]
+    pub server_auto_restart: bool,
+}
+
+impl Default for DesktopSettings {
+    fn default() -> Self {
+        Self {
+            app_mode: None,
+            auto_connect: false,
+            start_minimized: false,
+            server_auto_restart: true,
+        }
+    }
+}
+
+pub fn exe_dir() -> Result<PathBuf, String> {
+    std::env::current_exe()
+        .map_err(|_| "Не удалось определить папку приложения".to_string())?
+        .parent()
+        .map(std::path::Path::to_path_buf)
+        .ok_or_else(|| "Не удалось определить каталог приложения".to_string())
+}
+
+pub fn server_binary_available() -> bool {
+    exe_dir().is_ok_and(|dir| dir.join("homeproxy-server.exe").is_file())
+}
+
+pub fn effective_app_mode() -> Option<String> {
+    let stored = load_settings();
+    if let Some(mode) = stored.app_mode.as_deref() {
+        if mode == "agent" || mode == "server" {
+            return Some(mode.to_string());
+        }
+    }
+    if server_binary_available() {
+        if let Ok(dir) = exe_dir() {
+            if dir.join("server.json").is_file()
+                || dir.join("data").join("homeproxy.sqlite").is_file()
+            {
+                return Some("server".to_string());
+            }
+        }
+    }
+    if default_dir().is_ok_and(|dir| dir.join("state.dpapi").is_file()) {
+        return Some("agent".to_string());
+    }
+    None
 }
 
 fn wide(value: &str) -> Vec<u16> {

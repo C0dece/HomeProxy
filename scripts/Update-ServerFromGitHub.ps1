@@ -90,8 +90,11 @@ try {
         throw 'The release verifier and pinned public key must be installed beside this script.'
     }
     $started.ToString('o') | Set-Content -LiteralPath $log -Encoding UTF8
+    $hasService = $null -ne (Get-Service -Name 'HomeProxyServer' -ErrorAction SilentlyContinue)
+    $serverExe = Join-Path $root 'homeproxy-server.exe'
+    $recoverArgs = if ($hasService) { @('-recover-service') } else { @('-recover-portable', '-server-exe', $serverExe, '-config', $configPath) }
     $record.phase = 'recovery'
-    Run-Verifier @('-recover-service')
+    Run-Verifier $recoverArgs
     $record.phase = 'policy'
     if (Test-UpdatesPaused) {
         'Automatic updates are paused.' | Add-Content -LiteralPath $log -Encoding UTF8
@@ -99,7 +102,12 @@ try {
         return
     }
     $record.phase = 'apply'
-    $record.outcome = Run-Verifier @('-apply-service','-manifest',"$feed/release.json",'-signature',"$feed/release.sig",'-public-key',$key,'-channel','stable') -AllowNoUpdate
+    $applyArgs = if ($hasService) {
+        @('-apply-service', '-manifest', "$feed/release.json", '-signature', "$feed/release.sig", '-public-key', $key, '-channel', 'stable')
+    } else {
+        @('-apply-portable', '-server-exe', $serverExe, '-config', $configPath, '-manifest', "$feed/release.json", '-signature', "$feed/release.sig", '-public-key', $key, '-channel', 'stable')
+    }
+    $record.outcome = Run-Verifier $applyArgs -AllowNoUpdate
 } finally {
     $record.finishedAt = [Math]::Max($record.startedAt, [DateTimeOffset]::UtcNow.ToUnixTimeSeconds())
     try { Write-UpdateHistory } catch { Write-Warning "Could not save update history: $($_.Exception.Message)" }

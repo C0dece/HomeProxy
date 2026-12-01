@@ -1,17 +1,45 @@
 <script lang="ts">
   import {
     Activity, ArrowRight, ChevronDown, ChevronRight, Copy, DatabaseBackup,
-    Globe, HardDrive, KeyRound, Layers, LayoutDashboard, Link2, LogOut,
-    Monitor, Plus, RefreshCw, Router, Settings, Shield, Trash2, X
+    Download, FolderOpen, Globe, HardDrive, KeyRound, Layers, LayoutDashboard,
+    Link2, LogOut, Monitor, Plus, RefreshCw, Router, Settings, Shield, Trash2,
+    Upload, X
   } from 'lucide-svelte'
   import { onMount } from 'svelte'
   import Brand from '../../../packages/ui/Brand.svelte'
   import { actionNames, scopeOf } from '../../../packages/shared/models'
   import type { Action, Rule, RuleKind, ServiceGroup, ServiceGroupEntry } from '../../../packages/shared/models'
-  import { admin } from './api'
-  import type { Device, Proxy, ServerUpdateCheck, State, UpdateEntry, UpdatePolicy, User } from './api'
+  import {
+    admin, allowServerFirewall, ensureDesktopServer, exportServerBundle,
+    fetchHealth, getServerFirewallStatus, getServerGuiSettings, isDesktopGui,
+    openServerFolder, pickBackupFile, pickFolder, restartDesktopServer,
+    restoreServerBundle, saveBackupFile, setServerGuiSettings
+  } from './api'
+  import type {
+    AutoBackupConfig, BackupBundleResult, Device, NetworkConfig,
+    NetworkDiagnosis, Proxy, ServerFirewallStatus, ServerGuiSettings,
+    ServerUpdateCheck, State, UpdateEntry, UpdatePolicy, User
+  } from './api'
 
   const TOKEN_KEY = 'homeproxy_admin_token'
+
+  let {
+    embedded = false,
+    externalView = undefined,
+    hideDesktopAppSettings = false,
+    onStateMutated = undefined,
+    onHealthChange = undefined,
+    onDataLoaded = undefined,
+    onNavigate = undefined
+  }: {
+    embedded?: boolean
+    externalView?: 'overview' | 'resources' | 'proxies' | 'access' | 'settings'
+    hideDesktopAppSettings?: boolean
+    onStateMutated?: () => void
+    onHealthChange?: (healthy: boolean, version?: string) => void
+    onDataLoaded?: (state: State) => void
+    onNavigate?: (view: 'overview' | 'resources' | 'proxies' | 'access' | 'settings') => void
+  } = $props()
 
   const views = [
     { id: 'overview', label: 'Обзор', icon: LayoutDashboard },
@@ -29,9 +57,10 @@
     'proxy.saved': 'Сохранён прокси',
     'proxy.deleted': 'Удалён прокси',
     'device.invited': 'Создана ссылка',
-    'device.sub_link': 'Выпущена iOS-ссылка',
-    'device.sub_activated': 'Подключён профиль sing-box (iOS)',
+    'device.sub_link': 'Выпущена ссылка подключения',
+    'device.sub_activated': 'Устройство подключено по подписке',
     'device.connected': 'Устройство подключено',
+    'device.updated': 'Обновлены параметры устройства',
     'device.access_updated': 'Изменён доступ устройства',
     'device.revoked': 'Ссылка закрыта',
     'device.history_cleared': 'Очищена история устройств',
@@ -43,19 +72,24 @@
     'client-update-policy.saved': 'Изменена политика обновлений клиентов'
   }
 
-  const entryKindNames: Record<RuleKind, string> = {
-    domain: 'Домен',
-    suffix: 'Поддомены',
-    ip_cidr: 'IP / CIDR',
-    process: 'Приложение Windows',
-    package: 'Приложение Android'
+  const routeOptions: { id: Action; label: string }[] = [
+    { id: 'PROXY', label: 'Прокси' },
+    { id: 'LOCAL_DIRECT', label: 'Напрямую' }
+  ]
+
+  type EntrySelectKind = 'site' | 'ip_cidr' | 'process' | 'package'
+  const entrySelectNames: Record<EntrySelectKind, string> = {
+    site: 'Сайт / домен',
+    ip_cidr: 'IP / подсеть',
+    process: 'Приложение Windows (.exe)',
+    package: 'Приложение Android (ID пакета)'
   }
 
   const releasePlatforms: Record<string, string> = {
     windows: 'Windows',
     android: 'Android',
     browser: 'Расширение',
-    ios: 'iOS (sing-box)'
+    ios: 'sing-box'
   }
 
   const updateOutcomes: Record<UpdateEntry['outcome'], string> = {
@@ -73,20 +107,31 @@
     policy: 'Чтение политики'
   }
 
-  type Dialog = 'invite' | 'proxy' | 'user' | 'routes' | 'rule' | 'group'
+  type Dialog = 'invite' | 'device' | 'proxy' | 'user' | 'routes' | 'rule' | 'group' | 'bulk-text'
   const dialogNames: Record<Dialog, string> = {
     invite: 'Новая ссылка',
+    device: 'Параметры устройства',
     proxy: 'Прокси-узел',
     user: 'Профиль',
     routes: 'Очередь прокси',
     rule: 'Точечное правило',
-    group: 'Ресурс'
+    group: 'Группа ресурсов',
+    'bulk-text': 'Текстовый редактор ресурсов'
   }
 
   let view = $state<typeof views[number]['id']>('overview')
-  let overviewSub = $state<'active' | 'history'>('active')
+  let accessSub = $state<'active' | 'history'>('active')
   let expandedGroupId = $state<string | null>(null)
+  let expandedClusterKey = $state<string | null>(null)
   let inlineEntryInputs = $state<Record<string, string>>({})
+  let resFilter = $state<'all' | 'PROXY' | 'LOCAL_DIRECT' | 'duplicates'>('all')
+  let quickInput = $state('')
+  let quickAction = $state<Action>('PROXY')
+  let quickTarget = $state<string>('__rule__')
+  let bulkText = $state('')
+  const desktopGui = isDesktopGui()
+  let desktopConnecting = $state(desktopGui)
+  let guiSettings = $state<ServerGuiSettings | null>(null)
 
   let data = $state<State>()
   let token = $state('')
@@ -97,6 +142,7 @@
   let connected = $state(false)
   let busy = $state(false)
   let modal = $state<HTMLDialogElement>()
+  let modalBackdropDown = false
   let dialog = $state<Dialog>('invite')
 
   let userId = $state('')
@@ -106,7 +152,17 @@
   let inviteDurationUnit = $state<'h' | 'd' | 'm'>('h')
   let inviteCanEditGlobal = $state(false)
   let link = $state('')
-  let subLink = $state('')
+
+  let editingDevice = $state<Device>()
+  let deviceLabel = $state('')
+  let deviceAccessEnabled = $state(true)
+  let deviceCanEditGlobal = $state(false)
+  let deviceLinkType = $state<'permanent' | 'temp'>('permanent')
+  let deviceDurationVal = $state(24)
+  let deviceDurationUnit = $state<'h' | 'd' | 'm'>('h')
+  let deviceUserId = $state('')
+  let deviceShareLink = $state('')
+  let loadingDeviceLink = $state(false)
 
   let editingProxy = $state<Proxy>()
   let proxyHeadersText = $state('')
@@ -118,9 +174,9 @@
   let groupEnabled = $state(true)
   let groupLocked = $state(false)
   let groupEntries = $state<ServiceGroupEntry[]>([])
-  let newEntryKind = $state<RuleKind>('domain')
+  let newEntryKind = $state<EntrySelectKind>('site')
   let newEntryPattern = $state('')
-  let ruleKind = $state<Rule['kind']>('domain')
+  let ruleSelectKind = $state<'site' | 'process' | 'package'>('site')
   let selected = $state<string[]>([])
   let candidate = $state('')
   let systemHealth = $state<boolean | null>(null)
@@ -131,6 +187,28 @@
   let serverUpdate = $state<ServerUpdateCheck | null>(null)
   let checkingUpdate = $state(false)
   let updatingServer = $state(false)
+
+  // Network & backup state
+  let networkConfig = $state<NetworkConfig | null>(null)
+  let netTab = $state<'lan' | 'remote'>('remote')
+  let netPublicUrl = $state('')
+  let netApiPort = $state(8443)
+  let netTunnelHost = $state('')
+  let netTunnelPort = $state(8444)
+  let netUpnpEnabled = $state(false)
+  let netDdnsUrl = $state('')
+  let netRestartRequired = $state(false)
+  let diagnosingNetwork = $state(false)
+  let firewallStatus = $state<ServerFirewallStatus | null>(null)
+
+  let autoBackup = $state<AutoBackupConfig | null>(null)
+  let abEnabled = $state(false)
+  let abDir = $state('')
+  let abIntervalHours = $state(24)
+  let abKeepCount = $state(7)
+  let runningAutoBackup = $state(false)
+  let exportingBundle = $state(false)
+  let restoringBundle = $state(false)
 
   let title = $derived(views.find(item => item.id === view)?.label ?? 'Обзор')
   let activeDevices = $derived((data?.devices ?? []).filter(d => d.status !== 'revoked' && !d.expired))
@@ -172,7 +250,7 @@
 
   function routeLabel(act: Action): string {
     if (act === 'PROXY') return 'Прокси'
-    if (act === 'LOCAL_DIRECT') return 'Прямой'
+    if (act === 'LOCAL_DIRECT') return 'Напрямую'
     if (act === 'SERVER_DIRECT') return 'Через сервер'
     if (act === 'BLOCK') return 'Блок'
     return actionNames[act] ?? act
@@ -180,19 +258,147 @@
 
   function entryBadge(kind: RuleKind): string {
     if (kind === 'ip_cidr') return 'ip'
-    if (kind === 'process' || kind === 'package') return 'app'
-    return 'dns'
+    if (kind === 'process') return 'win'
+    if (kind === 'package') return 'apk'
+    if (kind === 'suffix') return '*.'
+    return 'url'
+  }
+
+  function formatEntryDisplay(entry: { kind: RuleKind; pattern: string }): string {
+    if (entry.kind === 'suffix') return `*.${entry.pattern}/*`
+    if (entry.kind === 'package') return `app:${entry.pattern}`
+    return entry.pattern
   }
 
   function detectEntryKind(raw: string): { kind: RuleKind; pattern: string } {
-    const trimmed = raw.trim()
+    let trimmed = raw.trim()
+    if (/^app:/i.test(trimmed)) {
+      return { kind: 'package', pattern: trimmed.slice(4).trim() }
+    }
     if (/\.exe$/i.test(trimmed)) return { kind: 'process', pattern: trimmed }
-    if (trimmed.includes('/') || /^\d{1,3}(\.\d{1,3}){3}$/.test(trimmed) || trimmed.includes(':')) {
+    if (/^[a-z]+:\/\//i.test(trimmed)) {
+      try {
+        trimmed = new URL(trimmed).hostname
+      } catch {
+        trimmed = trimmed.replace(/^[a-z]+:\/\//i, '').split(/[/?#:]/)[0] ?? trimmed
+      }
+    }
+    trimmed = trimmed.replace(/\/\*+$/, '').replace(/\/+$/, '').trim()
+    const isWildcard = trimmed.startsWith('*.')
+    if (isWildcard) {
+      trimmed = trimmed.slice(2)
+    }
+    if (!isWildcard && trimmed.includes('/') && !/^\d{1,3}(?:\.\d{1,3}){3}\/\d+$/.test(trimmed) && !trimmed.includes(':')) {
+      trimmed = trimmed.split('/')[0] ?? trimmed
+    }
+    trimmed = trimmed.replace(/:\d+$/, '').trim().toLowerCase()
+    if (!isWildcard && (trimmed.includes('/') || /^\d{1,3}(?:\.\d{1,3}){3}$/.test(trimmed) || trimmed.includes(':'))) {
       return { kind: 'ip_cidr', pattern: trimmed }
     }
-    if (trimmed.startsWith('*.')) return { kind: 'suffix', pattern: trimmed.slice(2) }
+    if (isWildcard) return { kind: 'suffix', pattern: trimmed }
     return { kind: 'domain', pattern: trimmed }
   }
+
+  function baseDomainKey(pattern: string, kind: RuleKind): string {
+    if (kind !== 'domain' && kind !== 'suffix') return `${kind}:${pattern.toLowerCase()}`
+    const clean = pattern.trim().toLowerCase().replace(/^\*\./, '')
+    const parts = clean.split('.').filter(Boolean)
+    if (parts.length <= 2) return clean
+    const lastTwo = parts.slice(-2).join('.')
+    if (parts.length >= 3 && /^(co|com|org|net|gov|edu)\.[a-z]{2}$/.test(lastTwo)) {
+      return parts.slice(-3).join('.')
+    }
+    return lastTwo
+  }
+
+  type DuplicateOccurrence = {
+    source: 'group' | 'rule'
+    label: string
+    action: Action
+    group?: ServiceGroup
+    rule?: Rule
+  }
+
+  type DuplicateEntryItem = {
+    key: string
+    kind: RuleKind
+    pattern: string
+    occurrences: DuplicateOccurrence[]
+  }
+
+  let duplicateEntries = $derived.by((): DuplicateEntryItem[] => {
+    const map = new Map<string, DuplicateEntryItem>()
+    for (const group of data?.groups ?? []) {
+      for (const entry of group.entries) {
+        const key = `${entry.kind}:${entry.pattern.trim().toLowerCase()}`
+        let item = map.get(key)
+        if (!item) {
+          item = { key, kind: entry.kind, pattern: entry.pattern, occurrences: [] }
+          map.set(key, item)
+        }
+        item.occurrences.push({
+          source: 'group',
+          label: group.name,
+          action: group.action,
+          group
+        })
+      }
+    }
+    for (const rule of data?.rules ?? []) {
+      const key = `${rule.kind}:${rule.pattern.trim().toLowerCase()}`
+      let item = map.get(key)
+      if (!item) {
+        item = { key, kind: rule.kind, pattern: rule.pattern, occurrences: [] }
+        map.set(key, item)
+      }
+      item.occurrences.push({
+        source: 'rule',
+        label: 'Отдельное правило',
+        action: rule.action,
+        rule
+      })
+    }
+    return [...map.values()].filter(item => item.occurrences.length > 1)
+  })
+
+  let duplicateKeySet = $derived(new Set(duplicateEntries.map(d => d.key)))
+
+  type RuleCluster = {
+    key: string
+    label: string
+    userId: string
+    rules: Rule[]
+  }
+
+  let ruleClusters = $derived.by((): RuleCluster[] => {
+    const filtered = (data?.rules ?? []).filter(r => {
+      if (resFilter === 'duplicates') {
+        return duplicateKeySet.has(`${r.kind}:${r.pattern.trim().toLowerCase()}`)
+      }
+      if (resFilter !== 'all' && r.action !== resFilter) return false
+      return matches(r.pattern, username(r.userId), baseDomainKey(r.pattern, r.kind))
+    })
+    const groups = new Map<string, RuleCluster>()
+    for (const r of filtered) {
+      const base = baseDomainKey(r.pattern, r.kind)
+      const key = `${r.userId ?? ''}::${base}`
+      let cluster = groups.get(key)
+      if (!cluster) {
+        cluster = { key, label: base, userId: r.userId ?? '', rules: [] }
+        groups.set(key, cluster)
+      }
+      cluster.rules.push(r)
+    }
+    return [...groups.values()]
+  })
+
+  let filteredGroups = $derived((data?.groups ?? []).filter(g => {
+    if (resFilter === 'duplicates') {
+      return g.entries.some(e => duplicateKeySet.has(`${e.kind}:${e.pattern.trim().toLowerCase()}`))
+    }
+    if (resFilter !== 'all' && g.action !== resFilter) return false
+    return matches(g.name, username(g.userId), ...g.entries.map(e => e.pattern))
+  }))
 
   async function load() {
     data = await admin<State>(token, 'state')
@@ -201,21 +407,273 @@
       expandedGroupId = data.groups[0].id ?? null
     }
     try {
-      const health = await fetch('/healthz', { signal: AbortSignal.timeout(2000) })
-      serverRelease = health.ok || health.status === 503 ? await health.json() : null
+      const health = await fetchHealth()
+      serverRelease = health.body
       systemHealth = health.ok
     } catch {
       serverRelease = null
       systemHealth = false
     }
+    onHealthChange?.(Boolean(systemHealth), serverRelease?.version)
+    if (data) onDataLoaded?.(data)
     if (view === 'settings') loadUpdates()
+  }
+
+  function applyNetworkForm(cfg: NetworkConfig) {
+    networkConfig = cfg
+    netTab = cfg.mode === 'lan' ? 'lan' : 'remote'
+    netPublicUrl = cfg.publicUrl || ''
+    netApiPort = cfg.apiPort || cfg.diagnosis?.apiPort || 8443
+    netTunnelHost = cfg.tunnelHost || ''
+    netTunnelPort = cfg.tunnelPort || 8444
+    netUpnpEnabled = Boolean(cfg.upnpEnabled || cfg.mode === 'upnp')
+    netDdnsUrl = cfg.ddnsUrl || ''
+    if (cfg.restartRequired !== undefined) {
+      netRestartRequired = Boolean(cfg.restartRequired)
+    }
+  }
+
+  function applyAutoBackupForm(cfg: AutoBackupConfig) {
+    autoBackup = cfg
+    abEnabled = Boolean(cfg.enabled)
+    abDir = cfg.dir || ''
+    abIntervalHours = cfg.intervalHours || 24
+    abKeepCount = cfg.keepCount || 7
   }
 
   function loadUpdates() {
     updateHistory = admin<UpdateEntry[]>(token, 'update-history').catch(() => null)
     updatePolicy = admin<UpdatePolicy>(token, 'update-policy').catch(() => null)
     clientUpdatePolicy = admin<{ paused: boolean }>(token, 'client-update-policy').catch(() => null)
+    void admin<NetworkConfig>(token, 'network').then(applyNetworkForm).catch(() => {})
+    void admin<AutoBackupConfig>(token, 'auto-backup').then(applyAutoBackupForm).catch(() => {})
+    if (desktopGui) {
+      void getServerGuiSettings().then(v => { guiSettings = v }).catch(() => {})
+      void getServerFirewallStatus().then(v => { firewallStatus = v }).catch(() => {})
+    }
     void checkServerUpdate(true)
+  }
+
+  function selectNetTab(next: 'lan' | 'remote') {
+    netTab = next
+    const port = String(Number(netApiPort) || 8443)
+    if (next === 'lan') {
+      const lan = networkConfig?.diagnosis.lanIps?.[0] || 'localhost'
+      netUpnpEnabled = false
+      netPublicUrl = `https://${lan}:${port}`
+      netTunnelHost = lan
+    } else {
+      const diag = networkConfig?.diagnosis
+      if (diag?.natType === 'public' && diag?.upnpAvailable) netUpnpEnabled = true
+      if (diag?.publicIp && (!netPublicUrl || /:\/\/(localhost|127\.0\.0\.1|192\.168\.|10\.|172\.)/.test(netPublicUrl))) {
+        netPublicUrl = `https://${diag.publicIp}:${port}`
+        netTunnelHost = diag.publicIp
+      }
+    }
+  }
+
+  function fillExternalIp() {
+    const pub = networkConfig?.diagnosis.publicIp
+    if (!pub) return
+    const port = String(Number(netApiPort) || 8443)
+    netTab = 'remote'
+    netPublicUrl = `https://${pub}:${port}`
+    netTunnelHost = pub
+  }
+
+  async function diagnoseNetworkNow() {
+    diagnosingNetwork = true
+    error = ''
+    try {
+      const diag = await admin<NetworkDiagnosis>(token, 'network/diagnose', 'POST')
+      if (networkConfig) {
+        networkConfig = { ...networkConfig, diagnosis: diag }
+      }
+      if (desktopGui) {
+        void getServerFirewallStatus().then(v => { firewallStatus = v }).catch(() => {})
+      }
+    } catch (e) {
+      error = e instanceof Error ? e.message : 'Не удалось проверить сеть'
+    } finally {
+      diagnosingNetwork = false
+    }
+  }
+
+  function saveNetworkSettings() {
+    void task(async () => {
+      const mode = netTab === 'remote' ? (netUpnpEnabled ? 'upnp' : 'direct') : 'lan'
+      const updated = await admin<NetworkConfig>(token, 'network', 'PUT', {
+        mode,
+        upnpEnabled: netTab === 'remote' && netUpnpEnabled,
+        publicUrl: netPublicUrl.trim(),
+        apiPort: Number(netApiPort) || 8443,
+        tunnelHost: netTunnelHost.trim(),
+        tunnelPort: Number(netTunnelPort) || 8444,
+        ddnsUrl: netTab === 'remote' ? netDdnsUrl.trim() : ''
+      })
+      applyNetworkForm(updated)
+      if (desktopGui) {
+        void getServerFirewallStatus().then(v => { firewallStatus = v }).catch(() => {})
+      }
+      message = updated.restartRequired
+        ? 'Сетевые настройки сохранены. Перезапустите сервер для применения новых портов.'
+        : 'Сетевые настройки сохранены'
+    })
+  }
+
+  function allowFirewallNow() {
+    void task(async () => {
+      await allowServerFirewall()
+      firewallStatus = await getServerFirewallStatus()
+      message = 'Правила брандмауэра Windows добавлены'
+    })
+  }
+
+  function exportFullBundle() {
+    void task(async () => {
+      exportingBundle = true
+      try {
+        const stampName = `homeproxy-backup-${new Date().toISOString().slice(0, 10)}.hpbackup`
+        if (desktopGui) {
+          const dest = await saveBackupFile(stampName)
+          if (!dest) return
+          const res = await exportServerBundle(dest)
+          message = `Полный бэкап сохранён: ${res.file}`
+          return
+        }
+        const created = await admin<BackupBundleResult>(token, 'backup-bundle', 'POST')
+        const resp = await fetch(`/api/v1/admin/backup-bundle/download?file=${encodeURIComponent(created.file)}`, {
+          headers: { Authorization: 'Bearer ' + token }
+        })
+        if (!resp.ok) throw new Error('Не удалось скачать архив бэкапа')
+        const blob = await resp.blob()
+        const urlObj = URL.createObjectURL(blob)
+        const a = document.createElement('a')
+        a.href = urlObj
+        a.download = created.file
+        document.body.appendChild(a)
+        a.click()
+        a.remove()
+        URL.revokeObjectURL(urlObj)
+        message = `Полный бэкап подготовлен: ${created.file}`
+      } finally {
+        exportingBundle = false
+      }
+    })
+  }
+
+  function restoreFullBundle() {
+    if (!desktopGui) return
+    void task(async () => {
+      restoringBundle = true
+      try {
+        const picked = await pickBackupFile()
+        if (!picked) return
+        if (!window.confirm('Текущая база и ключи будут заменены данными из выбранного бэкапа (предыдущая копия сохранится в data/pre-restore-*). Продолжить?')) {
+          return
+        }
+        const res = await restoreServerBundle(picked)
+        if (res.token) {
+          token = res.token
+          try { sessionStorage.setItem(TOKEN_KEY, token) } catch { /* ignore */ }
+        }
+        await load()
+        onStateMutated?.()
+        message = res.linkError
+          ? `Бэкап восстановлен (предупреждение локального агента: ${res.linkError})`
+          : 'Резервная копия полностью восстановлена'
+      } finally {
+        restoringBundle = false
+      }
+    })
+  }
+
+  async function chooseAutoBackupDir() {
+    if (!desktopGui) return
+    try {
+      const picked = await pickFolder()
+      if (picked) abDir = picked
+    } catch (e) {
+      error = e instanceof Error ? e.message : 'Не удалось выбрать папку'
+    }
+  }
+
+  function saveAutoBackupSettings() {
+    void task(async () => {
+      const updated = await admin<AutoBackupConfig>(token, 'auto-backup', 'PUT', {
+        enabled: abEnabled,
+        dir: abDir.trim(),
+        intervalHours: Number(abIntervalHours) || 24,
+        keepCount: Number(abKeepCount) || 7
+      })
+      applyAutoBackupForm(updated)
+      message = abEnabled ? 'Автобэкап настроен и включён' : 'Настройки автобэкапа сохранены'
+    })
+  }
+
+  function runAutoBackupNow() {
+    void task(async () => {
+      runningAutoBackup = true
+      try {
+        if (abDir.trim() && abDir.trim() !== autoBackup?.dir) {
+          await admin<AutoBackupConfig>(token, 'auto-backup', 'PUT', {
+            enabled: abEnabled,
+            dir: abDir.trim(),
+            intervalHours: Number(abIntervalHours) || 24,
+            keepCount: Number(abKeepCount) || 7
+          })
+        }
+        const res = await admin<{ file: string; lastBackupAt: number; lastFile: string }>(token, 'auto-backup/run', 'POST')
+        autoBackup = {
+          enabled: abEnabled,
+          dir: abDir.trim(),
+          intervalHours: Number(abIntervalHours) || 24,
+          keepCount: Number(abKeepCount) || 7,
+          lastBackupAt: res.lastBackupAt,
+          lastFile: res.lastFile
+        }
+        message = `Автобэкап создан: ${res.file}`
+      } finally {
+        runningAutoBackup = false
+      }
+    })
+  }
+
+  function updateGuiSettings(patch: Partial<Pick<ServerGuiSettings, 'autostart' | 'startMinimized' | 'autoRestart'>>) {
+    void task(async () => {
+      guiSettings = await setServerGuiSettings(patch)
+      message = 'Настройки сервера обновлены'
+    })
+  }
+
+  function restartServerNow() {
+    void task(async () => {
+      message = 'Перезапуск HomeProxy Server…'
+      const res = await restartDesktopServer()
+      if (res.token) token = res.token
+      await load()
+      message = 'Сервер перезапущен'
+    })
+  }
+
+  function connectDesktop() {
+    desktopConnecting = true
+    error = ''
+    void task(async () => {
+      try {
+        const res = await ensureDesktopServer()
+        if (res.token) {
+          token = res.token
+          await load()
+          try { sessionStorage.setItem(TOKEN_KEY, token) } catch { /* ignore */ }
+        }
+      } catch (err) {
+        onHealthChange?.(false)
+        throw err
+      } finally {
+        desktopConnecting = false
+      }
+    })
   }
 
   async function checkServerUpdate(silent = false) {
@@ -256,9 +714,9 @@
         while (Date.now() < deadline) {
           await new Promise(resolve => setTimeout(resolve, 1500))
           try {
-            const h = await fetch('/healthz', { signal: AbortSignal.timeout(1500) })
-            if (h.ok) {
-              const info = await h.json()
+            const h = await fetchHealth()
+            if (h.ok && h.body) {
+              const info = h.body
               if (!targetVer || info.version === targetVer) {
                 serverUpdate = null
                 await load()
@@ -288,6 +746,7 @@
       const key = token
       const policy = await admin<{ paused: boolean }>(key, 'client-update-policy', 'PUT', { paused })
       if (token === key && view === 'settings') clientUpdatePolicy = Promise.resolve(policy)
+      onStateMutated?.()
     })
   }
 
@@ -317,10 +776,20 @@
   }
 
   function navigate(next: typeof view) {
+    if (embedded && onNavigate && next !== externalView) {
+      onNavigate(next)
+      return
+    }
     view = next; search = ''; error = ''; message = ''
     if (next === 'settings') loadUpdates()
     else { updateHistory = undefined; updatePolicy = undefined; clientUpdatePolicy = undefined }
   }
+
+  $effect(() => {
+    if (embedded && externalView && view !== externalView) {
+      navigate(externalView)
+    }
+  })
 
   function formatHeaders(headers?: Record<string, string>) {
     if (!headers) return ''
@@ -341,8 +810,8 @@
     return out
   }
 
-  function open(type: Dialog, item?: Proxy | Rule | User | ServiceGroup) {
-    error = ''; message = ''; dialog = type; link = ''; subLink = ''; label = ''; candidate = ''
+  function open(type: Dialog, item?: Proxy | Rule | User | ServiceGroup | Device) {
+    error = ''; message = ''; dialog = type; link = ''; label = ''; candidate = ''
     inviteLinkType = 'permanent'
     inviteDurationVal = 24
     inviteDurationUnit = 'h'
@@ -352,14 +821,63 @@
     editingUser = type === 'user' ? item as User | undefined : undefined
     editingRule = type === 'rule' ? item as Rule | undefined : undefined
     editingGroup = type === 'group' ? item as ServiceGroup | undefined : undefined
+    editingDevice = type === 'device' ? item as Device | undefined : undefined
+    if (type === 'device' && editingDevice) {
+      deviceLabel = editingDevice.label
+      deviceAccessEnabled = editingDevice.accessEnabled !== false
+      deviceCanEditGlobal = Boolean(editingDevice.canEditGlobal)
+      deviceLinkType = editingDevice.linkType === 'temp' ? 'temp' : 'permanent'
+      const sec = editingDevice.linkDurationSec || 0
+      if (sec > 0 && sec % 86400 === 0) {
+        deviceDurationVal = sec / 86400
+        deviceDurationUnit = 'd'
+      } else if (sec > 0 && sec % 3600 === 0) {
+        deviceDurationVal = sec / 3600
+        deviceDurationUnit = 'h'
+      } else if (sec > 0) {
+        deviceDurationVal = Math.max(1, Math.round(sec / 60))
+        deviceDurationUnit = 'm'
+      } else {
+        deviceDurationVal = 24
+        deviceDurationUnit = 'h'
+      }
+      deviceUserId = editingDevice.userId
+      if (editingDevice.subUrl) {
+        deviceShareLink = buildSingboxDeepLink(
+          editingDevice.subUrl,
+          editingDevice.label ? `HomeProxy (${editingDevice.label})` : 'HomeProxy'
+        )
+        loadingDeviceLink = false
+      } else {
+        deviceShareLink = ''
+        loadingDeviceLink = true
+        const targetDevice = editingDevice
+        void admin<{ subUrl: string }>(token, `devices/${targetDevice.id}/sub-link`, 'POST')
+          .then(res => {
+            if (editingDevice?.id === targetDevice.id) {
+              deviceShareLink = buildSingboxDeepLink(
+                res.subUrl,
+                targetDevice.label ? `HomeProxy (${targetDevice.label})` : 'HomeProxy'
+              )
+            }
+          })
+          .catch(() => {})
+          .finally(() => {
+            if (editingDevice?.id === targetDevice.id) loadingDeviceLink = false
+          })
+      }
+    }
     groupName = editingGroup?.name ?? ''
     groupAction = editingGroup?.action ?? 'PROXY'
     groupEnabled = editingGroup?.enabled ?? true
     groupLocked = Boolean(editingGroup?.locked)
     groupEntries = editingGroup?.entries ? editingGroup.entries.map(e => ({ ...e })) : []
-    newEntryKind = 'domain'
+    newEntryKind = 'site'
     newEntryPattern = ''
-    ruleKind = editingRule?.kind ?? 'domain'
+    ruleSelectKind = editingRule?.kind === 'process' ? 'process' : editingRule?.kind === 'package' ? 'package' : 'site'
+    if (type === 'bulk-text') {
+      bulkText = serializeResourcesToText()
+    }
     userId = type === 'rule'
       ? (editingRule?.userId ?? '')
       : type === 'group'
@@ -370,27 +888,26 @@
   }
 
   function addGroupEntry() {
-    const pattern = newEntryPattern.trim()
-    if (!pattern) return
-    if (groupEntries.some(e => e.kind === newEntryKind && e.pattern.toLowerCase() === pattern.toLowerCase())) {
+    const raw = newEntryPattern.trim()
+    if (!raw) return
+    const resolved = newEntryKind === 'site'
+      ? detectEntryKind(raw)
+      : { kind: newEntryKind as RuleKind, pattern: raw }
+    if (newEntryKind === 'site' && resolved.kind === 'ip_cidr') {
+      error = ''
+    }
+    if (groupEntries.some(e => e.kind === resolved.kind && e.pattern.toLowerCase() === resolved.pattern.toLowerCase())) {
       error = 'Такая запись уже есть в группе'
       return
     }
     error = ''
-    groupEntries = [...groupEntries, { kind: newEntryKind, pattern, enabled: true }]
+    groupEntries = [...groupEntries, { kind: resolved.kind, pattern: resolved.pattern, enabled: true }]
     newEntryPattern = ''
   }
 
-  function toggleUserPerm(user: User) {
-    void task(async () => {
-      await admin(token, `users/${user.id}/permissions`, 'PUT', { canEditGlobal: !user.canEditGlobal })
-      await load()
-      message = `${user.name}: общие ресурсы ${!user.canEditGlobal ? 'разрешены' : 'только чтение'}`
-    })
-  }
-
-  function buildSingboxDeepLink(subUrl: string): string {
-    return `sing-box://import-remote-profile?url=${encodeURIComponent(subUrl)}#HomeProxy`
+  function buildSingboxDeepLink(subUrl: string, profileName?: string): string {
+    const name = profileName?.trim() || 'HomeProxy'
+    return `sing-box://import-remote-profile?url=${encodeURIComponent(subUrl)}#${encodeURIComponent(name)}`
   }
 
   async function copyText(text: string): Promise<boolean> {
@@ -402,7 +919,7 @@
     }
   }
 
-  function copyIosSubscription(device: Device) {
+  function copyDeviceLink(device: Device) {
     void task(async () => {
       let url = device.subUrl ?? ''
       if (!url) {
@@ -410,11 +927,11 @@
         url = issued.subUrl
         await load()
       }
-      const deep = buildSingboxDeepLink(url)
+      const deep = buildSingboxDeepLink(url, device.label ? `HomeProxy (${device.label})` : 'HomeProxy')
       const copied = await copyText(deep)
       message = copied
-        ? `Ссылка для iOS (sing-box) скопирована: ${device.label}`
-        : `Ссылка для iOS готова: ${deep}`
+        ? `Ссылка подключения скопирована: ${device.label}`
+        : `Ссылка подключения готова: ${deep}`
     })
   }
 
@@ -423,6 +940,7 @@
     void task(async () => {
       await admin(token, `devices/${device.id}/access`, 'PUT', { accessEnabled: next })
       await load()
+      onStateMutated?.()
       message = `${device.label}: доступ ${next ? 'включён' : 'приостановлен'}`
     })
   }
@@ -431,6 +949,7 @@
     void task(async () => {
       await admin(token, 'devices/history', 'DELETE')
       await load()
+      onStateMutated?.()
       message = 'История очищена'
     })
   }
@@ -447,6 +966,7 @@
         revision: rule.revision ?? 0
       })
       await load()
+      onStateMutated?.()
       message = 'Изменения сохранены'
     })
   }
@@ -455,6 +975,7 @@
     void task(async () => {
       await admin(token, 'groups', 'PUT', nextGroup)
       await load()
+      onStateMutated?.()
       message = noticeText
     })
   }
@@ -491,6 +1012,325 @@
     saveGroupSnapshot({ ...group, entries }, `Добавлено в «${group.name}»: ${parsed.pattern}`)
   }
 
+  function setRuleRoute(rule: Rule, nextAction: Action) {
+    void task(async () => {
+      await admin(token, 'rules', 'PUT', {
+        userId: rule.userId ?? '',
+        pattern: rule.pattern,
+        kind: rule.kind,
+        action: nextAction,
+        enabled: rule.enabled !== false,
+        locked: Boolean(rule.locked),
+        revision: rule.revision ?? 0
+      })
+      await load()
+      onStateMutated?.()
+      message = `${rule.pattern}: ${routeLabel(nextAction)}`
+    })
+  }
+
+  function addQuickResource() {
+    const raw = quickInput.trim()
+    if (!raw) return
+    const parsed = detectEntryKind(raw)
+    if (quickTarget === '__rule__' && parsed.kind === 'ip_cidr') {
+      void task(async () => {
+        const ipGroupName = 'IP-адреса'
+        const existing = (data?.groups ?? []).find(g => g.name.trim().toLowerCase() === ipGroupName.toLowerCase() && !g.userId)
+        const entries = existing ? [...existing.entries] : []
+        if (!entries.some(e => e.kind === parsed.kind && e.pattern.toLowerCase() === parsed.pattern.toLowerCase())) {
+          entries.push({ kind: parsed.kind, pattern: parsed.pattern, enabled: true })
+        }
+        const saved = await admin<ServiceGroup>(token, 'groups', 'PUT', {
+          id: existing?.id ?? '',
+          name: existing?.name ?? ipGroupName,
+          userId: '',
+          action: existing?.action ?? quickAction,
+          enabled: existing ? existing.enabled : true,
+          locked: existing ? existing.locked : false,
+          revision: existing?.revision ?? 0,
+          entries
+        })
+        quickInput = ''
+        expandedGroupId = saved.id ?? expandedGroupId
+        await load()
+        onStateMutated?.()
+        message = `IP добавлен в группу «${saved.name}»`
+      })
+      return
+    }
+    if (quickTarget === '__rule__') {
+      void task(async () => {
+        await admin(token, 'rules', 'PUT', {
+          userId: '',
+          pattern: parsed.pattern,
+          kind: parsed.kind,
+          action: quickAction,
+          enabled: true,
+          locked: false,
+          revision: 0
+        })
+        quickInput = ''
+        await load()
+        onStateMutated?.()
+        message = `Добавлено: ${parsed.pattern}`
+      })
+      return
+    }
+    const targetGroup = data?.groups.find(g => g.id === quickTarget)
+    if (!targetGroup) return
+    if (targetGroup.entries.some(e => e.kind === parsed.kind && e.pattern.toLowerCase() === parsed.pattern.toLowerCase())) {
+      error = `Запись ${parsed.pattern} уже есть в «${targetGroup.name}»`
+      return
+    }
+    quickInput = ''
+    saveGroupSnapshot(
+      { ...targetGroup, entries: [...targetGroup.entries, { kind: parsed.kind, pattern: parsed.pattern, enabled: true }] },
+      `Добавлено в «${targetGroup.name}»: ${parsed.pattern}`
+    )
+  }
+
+  function extractEntryFromGroup(group: ServiceGroup, idx: number) {
+    const entry = group.entries[idx]
+    if (!entry) return
+    if (entry.kind === 'ip_cidr') {
+      error = 'IP / подсети работают только внутри группы'
+      return
+    }
+    void task(async () => {
+      await admin(token, 'rules', 'PUT', {
+        userId: group.userId ?? '',
+        pattern: entry.pattern,
+        kind: entry.kind,
+        action: group.action === 'LOCAL_DIRECT' ? 'LOCAL_DIRECT' : 'PROXY',
+        enabled: entry.enabled !== false,
+        locked: Boolean(group.locked),
+        revision: 0
+      })
+      const nextEntries = group.entries.filter((_, i) => i !== idx)
+      await admin(token, 'groups', 'PUT', { ...group, entries: nextEntries })
+      await load()
+      onStateMutated?.()
+      message = `${formatEntryDisplay(entry)} вынесено из группы «${group.name}»`
+    })
+  }
+
+  function serializeResourcesToText(): string {
+    const lines: string[] = [
+      '# Формат секций: [Название группы | Прокси] или [Название группы | Напрямую]',
+      '# Одиночные правила: [Отдельные ресурсы | Прокси] или [Отдельные ресурсы | Напрямую]',
+      '# Примеры строк: chatgpt.com, *.openai.com/*, 1.2.3.0/24, chrome.exe, app:com.openai.chatgpt',
+      ''
+    ]
+    for (const group of (data?.groups ?? []).filter(g => !g.userId)) {
+      const actLabel = group.action === 'LOCAL_DIRECT' ? 'Напрямую' : 'Прокси'
+      lines.push(`[${group.name} | ${actLabel}]`)
+      for (const e of group.entries) {
+        const prefix = e.enabled === false ? '# ' : ''
+        lines.push(prefix + formatEntryDisplay(e))
+      }
+      lines.push('')
+    }
+    const globalRules = (data?.rules ?? []).filter(r => !r.userId)
+    for (const act of ['PROXY', 'LOCAL_DIRECT'] as Action[]) {
+      const list = globalRules.filter(r => (r.action === 'LOCAL_DIRECT' ? 'LOCAL_DIRECT' : 'PROXY') === act)
+      if (!list.length) continue
+      lines.push(`[Отдельные ресурсы | ${act === 'LOCAL_DIRECT' ? 'Напрямую' : 'Прокси'}]`)
+      for (const r of list) {
+        const prefix = r.enabled === false ? '# ' : ''
+        lines.push(prefix + formatEntryDisplay(r))
+      }
+      lines.push('')
+    }
+    return lines.join('\n').trim() + '\n'
+  }
+
+  function parseSectionHeader(raw: string): { name: string; action: Action } | null {
+    const m = raw.match(/^\[(.+)\]$/)
+    if (!m) return null
+    const inner = m[1].trim()
+    const sep = inner.lastIndexOf('|')
+    if (sep <= 0) return { name: inner, action: 'PROXY' }
+    const name = inner.slice(0, sep).trim()
+    const actRaw = inner.slice(sep + 1).trim().toLowerCase()
+    const action: Action = actRaw.includes('прям') || actRaw.includes('direct') ? 'LOCAL_DIRECT' : 'PROXY'
+    return { name, action }
+  }
+
+  async function applyBulkText() {
+    const groupsOut = new Map<string, { name: string; action: Action; entries: ServiceGroupEntry[] }>()
+    const rulesOut: { kind: RuleKind; pattern: string; action: Action }[] = []
+    let currentSection: { name: string; action: Action } | null = null
+
+    for (const rawLine of bulkText.split(/\r?\n/)) {
+      const line = rawLine.trim()
+      if (!line || line.startsWith('#') || line.startsWith('//')) continue
+      const header = parseSectionHeader(line)
+      if (header) {
+        currentSection = header
+        if (!/^отдельные\s+ресурсы$/i.test(header.name) && !groupsOut.has(header.name.toLowerCase())) {
+          groupsOut.set(header.name.toLowerCase(), { name: header.name, action: header.action, entries: [] })
+        }
+        continue
+      }
+      const parsed = detectEntryKind(line)
+      if (!parsed.pattern) continue
+
+      const isStandalone = !currentSection || /^отдельные\s+ресурсы$/i.test(currentSection.name)
+      const act = currentSection?.action ?? 'PROXY'
+      if (isStandalone && parsed.kind !== 'ip_cidr') {
+        if (!rulesOut.some(r => r.kind === parsed.kind && r.pattern.toLowerCase() === parsed.pattern.toLowerCase())) {
+          rulesOut.push({ kind: parsed.kind, pattern: parsed.pattern, action: act })
+        }
+      } else {
+        const gName = isStandalone ? 'IP-адреса' : currentSection!.name
+        const gKey = gName.toLowerCase()
+        let grp = groupsOut.get(gKey)
+        if (!grp) {
+          grp = { name: gName, action: act, entries: [] }
+          groupsOut.set(gKey, grp)
+        }
+        if (!grp.entries.some(e => e.kind === parsed.kind && e.pattern.toLowerCase() === parsed.pattern.toLowerCase())) {
+          grp.entries.push({ kind: parsed.kind, pattern: parsed.pattern, enabled: true })
+        }
+      }
+    }
+
+    const existingGlobalGroups = (data?.groups ?? []).filter(g => !g.userId)
+    const keptGroupIds = new Set<string>()
+    for (const grp of groupsOut.values()) {
+      const prev = existingGlobalGroups.find(g => g.name.trim().toLowerCase() === grp.name.toLowerCase())
+      if (prev?.id) keptGroupIds.add(prev.id)
+      await admin(token, 'groups', 'PUT', {
+        id: prev?.id ?? '',
+        name: grp.name,
+        userId: '',
+        action: grp.action,
+        enabled: prev ? prev.enabled : true,
+        locked: prev ? prev.locked : false,
+        revision: prev?.revision ?? 0,
+        entries: grp.entries
+      })
+    }
+    for (const prev of existingGlobalGroups) {
+      if (prev.id && !keptGroupIds.has(prev.id)) {
+        await admin(token, 'groups/' + prev.id, 'DELETE')
+      }
+    }
+
+    const existingGlobalRules = (data?.rules ?? []).filter(r => !r.userId)
+    const keptRuleIds = new Set<string>()
+    for (const r of rulesOut) {
+      const prev = existingGlobalRules.find(x => x.kind === r.kind && x.pattern.toLowerCase() === r.pattern.toLowerCase())
+      if (prev?.id) keptRuleIds.add(prev.id)
+      await admin(token, 'rules', 'PUT', {
+        userId: '',
+        pattern: r.pattern,
+        kind: r.kind,
+        action: r.action,
+        enabled: true,
+        locked: prev ? Boolean(prev.locked) : false,
+        revision: prev?.revision ?? 0
+      })
+    }
+    for (const prev of existingGlobalRules) {
+      if (prev.id && !keptRuleIds.has(prev.id)) {
+        await admin(token, 'rules/' + prev.id, 'DELETE')
+      }
+    }
+  }
+
+  function mergeClusterToGroup(cluster: RuleCluster) {
+    void task(async () => {
+      const existing = (data?.groups ?? []).find(
+        g => g.name.trim().toLowerCase() === cluster.label.toLowerCase() && (g.userId ?? '') === cluster.userId
+      )
+      const baseEntries = existing ? [...existing.entries] : []
+      for (const r of cluster.rules) {
+        if (!baseEntries.some(e => e.kind === r.kind && e.pattern.toLowerCase() === r.pattern.toLowerCase())) {
+          baseEntries.push({ kind: r.kind, pattern: r.pattern, enabled: r.enabled !== false })
+        }
+      }
+      const saved = await admin<ServiceGroup>(token, 'groups', 'PUT', {
+        id: existing?.id ?? '',
+        name: existing?.name ?? cluster.label,
+        userId: cluster.userId,
+        action: existing?.action ?? cluster.rules[0]?.action ?? 'PROXY',
+        enabled: existing ? existing.enabled : true,
+        locked: existing ? existing.locked : cluster.rules.some(r => r.locked),
+        revision: existing?.revision ?? 0,
+        entries: baseEntries
+      })
+      for (const r of cluster.rules) {
+        if (r.id) {
+          await admin(token, 'rules/' + r.id, 'DELETE')
+        }
+      }
+      expandedGroupId = saved.id ?? expandedGroupId
+      await load()
+      onStateMutated?.()
+      message = `Правила объединены в группу «${saved.name}»`
+    })
+  }
+
+  function moveRuleToGroup(rule: Rule, groupId: string) {
+    if (!groupId) return
+    const target = data?.groups.find(g => g.id === groupId)
+    if (!target) return
+    void task(async () => {
+      const entries = [...target.entries]
+      if (!entries.some(e => e.kind === rule.kind && e.pattern.toLowerCase() === rule.pattern.toLowerCase())) {
+        entries.push({ kind: rule.kind, pattern: rule.pattern, enabled: rule.enabled !== false })
+      }
+      await admin(token, 'groups', 'PUT', { ...target, entries })
+      if (rule.id) {
+        await admin(token, 'rules/' + rule.id, 'DELETE')
+      }
+      expandedGroupId = target.id ?? expandedGroupId
+      await load()
+      onStateMutated?.()
+      message = `${rule.pattern} перенесено в «${target.name}»`
+    })
+  }
+
+  function extractDuplicateToSharedGroup(item: DuplicateEntryItem, action: Action) {
+    void task(async () => {
+      const sharedName = 'Общие зависимости'
+      const shared = (data?.groups ?? []).find(g => g.name.trim().toLowerCase() === sharedName.toLowerCase() && !g.userId)
+      const sharedEntries = shared ? [...shared.entries] : []
+      if (!sharedEntries.some(e => e.kind === item.kind && e.pattern.toLowerCase() === item.pattern.toLowerCase())) {
+        sharedEntries.push({ kind: item.kind, pattern: item.pattern, enabled: true })
+      }
+
+      for (const occ of item.occurrences) {
+        if (occ.source === 'group' && occ.group && occ.group.id !== shared?.id) {
+          const nextEntries = occ.group.entries.filter(
+            e => !(e.kind === item.kind && e.pattern.toLowerCase() === item.pattern.toLowerCase())
+          )
+          await admin(token, 'groups', 'PUT', { ...occ.group, entries: nextEntries })
+        }
+        if (occ.source === 'rule' && occ.rule?.id) {
+          await admin(token, 'rules/' + occ.rule.id, 'DELETE')
+        }
+      }
+
+      const saved = await admin<ServiceGroup>(token, 'groups', 'PUT', {
+        id: shared?.id ?? '',
+        name: shared?.name ?? sharedName,
+        userId: '',
+        action: shared?.action ?? action,
+        enabled: shared ? shared.enabled : true,
+        locked: shared ? shared.locked : true,
+        revision: shared?.revision ?? 0,
+        entries: sharedEntries
+      })
+      expandedGroupId = saved.id ?? expandedGroupId
+      await load()
+      onStateMutated?.()
+      message = `${item.pattern} вынесено в «${saved.name}»`
+    })
+  }
+
   function selectUser(id: string) {
     userId = id
     selected = data?.routes.filter(route => route.userId === id).map(route => route.proxyId) ?? []
@@ -514,34 +1354,74 @@
       if (dialog === 'invite') {
         const mult = inviteDurationUnit === 'd' ? 1440 : inviteDurationUnit === 'h' ? 60 : 1
         const durationMinutes = Math.max(1, Math.min(525600, Math.round((Number(inviteDurationVal) || 24) * mult)))
+        const trimmedLabel = label.trim() || 'Устройство'
         const item = await admin<{ link: string; subUrl?: string }>(token, 'invites', 'POST', {
           userId: '',
-          label: label.trim() || 'Устройство',
+          label: trimmedLabel,
           universal: true,
           linkType: inviteLinkType,
           durationMinutes: inviteLinkType === 'temp' ? durationMinutes : 0,
           canEditGlobal: inviteCanEditGlobal
         })
-        link = item.link
-        subLink = item.subUrl ?? ''
+        const universalLink = item.subUrl
+          ? buildSingboxDeepLink(item.subUrl, `HomeProxy (${trimmedLabel})`)
+          : item.link
+        link = universalLink
         if (navigator.clipboard?.writeText) {
-          await navigator.clipboard.writeText(item.link).catch(() => {})
+          await navigator.clipboard.writeText(universalLink).catch(() => {})
         }
       } else {
-        if (dialog === 'proxy') await admin(token, 'proxies', 'PUT', {
-          id: editingProxy?.id ?? '', name: field('name'), host: field('host'), port: Number(field('port')),
-          tls: fields.has('tls'), username: field('username'), password: field('password'),
-          headers: parseHeaders(proxyHeadersText)
-        })
+        if (dialog === 'device' && editingDevice) {
+          const mult = deviceDurationUnit === 'd' ? 1440 : deviceDurationUnit === 'h' ? 60 : 1
+          const nextMinutes = Math.max(1, Math.min(525600, Math.round((Number(deviceDurationVal) || 24) * mult)))
+          const origMinutes = Math.max(1, Math.round((editingDevice.linkDurationSec || 0) / 60))
+          const payload: Record<string, unknown> = {
+            label: deviceLabel.trim(),
+            accessEnabled: deviceAccessEnabled,
+            canEditGlobal: deviceCanEditGlobal,
+            linkType: deviceLinkType,
+            userId: deviceUserId || editingDevice.userId
+          }
+          if (deviceLinkType === 'temp' && (editingDevice.linkType !== 'temp' || nextMinutes !== origMinutes)) {
+            payload.durationMinutes = nextMinutes
+          }
+          await admin(token, 'devices/' + editingDevice.id, 'PUT', payload)
+        }
+        if (dialog === 'proxy') {
+          const savedProxy = await admin<{ id: string }>(token, 'proxies', 'PUT', {
+            id: editingProxy?.id ?? '', name: field('name'), host: field('host'), port: Number(field('port')),
+            tls: fields.has('tls'), username: field('username'), password: field('password'),
+            headers: parseHeaders(proxyHeadersText)
+          })
+          if (!editingProxy && savedProxy?.id && data?.users) {
+            for (const u of data.users) {
+              const hasRoute = data.routes.some(route => route.userId === u.id)
+              if (!hasRoute) {
+                await admin(token, 'routes', 'PUT', { userId: u.id, proxyIds: [savedProxy.id] })
+              }
+            }
+          }
+        }
         if (dialog === 'user') {
           await admin(token, editingUser ? 'users/' + editingUser.id : 'users',
             editingUser ? 'PUT' : 'POST', { name: field('name') })
         }
         if (dialog === 'routes') await admin(token, 'routes', 'PUT', { userId, proxyIds: selected })
-        if (dialog === 'rule') await admin(token, 'rules', 'PUT', {
-          userId, pattern: field('pattern'), kind: field('kind'), action: field('action') as Action,
-          enabled: fields.has('enabled'), locked: fields.has('locked'), revision: editingRule?.revision ?? 0
-        })
+        if (dialog === 'rule') {
+          const rawPattern = field('pattern').trim()
+          const resolved = editingRule
+            ? { kind: editingRule.kind, pattern: rawPattern }
+            : ruleSelectKind === 'site'
+              ? detectEntryKind(rawPattern)
+              : { kind: ruleSelectKind as RuleKind, pattern: rawPattern }
+          await admin(token, 'rules', 'PUT', {
+            userId, pattern: resolved.pattern, kind: resolved.kind, action: field('action') as Action,
+            enabled: fields.has('enabled'), locked: fields.has('locked'), revision: editingRule?.revision ?? 0
+          })
+        }
+        if (dialog === 'bulk-text') {
+          await applyBulkText()
+        }
         if (dialog === 'group') {
           const saved = await admin<ServiceGroup>(token, 'groups', 'PUT', {
             id: editingGroup?.id ?? '', name: groupName, userId, action: groupAction,
@@ -553,6 +1433,7 @@
         modal?.close()
       }
       await load()
+      onStateMutated?.()
       message = dialog === 'invite'
         ? (inviteLinkType === 'permanent' ? 'Бессрочная ссылка создана и скопирована' : 'Временная ссылка создана и скопирована')
         : 'Изменения сохранены'
@@ -561,7 +1442,7 @@
 
   function remove(path: string, question: string) {
     if (!window.confirm(question)) return
-    void task(async () => { await admin(token, path, 'DELETE'); await load(); message = 'Изменения сохранены' })
+    void task(async () => { await admin(token, path, 'DELETE'); await load(); onStateMutated?.(); message = 'Изменения сохранены' })
   }
 
   function probe(proxy: Proxy) {
@@ -579,7 +1460,19 @@
     })
   }
 
+  export function refresh() {
+    if (connected) {
+      void task(load)
+    } else if (desktopGui) {
+      connectDesktop()
+    }
+  }
+
   onMount(() => {
+    if (desktopGui) {
+      connectDesktop()
+      return
+    }
     try {
       const stored = sessionStorage.getItem(TOKEN_KEY)
       if (stored) {
@@ -595,221 +1488,255 @@
 </script>
 
 {#if !connected}
-  <main class="login">
-    <form class="hp-card stack" onsubmit={signIn}>
-      <Brand caption="Панель управления" title="HomeProxy Server" size={32} />
+  {#if embedded}
+    <div class="hp-card stack embedded-connect">
       <div class="card-head">
-        <h1>Вход администратора</h1>
-        <p class="muted">Единственный администратор сервера · укажите ключ доступа.</p>
+        <h2>{desktopConnecting ? 'Запуск локального сервера…' : 'Сервер не подключён'}</h2>
+        <p class="muted">
+          {desktopConnecting
+            ? 'Инициализация ядра, конфигурации и локальной панели управления.'
+            : 'Проверьте настройки или повторите запуск локального сервера.'}
+        </p>
       </div>
-      <label>Ключ доступа
-        <input type="password" bind:value={keyInput} placeholder="Вставьте ключ" required autocomplete="off" />
-      </label>
       {#if error}<p class="notice error" role="alert">{error}</p>{/if}
-      <button class="primary" disabled={busy}>
-        {busy ? 'Подключение…' : 'Войти'}
-        <ArrowRight size={15} />
-      </button>
-    </form>
-  </main>
-{:else if data}
-  <div class="shell">
-    <aside>
-      <div class="aside-brand">
-        <Brand title="HomeProxy Server" size={24} />
-      </div>
-      <nav aria-label="Разделы">
-        {#each views as item}
-          <button
-            class:current={item.id === view}
-            aria-current={item.id === view ? 'page' : undefined}
-            onclick={() => navigate(item.id)}
-          >
-            <item.icon size={15} />{item.label}
-          </button>
-        {/each}
-      </nav>
-      <button class="ghost exit" onclick={signOut}><LogOut size={15} /> Выход</button>
-    </aside>
-
-    <div class="workspace">
-      <header class="between">
-        <div class="flex">
-          <Shield size={15} />
-          <span>Администратор сервера</span>
-        </div>
-        <div class="flex">
-          {#if systemHealth}
-            <span class="signal-bars online">
-              <span class="signal-bars-graph"><span></span><span></span><span></span></span>
-              <span>Сервер онлайн</span>
-            </span>
-          {:else}
-            <span class="signal-bars offline">
-              <span class="signal-dot"></span>
-              <span>Проверьте сервер</span>
-            </span>
+      {#if !desktopConnecting}
+        <button type="button" class="primary small" disabled={busy} onclick={connectDesktop}>
+          <RefreshCw size={15} /> Повторить запуск
+        </button>
+      {/if}
+    </div>
+  {:else}
+    <main class="login">
+      {#if desktopGui}
+        <div class="hp-card stack login-box">
+          <Brand caption="Локальный сервер" title="HomeProxy Server" size={32} />
+          <div class="card-head">
+            <h1>{desktopConnecting ? 'Запуск сервера…' : 'Сервер не подключён'}</h1>
+            <p class="muted">
+              {desktopConnecting
+                ? 'Инициализация ядра, конфигурации и локальной панели управления.'
+                : 'Проверьте настройки или повторите запуск локального сервера.'}
+            </p>
+          </div>
+          {#if error}<p class="notice error" role="alert">{error}</p>{/if}
+          {#if !desktopConnecting}
+            <button type="button" class="primary" disabled={busy} onclick={connectDesktop}>
+              <RefreshCw size={15} /> Повторить запуск
+            </button>
           {/if}
-          <button class="small ghost" aria-label="Обновить данные" title="Обновить данные" onclick={() => task(load)} disabled={busy}>
-            <RefreshCw size={14} />
-          </button>
         </div>
-      </header>
-
-      <main class="content stack">
-        <div class="between page-title">
-          <h1>{title}</h1>
+      {:else}
+        <form class="hp-card stack" onsubmit={signIn}>
+          <Brand caption="Панель управления" title="HomeProxy Server" size={32} />
+          <div class="card-head">
+            <h1>Вход администратора</h1>
+            <p class="muted">Единственный администратор сервера · укажите ключ доступа.</p>
+          </div>
+          <label>Ключ доступа
+            <input type="password" bind:value={keyInput} placeholder="Вставьте ключ" required autocomplete="off" />
+          </label>
+          {#if error}<p class="notice error" role="alert">{error}</p>{/if}
+          <button class="primary" disabled={busy}>
+            {busy ? 'Подключение…' : 'Войти'}
+            <ArrowRight size={15} />
+          </button>
+        </form>
+      {/if}
+    </main>
+  {/if}
+{:else if data}
+  {#snippet adminBody(data: State)}
+    {#if !embedded || view !== 'settings'}
+      <div class="between page-title">
+        <h1>{title}</h1>
+        {#if view === 'access'}
           <button class="primary small" disabled={busy} onclick={() => open('invite')}>
             <Plus size={14} /> Создать ссылку
           </button>
-        </div>
+        {/if}
+      </div>
+    {/if}
 
-        {#if error && !modal?.open}<p class="notice error" role="alert">{error}</p>{/if}
-        {#if message && !modal?.open}<p class="notice success" role="status">{message}</p>{/if}
+    {#if error && !modal?.open}<p class="notice error" role="alert">{error}</p>{/if}
+    {#if message && !modal?.open}<p class="notice success" role="status">{message}</p>{/if}
 
         {#if view === 'overview'}
+          {@const onlineDevices = activeDevices.filter(d => d.online)}
           <div class="metrics">
             <div class="hp-card metric">
-              <strong>{onlineCount} / {activeDevices.length}</strong>
-              <small>Устройства онлайн</small>
+              <strong>{onlineCount}</strong>
+              <small>Онлайн сейчас</small>
+            </div>
+            <div class="hp-card metric">
+              <strong>{activeDevices.length}</strong>
+              <small>Активные ссылки</small>
             </div>
             <div class="hp-card metric">
               <strong>{data.proxies.length}</strong>
               <small>Прокси-узлы</small>
             </div>
             <div class="hp-card metric">
-              <strong class="mono">v{data.revision}</strong>
-              <small>Конфигурация</small>
+              <strong>{data.groups.length + data.rules.length}</strong>
+              <small>Ресурсы и правила</small>
             </div>
           </div>
 
+          <div class="overview-grid">
           <section class="hp-card flush">
             <div class="card-bar between">
-              <div class="hp-segmented sub-switch">
-                <button type="button" class:active-soft={overviewSub === 'active'} onclick={() => overviewSub = 'active'}>
-                  Активные устройства ({activeDevices.length})
-                </button>
-                <button type="button" class:active-soft={overviewSub === 'history'} onclick={() => overviewSub = 'history'}>
-                  История ({historyDevices.length})
-                </button>
-              </div>
-              {#if overviewSub === 'history' && historyDevices.length}
-                <button type="button" class="small ghost danger" disabled={busy} onclick={clearHistory}>
-                  <Trash2 size={13} /> Очистить
-                </button>
-              {/if}
+              <span class="section-title">Сейчас онлайн ({onlineDevices.length})</span>
+              <button type="button" class="small ghost" onclick={() => navigate('access')}>
+                Все ссылки и устройства <ArrowRight size={13} />
+              </button>
             </div>
-
-            {#if overviewSub === 'active'}
-              {#if !activeDevices.length}
-                <p class="empty pad">Нет активных устройств. Нажмите «+ Создать ссылку».</p>
-              {:else}
-                <div class="list-divide">
-                  {#each activeDevices as device (device.id)}
-                    <div class="device-row between">
-                      <div class="card-head">
-                        <div class="flex">
-                          <strong class="device-name">{device.label}</strong>
-                          <span class="link-badge" class:perm={device.linkType === 'permanent' || device.expires === 0}>
-                            {formatLinkBadge(device)}
-                          </span>
-                        </div>
-                        <small class="muted">
-                          {username(device.userId)} · {platformLabel(device)}
-                          {#if device.ackRevision} · v{device.ackRevision}{/if}
-                        </small>
-                      </div>
-                      <div class="flex">
-                        {#if device.online}
-                          <span class="signal-bars online">
-                            <span class="signal-bars-graph"><span></span><span></span><span></span></span>
-                            <span class="mono">{device.activeConnections ? `${device.activeConnections} соед.` : 'Онлайн'}</span>
-                          </span>
-                        {:else}
-                          <span class="signal-bars offline">
-                            <span class="signal-dot"></span>
-                            <span>{device.status === 'invited' ? 'Ожидает' : 'Офлайн'}</span>
-                          </span>
-                        {/if}
-                        <button
-                          type="button"
-                          class="hp-toggle"
-                          role="switch"
-                          aria-checked={device.accessEnabled !== false}
-                          aria-label={`Доступ для ${device.label}`}
-                          disabled={busy}
-                          onclick={() => toggleDeviceAccess(device)}
-                        >
-                          <span class="hp-toggle-thumb"></span>
-                        </button>
-                        <button
-                          type="button"
-                          class="small ghost"
-                          title="Скопировать ссылку для iOS (sing-box)"
-                          aria-label={`Для iOS (sing-box) · ${device.label}`}
-                          disabled={busy}
-                          onclick={() => copyIosSubscription(device)}
-                        >
-                          <Copy size={14} />
-                        </button>
-                        <button
-                          type="button"
-                          class="small ghost danger"
-                          title="Закрыть ссылку"
-                          aria-label={`Закрыть ссылку ${device.label}`}
-                          disabled={busy}
-                          onclick={() => remove('devices/' + device.id, 'Закрыть ссылку и перенести устройство в историю?')}
-                        >
-                          <X size={15} />
-                        </button>
-                      </div>
-                    </div>
-                  {/each}
-                </div>
-              {/if}
-            {:else if !historyDevices.length}
-              <p class="empty pad">История пуста</p>
+            {#if !onlineDevices.length}
+              <p class="empty pad">Сейчас нет активных подключений. Откройте «Доступ и ссылки», чтобы создать или настроить ссылку.</p>
             {:else}
               <div class="list-divide">
-                {#each historyDevices as item (item.id)}
+                {#each onlineDevices as device (device.id)}
                   <div class="device-row between">
-                    <div class="flex">
-                      <span class="history-name">{item.label}</span>
-                      <small class="muted">{username(item.userId)} · {platformLabel(item)}</small>
+                    <div class="card-head">
+                      <div class="flex">
+                        <strong class="device-name">{device.label}</strong>
+                        <span class="link-badge" class:perm={device.linkType === 'permanent' || device.expires === 0}>
+                          {formatLinkBadge(device)}
+                        </span>
+                      </div>
+                      <small class="muted">{platformLabel(device)}</small>
                     </div>
-                    <small class="muted">
-                      {item.closedReason || (item.expired ? 'Срок истёк' : 'Ссылка закрыта')} · {stamp(item.closedAt || item.accessExpires || item.seen)}
-                    </small>
+                    <span class="signal-bars online">
+                      <span class="signal-bars-graph"><span></span><span></span><span></span></span>
+                      <span class="mono">{device.activeConnections ? `${device.activeConnections} соед.` : 'Онлайн'}</span>
+                    </span>
                   </div>
                 {/each}
               </div>
             {/if}
           </section>
 
+          <section class="hp-card flush">
+            <div class="card-bar between">
+              <span class="section-title">Последние события</span>
+              <button type="button" class="small ghost" onclick={() => navigate('settings')}>
+                Система и журнал <ArrowRight size={13} />
+              </button>
+            </div>
+            {#if !data.audit.length}
+              <p class="empty pad">Событий пока нет.</p>
+            {:else}
+              <div class="list-divide">
+                {#each data.audit.slice(0, 8) as entry (entry.revision)}
+                  <div class="device-row between">
+                    <span>{eventNames[entry.event] ?? entry.event}</span>
+                    <small class="muted">{stamp(entry.time)}</small>
+                  </div>
+                {/each}
+              </div>
+            {/if}
+          </section>
+          </div>
+
         {:else if view === 'resources'}
           <div class="toolbar-row">
-            <input class="search" aria-label="Поиск ресурсов" placeholder="Поиск ресурсов" bind:value={search} />
-            <button type="button" class="primary small" onclick={() => open('group')}>
-              <Plus size={14} /> Добавить ресурс
-            </button>
+            <input class="search" aria-label="Поиск ресурсов" placeholder="Поиск по группам, доменам, IP" bind:value={search} />
+            <div class="hp-segmented sub-switch">
+              <button type="button" class:active-soft={resFilter === 'all'} onclick={() => resFilter = 'all'}>Все</button>
+              <button type="button" class:active-soft={resFilter === 'PROXY'} onclick={() => resFilter = 'PROXY'}>Прокси</button>
+              <button type="button" class:active-soft={resFilter === 'LOCAL_DIRECT'} onclick={() => resFilter = 'LOCAL_DIRECT'}>Напрямую</button>
+              {#if duplicateEntries.length}
+                <button type="button" class:active-soft={resFilter === 'duplicates'} onclick={() => resFilter = 'duplicates'}>
+                  Повторы ({duplicateEntries.length})
+                </button>
+              {/if}
+            </div>
+            <div class="flex toolbar-actions">
+              <button type="button" class="small" onclick={() => open('bulk-text')}>
+                Редактировать текстом
+              </button>
+              <button type="button" class="primary small" onclick={() => open('group')}>
+                <Plus size={14} /> Новая группа
+              </button>
+            </div>
           </div>
 
           <section class="hp-card flush">
             <div class="card-bar between">
               <div class="flex">
                 <Globe size={15} />
-                <span class="section-title">Общие ресурсы</span>
+                <span class="section-title">Ресурсы ({data.groups.length + data.rules.length})</span>
               </div>
-              <small class="muted">Редактирование с сервера · Все устройства</small>
+              <small class="muted">Группы сервисов, общие зависимости и отдельные адреса</small>
             </div>
-            {#if !data.groups.length}
-              <p class="empty pad">Нет общих ресурсов. Создайте ресурс, например ChatGPT или Рабочие ресурсы.</p>
+
+            <form class="quick-res-bar" onsubmit={e => { e.preventDefault(); addQuickResource() }}>
+              <input
+                type="text"
+                class="mono"
+                bind:value={quickInput}
+                placeholder="chatgpt.com, *.openai.com/*, 1.2.3.0/24 или chrome.exe"
+              />
+              <select bind:value={quickAction} aria-label="Маршрут">
+                {#each routeOptions as rt}
+                  <option value={rt.id}>{rt.label}</option>
+                {/each}
+              </select>
+              <select bind:value={quickTarget} aria-label="Куда добавить">
+                <option value="__rule__">Отдельный ресурс</option>
+                {#each data.groups as grp (grp.id)}
+                  <option value={grp.id}>В группу: {grp.name}</option>
+                {/each}
+              </select>
+              <button type="submit" class="small primary" disabled={busy || !quickInput.trim()}>
+                <Plus size={13} /> Добавить
+              </button>
+            </form>
+
+            {#if duplicateEntries.length}
+              <div class="shared-alert stack">
+                <div class="between">
+                  <div class="flex">
+                    <Layers size={14} />
+                    <strong>Общие зависимости и повторы ({duplicateEntries.length})</strong>
+                  </div>
+                  <small class="muted">Совпадающие домены в разных группах можно вынести в «Общие зависимости»</small>
+                </div>
+                <div class="shared-list">
+                  {#each duplicateEntries as item (item.key)}
+                    <div class="shared-row between">
+                      <div class="card-head">
+                        <div class="flex">
+                          <span class="type-chip mono">{entryBadge(item.kind)}</span>
+                          <span class="mono entry-val">{formatEntryDisplay(item)}</span>
+                        </div>
+                        <small class="muted">
+                          Встречается в: {item.occurrences.map(o => o.label).join(', ')}
+                        </small>
+                      </div>
+                      <div class="flex">
+                        <button
+                          type="button"
+                          class="small"
+                          disabled={busy}
+                          onclick={() => extractDuplicateToSharedGroup(item, item.occurrences[0]?.action ?? 'PROXY')}
+                        >
+                          Вынести в «Общие зависимости»
+                        </button>
+                      </div>
+                    </div>
+                  {/each}
+                </div>
+              </div>
+            {/if}
+
+            {#if !filteredGroups.length && !ruleClusters.length}
+              <p class="empty pad">Ресурсов по выбранному фильтру пока нет. Добавьте домен, ссылку или создайте группу.</p>
             {:else}
               <div class="list-divide">
-                {#each data.groups.filter(g => matches(g.name, username(g.userId), ...g.entries.map(e => e.pattern))) as group (group.id)}
+                {#each filteredGroups as group (group.id)}
                   {@const gid = group.id ?? group.name}
                   {@const expanded = expandedGroupId === gid}
                   {@const activeEntries = group.entries.filter(e => e.enabled !== false).length}
+                  {@const dupCount = group.entries.filter(e => duplicateKeySet.has(`${e.kind}:${e.pattern.trim().toLowerCase()}`)).length}
                   <div>
                     <div class="res-header between">
                       <button type="button" class="res-trigger" onclick={() => expandedGroupId = expanded ? null : gid}>
@@ -819,9 +1746,10 @@
                           <span class="flex">
                             <strong>{group.name}</strong>
                             <span class="mono count-tag">{activeEntries}/{group.entries.length}</span>
+                            {#if dupCount > 0}<span class="dup-tag">повтор ×{dupCount}</span>{/if}
                             {#if group.userId}<span class="scope-tag">{username(group.userId)}</span>{/if}
                           </span>
-                          <span class="route-pill {routePillClass(group.action)}">{routeLabel(group.action)}</span>
+                          <small class="route-text {routePillClass(group.action)}">{routeLabel(group.action)}</small>
                         </span>
                       </button>
                       <button
@@ -839,15 +1767,15 @@
 
                     {#if expanded}
                       <div class="res-body stack">
-                        <div class="between">
+                        <div class="between res-controls">
                           <div class="flex route-btns">
-                            {#each [{ id: 'PROXY', label: 'Прокси' }, { id: 'LOCAL_DIRECT', label: 'Прямой' }, { id: 'BLOCK', label: 'Блок' }] as rt}
+                            {#each routeOptions as rt}
                               <button
                                 type="button"
                                 class="small route-choice"
                                 class:selected={group.action === rt.id}
                                 disabled={busy}
-                                onclick={() => setGroupRoute(group, rt.id as Action)}
+                                onclick={() => setGroupRoute(group, rt.id)}
                               >
                                 {rt.label}
                               </button>
@@ -855,7 +1783,7 @@
                           </div>
                           <div class="flex">
                             <button type="button" class="small ghost" onclick={() => open('group', group)}>Изменить</button>
-                            <button type="button" class="small ghost danger" onclick={() => remove('groups/' + group.id, 'Удалить ресурс?')}>Удалить</button>
+                            <button type="button" class="small ghost danger" onclick={() => remove('groups/' + group.id, 'Удалить группу?')}>Удалить</button>
                           </div>
                         </div>
 
@@ -863,12 +1791,25 @@
                           <div class="entries-box-card list-divide">
                             {#each group.entries as entry, idx (entry.kind + ':' + entry.pattern)}
                               {@const enabled = entry.enabled !== false}
+                              {@const isDup = duplicateKeySet.has(`${entry.kind}:${entry.pattern.trim().toLowerCase()}`)}
                               <div class="entry-item between">
                                 <div class="flex entry-left">
                                   <span class="type-chip mono">{entryBadge(entry.kind)}</span>
-                                  <span class="mono entry-val" class:disabled={!enabled} title={entry.pattern}>{entry.pattern}</span>
+                                  <span class="mono entry-val" class:disabled={!enabled} title={entry.pattern}>{formatEntryDisplay(entry)}</span>
+                                  {#if isDup}<span class="dup-tag">общий</span>{/if}
                                 </div>
-                                <div class="flex">
+                                <div class="flex entry-actions">
+                                  {#if entry.kind !== 'ip_cidr'}
+                                    <button
+                                      type="button"
+                                      class="inline-toggle"
+                                      title="Вытащить в отдельный ресурс"
+                                      disabled={busy}
+                                      onclick={() => extractEntryFromGroup(group, idx)}
+                                    >
+                                      Вытащить
+                                    </button>
+                                  {/if}
                                   <button
                                     type="button"
                                     class="inline-toggle"
@@ -897,7 +1838,7 @@
                           <input
                             type="text"
                             class="mono"
-                            placeholder="Добавить домен, IP или .exe в группу…"
+                            placeholder="chatgpt.com, *.openai.com/*, 1.2.3.0/24 или chrome.exe…"
                             value={inlineEntryInputs[gid] ?? ''}
                             oninput={e => inlineEntryInputs = { ...inlineEntryInputs, [gid]: e.currentTarget.value }}
                             onkeydown={e => { if (e.key === 'Enter') { e.preventDefault(); addInlineEntry(group) } }}
@@ -908,55 +1849,145 @@
                     {/if}
                   </div>
                 {/each}
-              </div>
-            {/if}
-          </section>
 
-          <section class="hp-card flush">
-            <div class="card-bar between">
-              <div class="flex">
-                <HardDrive size={15} />
-                <span class="section-title">Точечные правила ({data.rules.length})</span>
-              </div>
-              <button type="button" class="small" onclick={() => open('rule')}>
-                <Plus size={14} /> Добавить правило
-              </button>
-            </div>
-            {#if !data.rules.length}
-              <p class="empty pad">Точечных правил пока нет.</p>
-            {:else}
-              <div class="list-divide">
-                {#each data.rules.filter(r => matches(r.pattern, username(r.userId))) as rule (rule.id)}
-                  {@const activeRule = rule.enabled !== false}
-                  <div class="rule-row between">
-                    <div class="rule-main">
-                      <div class="flex rule-top">
-                        <span class="type-chip mono">{entryBadge(rule.kind)}</span>
-                        <span class="mono entry-val" class:disabled={!activeRule} title={rule.pattern}>{rule.pattern}</span>
+                {#each ruleClusters as cluster (cluster.key)}
+                  {#if cluster.rules.length > 1}
+                    {@const cExpanded = expandedClusterKey === cluster.key}
+                    <div>
+                      <div class="res-header between">
+                        <button type="button" class="res-trigger" onclick={() => expandedClusterKey = cExpanded ? null : cluster.key}>
+                          {#if cExpanded}<ChevronDown size={14} />{:else}<ChevronRight size={14} />{/if}
+                          <span class="res-icon"><Globe size={14} /></span>
+                          <span class="card-head">
+                            <span class="flex">
+                              <strong>{cluster.label}</strong>
+                              <span class="mono count-tag">{cluster.rules.length} правил</span>
+                              <span class="scope-tag">автогруппа</span>
+                              {#if cluster.userId}<span class="scope-tag">{username(cluster.userId)}</span>{/if}
+                            </span>
+                            <small class="route-text {routePillClass(cluster.rules[0].action)}">{routeLabel(cluster.rules[0].action)}</small>
+                          </span>
+                        </button>
+                        <button
+                          type="button"
+                          class="small"
+                          disabled={busy}
+                          onclick={() => mergeClusterToGroup(cluster)}
+                        >
+                          Объединить в группу
+                        </button>
                       </div>
-                      <div class="flex rule-meta">
-                        <span class="route-pill {routePillClass(rule.action)}">{routeLabel(rule.action)}</span>
-                        <small class="muted">{scopeOf(rule)}{rule.userId ? ' · ' + username(rule.userId) : ''}</small>
+
+                      {#if cExpanded}
+                        <div class="res-body stack">
+                          <div class="entries-box-card list-divide">
+                            {#each cluster.rules as rule (rule.id)}
+                              {@const activeRule = rule.enabled !== false}
+                              <div class="entry-item between">
+                                <div class="flex entry-left">
+                                  <span class="type-chip mono">{entryBadge(rule.kind)}</span>
+                                  <span class="mono entry-val" class:disabled={!activeRule} title={rule.pattern}>{formatEntryDisplay(rule)}</span>
+                                  <small class="route-text {routePillClass(rule.action)}">{routeLabel(rule.action)}</small>
+                                </div>
+                                <div class="flex entry-actions">
+                                  {#if data.groups.length}
+                                    <select
+                                      class="mini-select"
+                                      aria-label={`Перенести ${rule.pattern} в группу`}
+                                      value=""
+                                      disabled={busy}
+                                      onchange={e => {
+                                        const val = e.currentTarget.value
+                                        e.currentTarget.value = ''
+                                        if (val) moveRuleToGroup(rule, val)
+                                      }}
+                                    >
+                                      <option value="">В группу…</option>
+                                      {#each data.groups as g (g.id)}
+                                        <option value={g.id}>{g.name}</option>
+                                      {/each}
+                                    </select>
+                                  {/if}
+                                  <button type="button" class="inline-toggle" class:on={activeRule} disabled={busy} onclick={() => toggleRule(rule)}>
+                                    {activeRule ? 'Вкл' : 'Выкл'}
+                                  </button>
+                                  <button type="button" class="small ghost" onclick={() => open('rule', rule)}>Изменить</button>
+                                  <button type="button" class="icon-x" aria-label={`Удалить правило ${rule.pattern}`} disabled={busy} onclick={() => remove('rules/' + rule.id, 'Удалить правило?')}>
+                                    <X size={13} />
+                                  </button>
+                                </div>
+                              </div>
+                            {/each}
+                          </div>
+                        </div>
+                      {/if}
+                    </div>
+                  {:else}
+                    {@const rule = cluster.rules[0]}
+                    {@const activeRule = rule.enabled !== false}
+                    {@const isDup = duplicateKeySet.has(`${rule.kind}:${rule.pattern.trim().toLowerCase()}`)}
+                    <div class="rule-row between">
+                      <div class="rule-main">
+                        <div class="flex rule-top">
+                          <span class="type-chip mono">{entryBadge(rule.kind)}</span>
+                          <span class="mono entry-val" class:disabled={!activeRule} title={rule.pattern}>{formatEntryDisplay(rule)}</span>
+                          {#if isDup}<span class="dup-tag">повтор</span>{/if}
+                        </div>
+                        <div class="flex rule-meta">
+                          <small class="route-text {routePillClass(rule.action)}">{routeLabel(rule.action)}</small>
+                          <small class="muted">Отдельный ресурс{#if rule.userId} · {username(rule.userId)}{/if}</small>
+                        </div>
+                      </div>
+                      <div class="rule-actions">
+                        <div class="flex route-btns">
+                          {#each routeOptions as rt}
+                            <button
+                              type="button"
+                              class="small route-choice"
+                              class:selected={rule.action === rt.id}
+                              disabled={busy}
+                              onclick={() => setRuleRoute(rule, rt.id)}
+                            >
+                              {rt.label}
+                            </button>
+                          {/each}
+                        </div>
+                        {#if data.groups.length}
+                          <select
+                            class="mini-select"
+                            aria-label={`Перенести ${rule.pattern} в группу`}
+                            value=""
+                            disabled={busy}
+                            onchange={e => {
+                              const val = e.currentTarget.value
+                              e.currentTarget.value = ''
+                              if (val) moveRuleToGroup(rule, val)
+                            }}
+                          >
+                            <option value="">В группу…</option>
+                            {#each data.groups as g (g.id)}
+                              <option value={g.id}>{g.name}</option>
+                            {/each}
+                          </select>
+                        {/if}
+                        <button
+                          type="button"
+                          class="hp-toggle"
+                          role="switch"
+                          aria-checked={activeRule}
+                          aria-label={`Переключить правило ${rule.pattern}`}
+                          disabled={busy}
+                          onclick={() => toggleRule(rule)}
+                        >
+                          <span class="hp-toggle-thumb"></span>
+                        </button>
+                        <button type="button" class="small ghost" onclick={() => open('rule', rule)}>Изменить</button>
+                        <button type="button" class="icon-x" aria-label={`Удалить правило ${rule.pattern}`} disabled={busy} onclick={() => remove('rules/' + rule.id, 'Удалить правило?')}>
+                          <X size={14} />
+                        </button>
                       </div>
                     </div>
-                    <div class="rule-actions">
-                      <button
-                        type="button"
-                        class="hp-toggle"
-                        role="switch"
-                        aria-checked={activeRule}
-                        aria-label={`Переключить правило ${rule.pattern}`}
-                        disabled={busy}
-                        onclick={() => toggleRule(rule)}
-                      >
-                        <span class="hp-toggle-thumb"></span>
-                      </button>
-                      <button type="button" class="small ghost" onclick={() => open('rule', rule)}>Изменить</button>
-                      <button type="button" class="icon-x" aria-label={`Удалить правило ${rule.pattern}`} disabled={busy} onclick={() => remove('rules/' + rule.id, 'Удалить правило?')}>
-                        <X size={14} />
-                      </button>
-                    </div>
-                  </div>
+                  {/if}
                 {/each}
               </div>
             {/if}
@@ -999,52 +2030,214 @@
           {/if}
 
         {:else if view === 'access'}
-
-          <section class="hp-card flush">
-            <div class="card-bar between">
-              <span class="section-title">Профили и права на общие ресурсы</span>
-              <button type="button" class="small" onclick={() => open('user')}>
-                <Plus size={14} /> Добавить профиль
+          <div class="toolbar-row">
+            <input class="search" aria-label="Поиск ссылок и устройств" placeholder="Поиск по имени, платформе" bind:value={search} />
+            <div class="hp-segmented sub-switch">
+              <button type="button" class:active-soft={accessSub === 'active'} onclick={() => accessSub = 'active'}>
+                Активные ({activeDevices.length})
+              </button>
+              <button type="button" class:active-soft={accessSub === 'history'} onclick={() => accessSub = 'history'}>
+                История ({historyDevices.length})
               </button>
             </div>
-            {#if !data.users.length}
-              <p class="empty pad">Профилей пока нет.</p>
-            {:else}
-              <div class="list-divide">
-                {#each data.users as user (user.id)}
-                  <div class="device-row between">
-                    <div class="card-head">
-                      <strong>{user.name}</strong>
-                      <small class="muted">
-                        Разрешить изменять общие ресурсы
-                        {#if data.routes.some(r => r.userId === user.id)}
-                          · Прокси: {data.routes.filter(r => r.userId === user.id).map(r => data?.proxies.find(p => p.id === r.proxyId)?.name).filter(Boolean).join(', ')}
+            {#if accessSub === 'history' && historyDevices.length}
+              <button type="button" class="small ghost danger" disabled={busy} onclick={clearHistory}>
+                <Trash2 size={13} /> Очистить историю
+              </button>
+            {/if}
+          </div>
+
+          <section class="hp-card flush">
+            {#if accessSub === 'active'}
+              {@const filteredActive = activeDevices.filter(d => matches(d.label, platformLabel(d), username(d.userId)))}
+              {#if !filteredActive.length}
+                <p class="empty pad">
+                  {activeDevices.length ? 'Ничего не найдено.' : 'Нет активных ссылок. Нажмите «Создать ссылку» справа сверху.'}
+                </p>
+              {:else}
+                <div class="list-divide">
+                  {#each filteredActive as device (device.id)}
+                    {@const userObj = data.users.find(u => u.id === device.userId)}
+                    {@const deviceEditGlobal = Boolean(device.canEditGlobal || userObj?.canEditGlobal)}
+                    <div class="device-row between">
+                      <div class="card-head">
+                        <div class="flex">
+                          <strong class="device-name">{device.label}</strong>
+                          <span class="link-badge" class:perm={device.linkType === 'permanent' || device.expires === 0}>
+                            {formatLinkBadge(device)}
+                          </span>
+                          {#if deviceEditGlobal}
+                            <span class="dup-tag">общие ресурсы</span>
+                          {/if}
+                        </div>
+                        <small class="muted">
+                          {platformLabel(device)}
+                          {#if device.accessExpires && device.accessExpires > 0} · до {stamp(device.accessExpires)}{/if}
+                        </small>
+                      </div>
+                      <div class="flex">
+                        {#if device.online}
+                          <span class="signal-bars online">
+                            <span class="signal-bars-graph"><span></span><span></span><span></span></span>
+                            <span class="mono">{device.activeConnections ? `${device.activeConnections} соед.` : 'Онлайн'}</span>
+                          </span>
+                        {:else}
+                          <span class="signal-bars offline">
+                            <span class="signal-dot"></span>
+                            <span>{device.status === 'invited' ? 'Ожидает' : 'Офлайн'}</span>
+                          </span>
                         {/if}
+                        <button
+                          type="button"
+                          class="hp-toggle"
+                          role="switch"
+                          aria-checked={device.accessEnabled !== false}
+                          aria-label={`Доступ для ${device.label}`}
+                          disabled={busy}
+                          onclick={() => toggleDeviceAccess(device)}
+                        >
+                          <span class="hp-toggle-thumb"></span>
+                        </button>
+                        <button
+                          type="button"
+                          class="small ghost"
+                          title="Скопировать ссылку подключения"
+                          aria-label={`Скопировать ссылку ${device.label}`}
+                          disabled={busy}
+                          onclick={() => copyDeviceLink(device)}
+                        >
+                          <Copy size={14} />
+                        </button>
+                        <button
+                          type="button"
+                          class="small"
+                          disabled={busy}
+                          onclick={() => open('device', device)}
+                        >
+                          Изменить
+                        </button>
+                        <button
+                          type="button"
+                          class="small ghost danger"
+                          title="Закрыть ссылку"
+                          aria-label={`Закрыть ссылку ${device.label}`}
+                          disabled={busy}
+                          onclick={() => remove('devices/' + device.id, 'Закрыть ссылку и перенести устройство в историю?')}
+                        >
+                          <X size={15} />
+                        </button>
+                      </div>
+                    </div>
+                  {/each}
+                </div>
+              {/if}
+            {:else}
+              {@const filteredHistory = historyDevices.filter(d => matches(d.label, platformLabel(d), username(d.userId)))}
+              {#if !filteredHistory.length}
+                <p class="empty pad">{historyDevices.length ? 'Ничего не найдено.' : 'История пуста'}</p>
+              {:else}
+                <div class="list-divide">
+                  {#each filteredHistory as item (item.id)}
+                    <div class="device-row between">
+                      <div class="card-head">
+                        <span class="history-name">{item.label}</span>
+                        <small class="muted">{platformLabel(item)}</small>
+                      </div>
+                      <small class="muted">
+                        {item.closedReason || (item.expired ? 'Срок истёк' : 'Ссылка закрыта')} · {stamp(item.closedAt || item.accessExpires || item.seen)}
                       </small>
                     </div>
-                    <div class="flex">
-                      <button
-                        type="button"
-                        class="hp-toggle"
-                        role="switch"
-                        aria-checked={Boolean(user.canEditGlobal)}
-                        aria-label={`Права на общие ресурсы для ${user.name}`}
-                        disabled={busy}
-                        onclick={() => toggleUserPerm(user)}
-                      >
-                        <span class="hp-toggle-thumb"></span>
-                      </button>
-                      <button type="button" class="small" onclick={() => open('user', user)}>Имя</button>
-                      <button type="button" class="small" onclick={() => { open('routes'); selectUser(user.id) }}>Прокси</button>
-                      <button type="button" class="small danger" onclick={() => remove('users/' + user.id, 'Удалить профиль и все его устройства?')}>Удалить</button>
-                    </div>
-                  </div>
-                {/each}
-              </div>
+                  {/each}
+                </div>
+              {/if}
             {/if}
           </section>
 
         {:else if view === 'settings'}
+          {#if desktopGui && !hideDesktopAppSettings}
+            <section class="hp-card flush">
+              <div class="card-bar between">
+                <div class="flex">
+                  <Monitor size={15} />
+                  <span class="section-title">Работа сервера на этом ПК</span>
+                </div>
+                {#if guiSettings?.serverDir}
+                  <small class="mono muted">{guiSettings.serverDir}</small>
+                {/if}
+              </div>
+              <div class="list-divide">
+                <div class="device-row between">
+                  <div class="card-head">
+                    <span>Запускать вместе с Windows</span>
+                    <small class="muted">Автоматический старт сервера и панели при входе в систему</small>
+                  </div>
+                  <button
+                    type="button"
+                    class="hp-toggle"
+                    role="switch"
+                    aria-checked={Boolean(guiSettings?.autostart)}
+                    aria-label="Запускать вместе с Windows"
+                    disabled={busy || !guiSettings}
+                    onclick={() => updateGuiSettings({ autostart: !guiSettings?.autostart })}
+                  >
+                    <span class="hp-toggle-thumb"></span>
+                  </button>
+                </div>
+
+                <div class="device-row between">
+                  <div class="card-head">
+                    <span>Запускать свёрнутым в трей</span>
+                    <small class="muted">Сервер стартует в фоне без показа окна</small>
+                  </div>
+                  <button
+                    type="button"
+                    class="hp-toggle"
+                    role="switch"
+                    aria-checked={Boolean(guiSettings?.startMinimized)}
+                    aria-label="Запускать свёрнутым в трей"
+                    disabled={busy || !guiSettings}
+                    onclick={() => updateGuiSettings({ startMinimized: !guiSettings?.startMinimized })}
+                  >
+                    <span class="hp-toggle-thumb"></span>
+                  </button>
+                </div>
+
+                <div class="device-row between">
+                  <div class="card-head">
+                    <span>Автовосстановление сервера при сбое</span>
+                    <small class="muted">Перезапуск homeproxy-server.exe, если процесс перестал отвечать</small>
+                  </div>
+                  <button
+                    type="button"
+                    class="hp-toggle"
+                    role="switch"
+                    aria-checked={guiSettings?.autoRestart !== false}
+                    aria-label="Автовосстановление сервера"
+                    disabled={busy || !guiSettings}
+                    onclick={() => updateGuiSettings({ autoRestart: !(guiSettings?.autoRestart !== false) })}
+                  >
+                    <span class="hp-toggle-thumb"></span>
+                  </button>
+                </div>
+
+                <div class="device-row between">
+                  <div class="card-head">
+                    <span>Управление процессом и перенос</span>
+                    <small class="muted">Для переноса остановите сервер (Выход в трее) и скопируйте папку целиком</small>
+                  </div>
+                  <div class="flex">
+                    <button type="button" class="small" disabled={busy} onclick={restartServerNow}>
+                      <RefreshCw size={13} /> Перезапустить
+                    </button>
+                    <button type="button" class="small ghost" onclick={() => void openServerFolder()}>
+                      Открыть папку
+                    </button>
+                  </div>
+                </div>
+              </div>
+            </section>
+          {/if}
+
           <section class="hp-card flush">
             <div class="list-divide">
               <div class="device-row between">
@@ -1119,6 +2312,286 @@
                 <button type="button" class="small" disabled={busy} onclick={backup}>
                   <DatabaseBackup size={14} /> Создать копию SQLite
                 </button>
+              </div>
+            </div>
+          </section>
+
+          <section class="hp-card flush">
+            <div class="card-bar between">
+              <div class="flex">
+                <Globe size={15} />
+                <span class="section-title">Сетевой доступ и порты сервера</span>
+                {#if networkConfig}
+                  {@const diag = networkConfig.diagnosis}
+                  <span
+                    class="badge"
+                    class:ok={diag.natType === 'public'}
+                    class:wait={diag.natType === 'cgnat' && netTab === 'remote'}
+                  >
+                    {#if diag.natType === 'public'}
+                      Белый IP
+                    {:else if diag.natType === 'cgnat'}
+                      Серый IP (CGNAT)
+                    {:else}
+                      Локальная сеть
+                    {/if}
+                  </span>
+                {/if}
+              </div>
+              <button type="button" class="small" disabled={busy || diagnosingNetwork} onclick={diagnoseNetworkNow}>
+                <RefreshCw size={13} /> {diagnosingNetwork ? 'Проверка…' : 'Проверить сеть'}
+              </button>
+            </div>
+
+            <div class="pad stack net-card-body">
+              {#if networkConfig}
+                {@const diag = networkConfig.diagnosis}
+                <div class="net-summary">
+                  <div class="net-stat">
+                    <small class="muted">Локальный IP (LAN)</small>
+                    <strong class="mono">{diag.lanIps?.length ? diag.lanIps.join(', ') : 'Не определён'}</strong>
+                  </div>
+                  <div class="net-stat">
+                    <small class="muted">Внешний IP</small>
+                    <strong class="mono">{diag.publicIp || 'Не определён'}</strong>
+                  </div>
+                  <div class="net-stat">
+                    <small class="muted">UPnP роутер</small>
+                    <strong>
+                      {#if diag.upnpMappedPorts?.length}
+                        Открыты порты {diag.upnpMappedPorts.join(', ')}
+                      {:else if diag.upnpAvailable}
+                        Поддерживается
+                      {:else}
+                        {diag.upnpError || 'Не обнаружен'}
+                      {/if}
+                    </strong>
+                  </div>
+                  <div class="net-stat">
+                    <small class="muted">Адрес в ссылках</small>
+                    <strong class="mono wrap-break">{diag.effectivePublicUrl}</strong>
+                  </div>
+                </div>
+
+                {#if diag.natType === 'cgnat' && netTab === 'remote'}
+                  <p class="notice warn">
+                    Роутер получает серый IP (CGNAT): входящие порты с провайдера могут не доходить. Если это арендованный VPS с белым IP — игнорируйте, иначе дома используйте режим «Домашняя сеть (LAN)».
+                  </p>
+                {/if}
+              {/if}
+
+              <div class="hp-segmented two-cols" role="group" aria-label="Режим сетевого доступа">
+                <button type="button" class:active={netTab === 'remote'} onclick={() => selectNetTab('remote')}>Прямой доступ (Сервер / Белый IP)</button>
+                <button type="button" class:active={netTab === 'lan'} onclick={() => selectNetTab('lan')}>Домашняя сеть (LAN)</button>
+              </div>
+
+              <div class="net-fields">
+                <label>{netTab === 'remote' ? 'Внешний адрес (Public URL)' : 'Локальный адрес (Public URL)'}
+                  <div class="inline-path-row">
+                    <input
+                      class="mono"
+                      bind:value={netPublicUrl}
+                      placeholder={netTab === 'remote' ? 'https://myserver.example.com:8443' : 'https://192.168.1.10:8443'}
+                    />
+                    {#if netTab === 'remote' && networkConfig?.diagnosis.publicIp}
+                      <button type="button" class="small" onclick={fillExternalIp}>Внешний IP</button>
+                    {/if}
+                  </div>
+                </label>
+                <label>Хост VLESS туннеля (IP или домен)
+                  <input
+                    class="mono"
+                    bind:value={netTunnelHost}
+                    placeholder={netTab === 'remote' ? 'myserver.example.com' : '192.168.1.10'}
+                  />
+                </label>
+                <label>Порт API и ссылок (HTTPS, TCP)
+                  <input type="number" min="1" max="65535" class="mono" bind:value={netApiPort} />
+                </label>
+                <label>Порт туннеля (VLESS + REALITY, TCP)
+                  <input type="number" min="1" max="65535" class="mono" bind:value={netTunnelPort} />
+                </label>
+              </div>
+
+              {#if netTab === 'remote'}
+                <label>DDNS URL (опционально, обновление при смене IP)
+                  <input class="mono" bind:value={netDdnsUrl} placeholder="https://www.duckdns.org/update?domains=...&token=...&ip=&#123;ip&#125;" />
+                </label>
+
+                <div class="device-row between flat-row">
+                  <div class="card-head">
+                    <span>Автопроброс портов на роутере (UPnP)</span>
+                    <small class="muted">Для домашнего ПК с белым IP — автоматически пробрасывает TCP {netApiPort} и TCP {netTunnelPort} на роутере</small>
+                  </div>
+                  <button
+                    type="button"
+                    class="hp-toggle"
+                    role="switch"
+                    aria-checked={netUpnpEnabled}
+                    aria-label="Автопроброс портов UPnP"
+                    disabled={busy}
+                    onclick={() => netUpnpEnabled = !netUpnpEnabled}
+                  >
+                    <span class="hp-toggle-thumb"></span>
+                  </button>
+                </div>
+              {/if}
+
+              {#if netRestartRequired}
+                <div class="notice warn between flex">
+                  <span>Порты изменены в <code class="mono">server.json</code>. Перезапустите сервер, чтобы новые порты вступили в силу.</span>
+                  {#if desktopGui}
+                    <button type="button" class="small" disabled={busy} onclick={() => { netRestartRequired = false; restartServerNow() }}>
+                      <RefreshCw size={13} /> Перезапустить
+                    </button>
+                  {/if}
+                </div>
+              {/if}
+
+              {#if desktopGui && firewallStatus}
+                <div class="device-row between flat-row">
+                  <div class="card-head">
+                    <span>Брандмауэр Windows</span>
+                    <small class="muted">
+                      {firewallStatus.allowed
+                        ? `Порты TCP ${firewallStatus.apiPort}${firewallStatus.tunnelPort ? ', ' + firewallStatus.tunnelPort : ''} разрешены`
+                        : `Откройте входящие порты TCP ${firewallStatus.apiPort}${firewallStatus.tunnelPort ? ', ' + firewallStatus.tunnelPort : ''} для подключений клиентов`}
+                    </small>
+                  </div>
+                  {#if firewallStatus.allowed}
+                    <span class="badge ok">Открыты</span>
+                  {:else}
+                    <button type="button" class="small" disabled={busy} onclick={allowFirewallNow}>
+                      <Shield size={13} /> Открыть в Firewall
+                    </button>
+                  {/if}
+                </div>
+              {/if}
+
+              <details class="net-guide" open>
+                <summary>Инструкция: какие порты открыть на сервере</summary>
+                <div class="net-guide-body stack">
+                  <div class="ports-list">
+                    <div class="port-item between">
+                      <span class="mono">TCP {netApiPort || 8443}</span>
+                      <span class="muted">HTTPS API сервера: выдача ссылок, вход и синхронизация устройств</span>
+                    </div>
+                    <div class="port-item between">
+                      <span class="mono">TCP {netTunnelPort || 8444}</span>
+                      <span class="muted">VLESS + TLS REALITY туннель: резервный вход на сервер и SERVER_DIRECT</span>
+                    </div>
+                  </div>
+                  <ol class="guide-steps muted">
+                    <li>Откройте входящие порты <strong class="mono">TCP {netApiPort || 8443}</strong> и <strong class="mono">TCP {netTunnelPort || 8444}</strong> в брандмауэре Windows (кнопка «Открыть в Firewall» выше) и в панели вашего хостинга (Firewall / Security Groups).</li>
+                    <li>Если сервер работает дома за роутером с белым IP — включите <strong>UPnP</strong> выше или пробросьте эти два TCP-порта на локальный IP ПК (<span class="mono">{networkConfig?.diagnosis.lanIps?.[0] || 'IP этого ПК'}</span>).</li>
+                    <li>Укажите ваш внешний IP (кнопка «Внешний IP») или домен с A-записью в <strong>Public URL</strong> и <strong>Хост VLESS туннеля</strong>, затем нажмите «Сохранить сетевые настройки».</li>
+                    <li>Если используете домен вместо IP и переносите базу через <code class="mono">.hpbackup</code> на новый сервер — все выданные ссылки на телефонах и ПК продолжат работать без перевыпуска.</li>
+                  </ol>
+                </div>
+              </details>
+
+              <div class="flex between">
+                <span class="muted">Изменения сохраняются в <code class="mono">server.json</code> без перезаписи путей.</span>
+                <button type="button" class="primary small" disabled={busy} onclick={saveNetworkSettings}>
+                  Сохранить сетевые настройки
+                </button>
+              </div>
+            </div>
+          </section>
+
+          <section class="hp-card flush">
+            <div class="card-bar between">
+              <div class="flex">
+                <DatabaseBackup size={15} />
+                <span class="section-title">Перенос и резервные копии (.hpbackup)</span>
+              </div>
+            </div>
+            <div class="list-divide">
+              <div class="device-row between">
+                <div class="card-head">
+                  <span>Полный файл переноса (.hpbackup)</span>
+                  <small class="muted">Включает базу SQLite, <code class="mono">vault.key</code>, <code class="mono">reality.key</code>, токен доступа и настройки сервера</small>
+                </div>
+                <div class="flex">
+                  <button type="button" class="small" disabled={busy || exportingBundle} onclick={exportFullBundle}>
+                    <Download size={13} /> {exportingBundle ? 'Экспорт…' : 'Экспорт полного бэкапа'}
+                  </button>
+                  {#if desktopGui}
+                    <button type="button" class="small" disabled={busy || restoringBundle} onclick={restoreFullBundle}>
+                      <Upload size={13} /> {restoringBundle ? 'Восстановление…' : 'Восстановить из бэкапа…'}
+                    </button>
+                  {/if}
+                </div>
+              </div>
+
+              <div class="pad stack net-card-body">
+                <div class="between">
+                  <div class="card-head">
+                    <span>Автобэкап в папку (диск / облако)</span>
+                    <small class="muted">Регулярно сохраняет <code class="mono">.hpbackup</code> в выбранную папку (например OneDrive или Google Drive)</small>
+                  </div>
+                  <button
+                    type="button"
+                    class="hp-toggle"
+                    role="switch"
+                    aria-checked={abEnabled}
+                    aria-label="Автобэкап в папку"
+                    disabled={busy}
+                    onclick={() => abEnabled = !abEnabled}
+                  >
+                    <span class="hp-toggle-thumb"></span>
+                  </button>
+                </div>
+
+                <div class="net-fields">
+                  <label>Папка для автобэкапов
+                    <div class="inline-path-row">
+                      <input class="mono" bind:value={abDir} placeholder="D:\Backups\HomeProxy" />
+                      {#if desktopGui}
+                        <button type="button" class="small" disabled={busy} onclick={chooseAutoBackupDir}>
+                          <FolderOpen size={13} /> Выбрать…
+                        </button>
+                      {/if}
+                    </div>
+                  </label>
+                  <div class="net-sub-fields">
+                    <label>Интервал
+                      <select bind:value={abIntervalHours}>
+                        <option value={6}>Каждые 6 часов</option>
+                        <option value={12}>Каждые 12 часов</option>
+                        <option value={24}>Раз в сутки</option>
+                        <option value={72}>Раз в 3 дня</option>
+                      </select>
+                    </label>
+                    <label>Хранить копий
+                      <select bind:value={abKeepCount}>
+                        <option value={3}>3</option>
+                        <option value={7}>7</option>
+                        <option value={14}>14</option>
+                      </select>
+                    </label>
+                  </div>
+                </div>
+
+                <div class="between flex">
+                  <small class="muted">
+                    {#if autoBackup?.lastError}
+                      <span class="warn-text">Ошибка: {autoBackup.lastError}</span>
+                    {:else if autoBackup?.lastBackupAt}
+                      Последний автобэкап: {stamp(autoBackup.lastBackupAt)}
+                    {:else}
+                      Автобэкап ещё не выполнялся
+                    {/if}
+                  </small>
+                  <div class="flex">
+                    <button type="button" class="small" disabled={busy || runningAutoBackup || !abDir.trim()} onclick={runAutoBackupNow}>
+                      {runningAutoBackup ? 'Сохранение…' : 'Сделать сейчас'}
+                    </button>
+                    <button type="button" class="primary small" disabled={busy} onclick={saveAutoBackupSettings}>
+                      Сохранить
+                    </button>
+                  </div>
+                </div>
               </div>
             </div>
           </section>
@@ -1210,13 +2683,74 @@
             </div>
           </details>
         {/if}
-      </main>
+  {/snippet}
+
+  {#if embedded}
+    <div class="embedded-admin stack">
+      {@render adminBody(data)}
     </div>
-  </div>
+  {:else}
+    <div class="shell">
+      <aside>
+        <div class="aside-brand">
+          <Brand title="HomeProxy Server" size={24} />
+        </div>
+        <nav aria-label="Разделы">
+          {#each views as item}
+            <button
+              class:current={item.id === view}
+              aria-current={item.id === view ? 'page' : undefined}
+              onclick={() => navigate(item.id)}
+            >
+              <item.icon size={15} />{item.label}
+            </button>
+          {/each}
+        </nav>
+        {#if !desktopGui}
+          <button class="ghost exit" onclick={signOut}><LogOut size={15} /> Выход</button>
+        {/if}
+      </aside>
+
+      <div class="workspace">
+        <header class="between">
+          <div class="flex">
+            <Shield size={15} />
+            <span>Администратор сервера</span>
+          </div>
+          <div class="flex">
+            {#if systemHealth}
+              <span class="signal-bars online">
+                <span class="signal-bars-graph"><span></span><span></span><span></span></span>
+                <span>Сервер онлайн</span>
+              </span>
+            {:else}
+              <span class="signal-bars offline">
+                <span class="signal-dot"></span>
+                <span>Проверьте сервер</span>
+              </span>
+            {/if}
+            <button class="small ghost" aria-label="Обновить данные" title="Обновить данные" onclick={() => task(load)} disabled={busy}>
+              <RefreshCw size={14} />
+            </button>
+          </div>
+        </header>
+
+        <main class="content stack">
+          {@render adminBody(data)}
+        </main>
+      </div>
+    </div>
+  {/if}
 {/if}
 
 {#if connected && data}
-  <dialog bind:this={modal} onclick={e => { if (e.target === modal) modal?.close() }} onclose={() => { error = ''; link = ''; subLink = '' }}>
+  <dialog
+    class:wide={dialog === 'bulk-text'}
+    bind:this={modal}
+    onpointerdown={e => { modalBackdropDown = e.target === modal }}
+    onclick={e => { if (modalBackdropDown && e.target === modal) modal?.close(); modalBackdropDown = false }}
+    onclose={() => { error = ''; link = ''; modalBackdropDown = false }}
+  >
     <div class="stack">
       <div class="between">
         <h2>{dialog === 'user' ? (editingUser ? 'Изменить имя' : 'Добавить профиль') : dialogNames[dialog]}</h2>
@@ -1227,26 +2761,14 @@
         <div class="stack">
           <div class="stack invite-block">
             <div class="between">
-              <span class="label">Ссылка HomeProxy</span>
+              <span class="label">Ссылка подключения</span>
               <button type="button" class="small primary" onclick={() => task(async () => { await navigator.clipboard.writeText(link); message = 'Ссылка скопирована' })}>
                 <Copy size={13} /> Скопировать
               </button>
             </div>
             <div class="link-box mono">{link}</div>
+            <small class="muted">Универсальная ссылка для всех устройств (Windows, Android, iOS / sing-box).</small>
           </div>
-          {#if subLink}
-            {@const singboxLink = buildSingboxDeepLink(subLink)}
-            <div class="stack invite-block">
-              <div class="between">
-                <span class="label">Для iOS (sing-box MT)</span>
-                <button type="button" class="small" onclick={() => task(async () => { await navigator.clipboard.writeText(singboxLink); message = 'Ссылка для sing-box MT скопирована' })}>
-                  <Copy size={13} /> Скопировать
-                </button>
-              </div>
-              <div class="link-box mono">{singboxLink}</div>
-              <small class="muted">Работает в sing-box MT (iOS) и в HomeProxy.</small>
-            </div>
-          {/if}
           {#if message}<p role="status" class="success">{message}</p>{/if}
         </div>
       {:else}
@@ -1283,6 +2805,93 @@
             <div class="flex modal-actions">
               <button type="button" class="ghost" onclick={() => modal?.close()}>Отмена</button>
               <button class="primary" disabled={busy}>{busy ? 'Создание…' : 'Создать и скопировать'}</button>
+            </div>
+
+          {:else if dialog === 'device' && editingDevice}
+            <label>Имя устройства<input required maxlength="100" bind:value={deviceLabel} placeholder="Название устройства" /></label>
+            <div class="stack invite-block">
+              <div class="between">
+                <span class="label">Ссылка подключения</span>
+                {#if deviceShareLink}
+                  <button
+                    type="button"
+                    class="small"
+                    onclick={() => void copyText(deviceShareLink).then(ok => { message = ok ? 'Ссылка скопирована' : 'Не удалось скопировать ссылку' })}
+                  >
+                    <Copy size={13} /> Скопировать
+                  </button>
+                {/if}
+              </div>
+              {#if loadingDeviceLink}
+                <div class="link-box muted">Подготовка ссылки…</div>
+              {:else if deviceShareLink}
+                <div class="link-box mono">{deviceShareLink}</div>
+              {:else}
+                <div class="link-box muted">Ссылка недоступна</div>
+              {/if}
+            </div>
+            <div class="between perm-row">
+              <span>Доступ включён</span>
+              <button
+                type="button"
+                class="hp-toggle"
+                role="switch"
+                aria-checked={deviceAccessEnabled}
+                aria-label="Доступ включён"
+                onclick={() => deviceAccessEnabled = !deviceAccessEnabled}
+              >
+                <span class="hp-toggle-thumb"></span>
+              </button>
+            </div>
+            <div class="between perm-row">
+              <span>Разрешить изменять общие ресурсы</span>
+              <button
+                type="button"
+                class="hp-toggle"
+                role="switch"
+                aria-checked={deviceCanEditGlobal}
+                aria-label="Разрешить изменять общие ресурсы"
+                onclick={() => deviceCanEditGlobal = !deviceCanEditGlobal}
+              >
+                <span class="hp-toggle-thumb"></span>
+              </button>
+            </div>
+            <div class="hp-segmented two-cols">
+              <button type="button" class:active={deviceLinkType === 'permanent'} onclick={() => deviceLinkType = 'permanent'}>Бессрочная</button>
+              <button type="button" class:active={deviceLinkType === 'temp'} onclick={() => deviceLinkType = 'temp'}>Временная</button>
+            </div>
+            {#if deviceLinkType === 'temp'}
+              <div class="field-row">
+                <input type="number" min="1" max="365" bind:value={deviceDurationVal} class="mono" />
+                <select bind:value={deviceDurationUnit}>
+                  <option value="h">часов</option>
+                  <option value="d">дней</option>
+                  <option value="m">минут</option>
+                </select>
+              </div>
+            {/if}
+            {#if data.users.length > 1}
+              <label>Профиль
+                <select bind:value={deviceUserId}>
+                  {#each data.users as u (u.id)}
+                    <option value={u.id}>{u.name}</option>
+                  {/each}
+                </select>
+              </label>
+            {/if}
+            {#if data.proxies.length > 0 && deviceUserId}
+              <div class="between perm-row">
+                <small class="muted">
+                  Прокси: {data.routes.filter(r => r.userId === deviceUserId).map(r => data?.proxies.find(p => p.id === r.proxyId)?.name).filter(Boolean).join(', ') || 'по умолчанию'}
+                </small>
+                <button type="button" class="small" onclick={() => { const uid = deviceUserId; open('routes'); selectUser(uid) }}>
+                  Настроить очередь прокси
+                </button>
+              </div>
+            {/if}
+            <div class="flex modal-actions">
+              <button type="button" class="ghost" onclick={() => modal?.close()}>Отмена</button>
+              <button class="primary" disabled={busy}>Сохранить</button>
             </div>
 
           {:else if dialog === 'user'}
@@ -1333,16 +2942,18 @@
 
           {:else if dialog === 'group'}
             <label>Название<input required maxlength="100" bind:value={groupName} placeholder="Например, ChatGPT" /></label>
-            <div class="field-row">
-              <label>Область
-                <select bind:value={userId}>
-                  <option value="">Общие ресурсы (все)</option>
-                  {#each data.users as user}<option value={user.id}>Профиль · {user.name}</option>{/each}
-                </select>
-              </label>
+            <div class="field-row" class:single-col={data.users.length === 0}>
+              {#if data.users.length > 0}
+                <label>Область
+                  <select bind:value={userId}>
+                    <option value="">Общие ресурсы (все)</option>
+                    {#each data.users as user}<option value={user.id}>Профиль · {user.name}</option>{/each}
+                  </select>
+                </label>
+              {/if}
               <label>Маршрут
                 <select bind:value={groupAction}>
-                  {#each Object.entries(actionNames) as [act, name]}<option value={act}>{name}</option>{/each}
+                  {#each routeOptions as rt}<option value={rt.id}>{rt.label}</option>{/each}
                 </select>
               </label>
             </div>
@@ -1354,21 +2965,32 @@
               <span class="label">Адреса и приложения ({groupEntries.length})</span>
               <div class="entry-add">
                 <select bind:value={newEntryKind}>
-                  {#each Object.entries(entryKindNames) as [k, lbl]}<option value={k}>{lbl}</option>{/each}
+                  {#each Object.entries(entrySelectNames) as [k, lbl]}<option value={k}>{lbl}</option>{/each}
                 </select>
                 <input
                   bind:value={newEntryPattern}
                   class="mono"
-                  placeholder={newEntryKind === 'ip_cidr' ? '1.2.3.0/24' : newEntryKind === 'process' ? 'app.exe' : newEntryKind === 'package' ? 'com.example.app' : 'example.com'}
+                  placeholder={newEntryKind === 'ip_cidr' ? '1.2.3.4 или 1.2.3.0/24' : newEntryKind === 'process' ? 'Имя процесса, напр. chrome.exe' : newEntryKind === 'package' ? 'Папка Android/data или obb, напр. com.openai.chatgpt' : 'chatgpt.com или *.chatgpt.com/*'}
                   onkeydown={e => { if (e.key === 'Enter') { e.preventDefault(); addGroupEntry() } }}
                 />
                 <button type="button" class="small" onclick={addGroupEntry}>+</button>
               </div>
+              <small class="muted">
+                {#if newEntryKind === 'site'}
+                  Можно вставить ссылку целиком или маску вида <code>*.chatgpt.com/*</code> (охватит сам домен и поддомены).
+                {:else if newEntryKind === 'process'}
+                  Имя исполняемого файла Windows (process name), например <code>chrome.exe</code> или <code>Discord.exe</code>.
+                {:else if newEntryKind === 'package'}
+                  Package ID в Android (как папка в <code>Android/data</code> или <code>obb</code>), например <code>com.openai.chatgpt</code>.
+                {:else}
+                  Одиночный IPv4/IPv6 адрес или подсеть CIDR.
+                {/if}
+              </small>
               {#if groupEntries.length}
                 <div class="entries-list">
                   {#each groupEntries as entry, i (entry.kind + ':' + entry.pattern)}
                     <div class="between entry-row">
-                      <span><span class="type-chip mono">{entryBadge(entry.kind)}</span> <code class="mono">{entry.pattern}</code></span>
+                      <span><span class="type-chip mono">{entryBadge(entry.kind)}</span> <code class="mono">{formatEntryDisplay(entry)}</code></span>
                       <button type="button" class="small ghost" aria-label="Удалить элемент" onclick={() => groupEntries = groupEntries.filter((_, idx) => idx !== i)}><X size={13} /></button>
                     </div>
                   {/each}
@@ -1377,20 +2999,31 @@
             </div>
             <button class="primary" disabled={busy}>Сохранить</button>
 
+          {:else if dialog === 'bulk-text'}
+            <small class="muted">
+              Группы задаются в квадратных скобках: <code>[ChatGPT | Прокси]</code> или <code>[Локальные | Напрямую]</code>. Строки под заголовком — адреса, маски <code>*.domain/*</code>, IP, <code>.exe</code> или <code>app:com.pkg</code>.
+            </small>
+            <textarea class="mono bulk-editor" rows="16" bind:value={bulkText} spellcheck="false"></textarea>
+            <div class="flex modal-actions">
+              <button type="button" class="ghost" onclick={() => modal?.close()}>Отмена</button>
+              <button class="primary" disabled={busy}>{busy ? 'Сохранение…' : 'Применить изменения'}</button>
+            </div>
+
           {:else}
-            <label>Область
-              <select bind:value={userId} disabled={Boolean(editingRule)}>
-                <option value="">GLOBAL</option>
-                {#each data.users as user}<option value={user.id}>PERSONAL · {user.name}</option>{/each}
-              </select>
-            </label>
+            {#if data.users.length > 0}
+              <label>Область
+                <select bind:value={userId} disabled={Boolean(editingRule)}>
+                  <option value="">Общие ресурсы (все)</option>
+                  {#each data.users as user}<option value={user.id}>Профиль · {user.name}</option>{/each}
+                </select>
+              </label>
+            {/if}
             <div class="field-row">
               <label>Тип
-                <select name="kind" bind:value={ruleKind} disabled={Boolean(editingRule)}>
-                  <option value="domain">Домен</option>
-                  <option value="suffix">Домен и поддомены</option>
-                  <option value="process">Приложение Windows</option>
-                  <option value="package">Приложение Android</option>
+                <select name="kind" bind:value={ruleSelectKind} disabled={Boolean(editingRule)}>
+                  <option value="site">Сайт / домен</option>
+                  <option value="process">Приложение Windows (.exe)</option>
+                  <option value="package">Приложение Android (ID пакета)</option>
                 </select>
                 {#if editingRule}<input type="hidden" name="kind" value={editingRule.kind} />{/if}
               </label>
@@ -1399,18 +3032,18 @@
                   name="pattern"
                   value={editingRule?.pattern ?? ''}
                   readonly={Boolean(editingRule)}
-                  placeholder={ruleKind === 'package' ? 'com.example.app' : ruleKind === 'process' ? 'Имя или путь .exe' : 'example.com'}
+                  placeholder={ruleSelectKind === 'package' ? 'com.openai.chatgpt (папка в Android/obb)' : ruleSelectKind === 'process' ? 'chrome.exe' : 'chatgpt.com или *.chatgpt.com/*'}
                   required
                 />
               </label>
             </div>
             <label>Маршрут
-              <select name="action" value={editingRule?.action ?? 'PROXY'}>
-                {#each Object.entries(actionNames) as [act, name]}<option value={act}>{name}</option>{/each}
+              <select name="action" value={editingRule?.action === 'LOCAL_DIRECT' ? 'LOCAL_DIRECT' : 'PROXY'}>
+                {#each routeOptions as rt}<option value={rt.id}>{rt.label}</option>{/each}
               </select>
             </label>
             <label class="check"><input name="enabled" type="checkbox" checked={editingRule?.enabled !== false} /> Правило включено</label>
-            {#if ruleKind === 'domain' || ruleKind === 'suffix'}
+            {#if ruleSelectKind === 'site'}
               <label class="check"><input name="locked" type="checkbox" checked={Boolean(editingRule?.locked)} /> Приоритет над локальными правилами</label>
             {/if}
             <button class="primary" disabled={busy}>Сохранить</button>
@@ -1422,8 +3055,9 @@
 {/if}
 
 <style>
+  .embedded-admin, .embedded-connect { width: 100%; }
   .login { min-height: 100vh; display: grid; place-items: center; padding: 24px; }
-  .login form { width: min(100%, 400px); gap: 18px; }
+  .login form, .login-box { width: min(100%, 400px); gap: 18px; }
   .shell { min-height: 100vh; display: grid; grid-template-columns: 230px minmax(0, 1fr); background: var(--hp-bg); }
   aside {
     padding: 16px 12px;
@@ -1459,10 +3093,11 @@
     background: #09090B;
   }
   .content { max-width: 1120px; margin: auto; padding: 22px clamp(16px, 3vw, 28px); gap: 16px; }
-  .metrics { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; }
+  .metrics { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; }
   .metric { display: grid; gap: 4px; padding: 16px; }
   .metric strong { font-size: 1.55rem; font-weight: 700; color: #FFFFFF; line-height: 1.15; }
   .metric small { color: #A1A1AA; font-size: .76rem; }
+  .overview-grid { display: grid; grid-template-columns: minmax(0, 1.15fr) minmax(0, 0.85fr); gap: 16px; align-items: start; }
 
   .hp-card.flush { padding: 0; overflow: hidden; }
   .card-bar { padding: 11px 16px; border-bottom: 1px solid rgba(255, 255, 255, 0.06); background: rgba(255, 255, 255, 0.02); }
@@ -1472,7 +3107,8 @@
   .list-divide > div:last-child { border-bottom: 0; }
   .pad { padding: 16px; }
 
-  .device-row { padding: 12px 16px; font-size: .8rem; }
+  .device-row { padding: 12px 16px; font-size: .8rem; flex-wrap: wrap; gap: 10px; }
+  .device-row .card-head, .shared-row .card-head, .res-trigger .card-head { min-width: 0; flex: 1; }
   .device-name { color: #FFFFFF; font-weight: 500; }
   .history-name { color: #D4D4D8; font-weight: 500; }
   .link-badge {
@@ -1489,11 +3125,11 @@
     color: #E4E4E7;
   }
 
-  .res-header { padding: 11px 16px; transition: background-color 0.15s; }
+  .res-header { padding: 11px 16px; transition: background-color 0.15s; gap: 10px; flex-wrap: wrap; }
   .res-header:hover { background: rgba(255, 255, 255, 0.02); }
   .res-trigger {
     flex: 1;
-    min-width: 0;
+    min-width: 200px;
     justify-content: flex-start;
     background: transparent;
     border-color: transparent;
@@ -1516,6 +3152,10 @@
   }
   .count-tag { font-size: .68rem; color: #71717A; }
   .scope-tag { font-size: .68rem; color: #A1A1AA; }
+  .route-text { font-size: .72rem; font-weight: 500; color: #A1A1AA; }
+  .route-text.proxy { color: #34D399; }
+  .route-text.direct { color: #93C5FD; }
+  .route-text.block { color: #FDA4AF; }
 
   .res-body {
     background: rgba(9, 9, 11, 0.72);
@@ -1523,6 +3163,7 @@
     padding: 12px 16px;
     gap: 10px;
   }
+  .res-controls { gap: 8px; flex-wrap: wrap; }
   .route-choice { min-height: 26px; padding: 3px 9px; font-size: .72rem; background: transparent; color: #A1A1AA; }
   .route-choice.selected { background: #F4F4F5; color: #09090B; border-color: #F4F4F5; font-weight: 600; }
 
@@ -1532,8 +3173,10 @@
     background: rgba(18, 18, 21, 0.72);
   }
   .toolbar-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
-  .entry-item { padding: 8px 12px; font-size: .78rem; gap: 10px; flex-wrap: nowrap; }
-  .entry-left { min-width: 0; flex: 1; flex-wrap: nowrap; }
+  .toolbar-actions { flex-wrap: wrap; }
+  .entry-item { padding: 8px 12px; font-size: .78rem; gap: 10px; flex-wrap: wrap; }
+  .entry-left { min-width: 160px; flex: 1; flex-wrap: nowrap; }
+  .entry-actions { flex-wrap: wrap; flex: none; }
   .type-chip {
     flex: none;
     font-size: .6rem;
@@ -1553,11 +3196,11 @@
     white-space: nowrap;
   }
   .entry-val.disabled { color: #71717A; text-decoration: line-through; }
-  .rule-row { padding: 11px 16px; gap: 12px; flex-wrap: nowrap; }
-  .rule-main { min-width: 0; flex: 1; display: grid; gap: 4px; }
+  .rule-row { padding: 11px 16px; gap: 12px; flex-wrap: wrap; }
+  .rule-main { min-width: 180px; flex: 1; display: grid; gap: 4px; }
   .rule-top { min-width: 0; flex-wrap: nowrap; }
-  .rule-meta { gap: 8px; }
-  .rule-actions { display: flex; align-items: center; gap: 8px; flex: none; }
+  .rule-meta { gap: 8px; flex-wrap: wrap; }
+  .rule-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
   .sys-details { padding: 0; overflow: hidden; }
   .sys-details summary {
     padding: 13px 16px;
@@ -1586,6 +3229,49 @@
   .inline-add { display: flex; gap: 6px; }
   .inline-add input { min-height: 32px; padding: 5px 10px; font-size: .75rem; border-radius: 8px; }
   .inline-add button { min-height: 32px; padding: 4px 11px; border-radius: 8px; }
+  .quick-res-bar {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) 115px 180px auto;
+    gap: 8px;
+    padding: 12px 16px;
+    border-bottom: 1px solid rgba(255, 255, 255, 0.06);
+    background: rgba(9, 9, 11, 0.45);
+  }
+  .quick-res-bar input, .quick-res-bar select {
+    min-height: 34px;
+    padding: 5px 10px;
+    font-size: .76rem;
+    border-radius: 8px;
+  }
+  .shared-alert {
+    padding: 12px 16px;
+    gap: 10px;
+    border-bottom: 1px solid rgba(245, 158, 11, 0.22);
+    background: rgba(245, 158, 11, 0.06);
+  }
+  .shared-list { display: grid; gap: 8px; }
+  .shared-row {
+    padding: 8px 10px;
+    border-radius: 10px;
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    background: rgba(18, 18, 21, 0.72);
+    gap: 10px;
+  }
+  .dup-tag {
+    font-size: .64rem;
+    padding: 1px 6px;
+    border-radius: 5px;
+    border: 1px solid rgba(245, 158, 11, 0.3);
+    background: rgba(245, 158, 11, 0.12);
+    color: #FCD34D;
+  }
+  .mini-select {
+    min-height: 26px;
+    padding: 2px 8px;
+    font-size: .72rem;
+    border-radius: 7px;
+    max-width: 135px;
+  }
 
   .proxy-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
   .proxy-card { padding: 16px; gap: 12px; }
@@ -1593,6 +3279,64 @@
 
   .search { width: min(100%, 220px); min-height: 32px; padding: 5px 10px; font-size: .8rem; }
   .two-cols { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .three-cols { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .net-card-body { gap: 12px; }
+  .net-summary {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 10px 14px;
+    padding: 10px 12px;
+    border-radius: 12px;
+    background: #09090B;
+    border: 1px solid rgba(255, 255, 255, 0.08);
+  }
+  .net-stat { display: grid; gap: 2px; min-width: 0; }
+  .net-stat strong { font-size: .78rem; color: #F4F4F5; font-weight: 500; }
+  .wrap-break { word-break: break-all; }
+  .net-fields { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+  .net-sub-fields { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+  .inline-path-row { display: flex; gap: 6px; align-items: center; }
+  .inline-path-row input { flex: 1; min-width: 0; }
+  .flat-row { padding-left: 0; padding-right: 0; border-top: 1px solid rgba(255, 255, 255, 0.06); }
+  .notice.warn {
+    padding: 9px 12px;
+    border-radius: 10px;
+    border: 1px solid rgba(245, 158, 11, 0.28);
+    background: rgba(245, 158, 11, 0.09);
+    color: #FCD34D;
+    font-size: .78rem;
+  }
+  .warn-text { color: #FCD34D; }
+  .net-guide {
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    border-radius: 12px;
+    background: #09090B;
+    padding: 10px 12px;
+  }
+  .net-guide summary {
+    cursor: pointer;
+    font-size: .78rem;
+    font-weight: 600;
+    color: #E4E4E7;
+  }
+  .net-guide-body { margin-top: 10px; gap: 10px; }
+  .ports-list { display: grid; gap: 6px; }
+  .port-item {
+    gap: 12px;
+    padding: 6px 8px;
+    border-radius: 8px;
+    background: rgba(255, 255, 255, 0.03);
+    font-size: .75rem;
+  }
+  .port-item .mono { color: #FFFFFF; font-weight: 600; white-space: nowrap; }
+  .guide-steps {
+    margin: 0;
+    padding-left: 18px;
+    display: grid;
+    gap: 5px;
+    font-size: .75rem;
+    line-height: 1.45;
+  }
   .perm-row { font-size: .82rem; color: #D4D4D8; padding: 4px 0; }
   .link-box {
     padding: 12px;
@@ -1605,19 +3349,40 @@
   }
   .modal-actions { justify-content: flex-end; }
   .entries-box { gap: 10px; border: 1px solid var(--hp-border); padding: 12px; border-radius: 12px; background: #09090B; }
-  .entry-add { display: grid; grid-template-columns: 150px minmax(0, 1fr) auto; gap: 6px; align-items: center; }
+  .entry-add { display: grid; grid-template-columns: 185px minmax(0, 1fr) auto; gap: 6px; align-items: center; }
   .entries-list { display: grid; gap: 6px; max-height: 160px; overflow: auto; }
   .entry-row { padding: 4px 0; border-bottom: 1px solid rgba(255, 255, 255, 0.06); }
   .entry-row:last-child { border-bottom: 0; }
   .update-outcome { white-space: normal; }
+  .field-row.single-col { grid-template-columns: 1fr; }
+  dialog { width: min(94vw, 560px); max-height: 90vh; overflow: auto; }
+  dialog.wide { width: min(94vw, 760px); }
+  .bulk-editor {
+    width: 100%;
+    min-height: 300px;
+    resize: vertical;
+    font-size: .78rem;
+    line-height: 1.45;
+  }
 
+  @media (max-width: 960px) {
+    .quick-res-bar { grid-template-columns: 1fr 1fr; }
+    .quick-res-bar input { grid-column: 1 / -1; }
+    .metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  }
+  @media (max-width: 900px) {
+    .overview-grid { grid-template-columns: 1fr; }
+  }
   @media (max-width: 800px) {
     .shell { display: block; }
     aside { gap: 10px; padding: 12px; border-right: 0; border-bottom: 1px solid var(--hp-border); }
     nav { display: flex; flex-wrap: wrap; }
     nav button, .exit { width: auto; min-height: 34px; }
-    .metrics { grid-template-columns: repeat(3, minmax(0, 1fr)); }
     .proxy-grid { grid-template-columns: 1fr; }
+  }
+  @media (max-width: 600px) {
+    .quick-res-bar { grid-template-columns: 1fr; }
+    .net-summary, .net-fields, .net-sub-fields { grid-template-columns: 1fr; }
   }
   @media (max-width: 560px) {
     .metrics { grid-template-columns: 1fr; }

@@ -3,6 +3,8 @@ package main
 import (
 	"context"
 	"crypto/sha256"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -114,6 +116,9 @@ func (i installation) apply(manifest, signature, key, local, channel string) err
 }
 
 func (i installation) install(pkg artifact, local string, previous health) error {
+	if err := os.MkdirAll(i.stateDir, 0700); err != nil {
+		return err
+	}
 	dir, err := os.MkdirTemp(i.stateDir, "release-")
 	if err != nil {
 		return err
@@ -372,6 +377,11 @@ func writeRecord(path string, record updateRecord) error {
 // The HTTP authority supplies the TLS name. The actual TCP connection always
 // uses the local listener in the service configuration.
 func localProbe(config string) (func(context.Context, int) (health, error), error) {
+	probe, _, err := localProbeAndDiscover(config)
+	return probe, err
+}
+
+func localProbeAndDiscover(config string) (func(context.Context, int) (health, error), func(context.Context) (int, error), error) {
 	type listenerConfig struct {
 		Listen      string `json:"listen"`
 		PublicURL   string `json:"publicUrl"`
@@ -381,15 +391,15 @@ func localProbe(config string) (func(context.Context, int) (health, error), erro
 	var cfg listenerConfig
 	data, err := read(config, 64<<10)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if err := json.Unmarshal(data, &cfg); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	host, port, err := net.SplitHostPort(cfg.Listen)
 	portNumber, parseErr := strconv.Atoi(port)
 	if err != nil || parseErr != nil || portNumber < 1 || portNumber > 65535 {
-		return nil, errors.New("invalid configured listener address")
+		return nil, nil, errors.New("invalid configured listener address")
 	}
 	switch host {
 	case "", "0.0.0.0":
@@ -399,30 +409,56 @@ func localProbe(config string) (func(context.Context, int) (health, error), erro
 	}
 	ip := net.ParseIP(host)
 	if ip == nil || !localIP(ip) {
-		return nil, errors.New("health check requires a numeric local listen address")
+		return nil, nil, errors.New("health check requires a numeric local listen address")
 	}
 	authority, err := url.Parse(cfg.PublicURL)
 	if err != nil || authority.Hostname() == "" || authority.User != nil {
-		return nil, errors.New("invalid configured HTTPS authority")
+		return nil, nil, errors.New("invalid configured HTTPS authority")
 	}
 	scheme := "https"
 	if cfg.CertFile == "" {
 		if !cfg.LoopbackDev || !ip.IsLoopback() {
-			return nil, errors.New("health check requires TLS outside loopback development")
+			return nil, nil, errors.New("health check requires TLS outside loopback development")
 		}
 		scheme = "http"
 	}
 	endpoint := (&url.URL{Scheme: scheme, Host: authority.Host, Path: "/healthz"}).String()
 	address := net.JoinHostPort(host, port)
+	var tlsCfg *tls.Config
+	if scheme == "https" && strings.TrimSpace(cfg.CertFile) != "" {
+		certPath := cfg.CertFile
+		if !filepath.IsAbs(certPath) {
+			certPath = filepath.Join(filepath.Dir(config), certPath)
+		}
+		pemBytes, err := os.ReadFile(certPath)
+		if err != nil {
+			return nil, nil, fmt.Errorf("read server TLS certificate: %w", err)
+		}
+		pool, err := x509.SystemCertPool()
+		if err != nil || pool == nil {
+			pool = x509.NewCertPool()
+		}
+		if !pool.AppendCertsFromPEM(pemBytes) {
+			return nil, nil, errors.New("invalid server TLS certificate PEM")
+		}
+		tlsCfg = &tls.Config{
+			RootCAs:    pool,
+			ServerName: authority.Hostname(),
+		}
+	}
 	dialer := &net.Dialer{Timeout: time.Second}
 	client := &http.Client{
 		Timeout: 2 * time.Second,
-		Transport: &http.Transport{DisableKeepAlives: true, DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
-			return dialer.DialContext(ctx, "tcp", address)
-		}},
+		Transport: &http.Transport{
+			DisableKeepAlives: true,
+			TLSClientConfig:   tlsCfg,
+			DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+				return dialer.DialContext(ctx, "tcp", address)
+			},
+		},
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}
-	return func(ctx context.Context, pid int) (health, error) {
+	fetch := func(ctx context.Context) (health, error) {
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 		if err != nil {
 			return health{}, err
@@ -433,12 +469,29 @@ func localProbe(config string) (func(context.Context, int) (health, error), erro
 		}
 		defer res.Body.Close()
 		var status health
-		if res.StatusCode != 200 || json.NewDecoder(io.LimitReader(res.Body, 4096)).Decode(&status) != nil ||
-			!status.Ready || status.PID != pid {
+		if res.StatusCode != 200 || json.NewDecoder(io.LimitReader(res.Body, 4096)).Decode(&status) != nil || !status.Ready {
 			return health{}, errors.New("health response does not identify the ready service process")
 		}
 		return status, nil
-	}, nil
+	}
+	probe := func(ctx context.Context, pid int) (health, error) {
+		status, err := fetch(ctx)
+		if err != nil {
+			return health{}, err
+		}
+		if status.PID <= 0 || status.PID != pid {
+			return health{}, errors.New("health response does not identify the ready service process")
+		}
+		return status, nil
+	}
+	discover := func(ctx context.Context) (int, error) {
+		status, err := fetch(ctx)
+		if err != nil || status.PID <= 0 {
+			return 0, errors.New("running server PID unavailable")
+		}
+		return status.PID, nil
+	}
+	return probe, discover, nil
 }
 
 func localIP(ip net.IP) bool {

@@ -13,7 +13,6 @@ $PSNativeCommandUseErrorActionPreference = $true
 $project = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 
 Push-Location $project
-$prevTauriKey = [Environment]::GetEnvironmentVariable('TAURI_SIGNING_PRIVATE_KEY', 'Process')
 $prevAndroidPwd = [Environment]::GetEnvironmentVariable('HOMEPROXY_ANDROID_KEY_PASSWORD', 'Process')
 try {
     if (!$Version) {
@@ -28,8 +27,6 @@ try {
     }
 
     $keysRoot = if ([IO.Path]::IsPathRooted($KeysDir)) { $KeysDir } else { Join-Path $project $KeysDir }
-    $winKey = Join-Path $keysRoot 'windows-signing.key'
-    $winPub = Join-Path $keysRoot 'windows-signing.pub'
     $relPriv = Join-Path $keysRoot 'release-private.pem'
     $relPub = Join-Path $keysRoot 'release-public.pem'
     $browserPriv = Join-Path $keysRoot 'browser-private.pem'
@@ -37,7 +34,7 @@ try {
     $androidPwdFile = Join-Path $keysRoot 'android-password.txt'
 
     $missing = @()
-    foreach ($file in @($winKey, $winPub, $relPriv, $relPub, $browserPriv, $androidStore)) {
+    foreach ($file in @($relPriv, $relPub, $browserPriv, $androidStore)) {
         if (!(Test-Path -LiteralPath $file -PathType Leaf)) {
             $missing += $file
         }
@@ -80,12 +77,11 @@ try {
     $publishDir = Join-Path $stageRoot 'publish'
 
     $feed = "https://github.com/$Repository/releases/latest/download"
-    $env:TAURI_SIGNING_PRIVATE_KEY = (Get-Content -LiteralPath $winKey -Raw).Trim()
     $env:HOMEPROXY_ANDROID_KEY_PASSWORD = $androidPassword.Trim()
 
-    Write-Host "[1/4] Building signed Windows artifacts ($Version)..."
-    & (Join-Path $PSScriptRoot 'Build.ps1') -Installer -Version $Version -WindowsDirectory $winDir `
-        -WindowsUpdateEndpoint "$feed/windows-{channel}.json" -WindowsUpdatePublicKey $winPub
+    Write-Host "[1/4] Building signed portable Windows artifacts ($Version)..."
+    & (Join-Path $PSScriptRoot 'Build.ps1') -Version $Version -WindowsDirectory $winDir `
+        -WindowsUpdateEndpoint $feed -ReleasePublicKey $relPub
     Copy-Item dist/homeproxy-server.exe, dist/homeproxy-verify-release.exe -Destination $winDir
     Copy-Item dist/admin -Destination $winDir -Recurse
 
@@ -117,7 +113,6 @@ try {
     }
     Write-Host "Published release $tag from local build."
 } finally {
-    [Environment]::SetEnvironmentVariable('TAURI_SIGNING_PRIVATE_KEY', $prevTauriKey, 'Process')
     [Environment]::SetEnvironmentVariable('HOMEPROXY_ANDROID_KEY_PASSWORD', $prevAndroidPwd, 'Process')
     Pop-Location
 }

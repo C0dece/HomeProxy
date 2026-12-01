@@ -49,6 +49,7 @@ pub(crate) fn configure(
         .position(|rule| rule["action"] == "sniff")
         .ok_or("Отсутствует правило распознавания домена")?;
     rules.insert(sniff + 1, management);
+    let mut bypass_index = sniff + 2;
     if strict {
         let addresses =
             DOH_ADDRESSES.map(|ip| format!("{ip}/{}", if ip.contains(':') { 128 } else { 32 }));
@@ -58,6 +59,21 @@ pub(crate) fn configure(
                 "inbound": "windows-tun", "process_path_regex": [agent_pattern],
                 "ip_cidr": addresses, "port": 443, "network": "tcp",
                 "action": "route", "outbound": "local-direct"
+            }),
+        );
+        bypass_index = sniff + 3;
+    }
+    if let Some(exe_dir) = agent_executable.parent() {
+        let server_pattern =
+            process_pattern(&exe_dir.join("homeproxy-server.exe").to_string_lossy());
+        let core_pattern = process_pattern(&exe_dir.join("sing-box.exe").to_string_lossy());
+        rules.insert(
+            bypass_index,
+            json!({
+                "inbound": "windows-tun",
+                "process_path_regex": [server_pattern, core_pattern],
+                "action": "route",
+                "outbound": "local-direct"
             }),
         );
     }
@@ -212,6 +228,20 @@ mod tests {
         assert_eq!(control["domain"], json!(["control.example.test"]));
         assert_eq!(control["port"], 8443);
         assert!(control["process_path_regex"][0].as_str().is_some());
+        let server_bypass = &config["route"]["rules"][4];
+        assert_eq!(server_bypass["inbound"], "windows-tun");
+        assert_eq!(server_bypass["action"], "route");
+        assert_eq!(server_bypass["outbound"], "local-direct");
+        let bypass_regexes = server_bypass["process_path_regex"].as_array().unwrap();
+        assert_eq!(bypass_regexes.len(), 2);
+        assert!(bypass_regexes[0]
+            .as_str()
+            .unwrap()
+            .contains("homeproxy-server\\.exe"));
+        assert!(bypass_regexes[1]
+            .as_str()
+            .unwrap()
+            .contains("sing-box\\.exe"));
         let first = with_fresh_interface(&config).unwrap();
         let second = with_fresh_interface(&config).unwrap();
         let first_name = first["inbounds"][1]["interface_name"].as_str().unwrap();

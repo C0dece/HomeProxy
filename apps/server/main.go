@@ -45,8 +45,10 @@ const schemaVersion = 5
 var releaseVersion = "0.1.2"
 
 type settings struct {
-	ManageAutomaticUpdates bool         `json:"manageAutomaticUpdates"`
-	DestinationDNS         *dnsResolver `json:"destinationDns"`
+	ManageAutomaticUpdates bool                `json:"manageAutomaticUpdates"`
+	DestinationDNS         *dnsResolver        `json:"destinationDns"`
+	Network                *networkSettings    `json:"network,omitempty"`
+	AutoBackup             *autoBackupSettings `json:"autoBackup,omitempty"`
 
 	Listen         string  `json:"listen"`
 	PublicListen   string  `json:"publicListen"`
@@ -77,12 +79,16 @@ type dnsResolver struct {
 
 type server struct {
 	cfg       settings
+	cfgMu     sync.RWMutex
+	cfgPath   string
 	db        *sql.DB
 	secrets   cipher.AEAD
 	adminHash [32]byte
 	key       *ecdh.PrivateKey
 	shortID   string
 	core      engine
+	netMgr    *networkManager
+	backupMgr *autoBackupManager
 	write     sync.Mutex
 }
 
@@ -301,6 +307,8 @@ func start(cfg settings, adminToken string) (*server, error) {
 		return nil, err
 	}
 	s := &server{cfg: cfg, db: db, secrets: box, key: private, shortID: hex.EncodeToString(raw[:8]), adminHash: sha256.Sum256([]byte(adminToken))}
+	s.netMgr = newNetworkManager(s)
+	s.backupMgr = newAutoBackupManager(s)
 	s.core = engine{binary: cfg.SingBox}
 	s.core.control, err = loopbackAddress()
 	if err != nil {
@@ -383,6 +391,7 @@ func (s *server) adminRoutes(r *http.ServeMux) {
 	r.HandleFunc("PUT /api/v1/admin/routes", s.admin(s.routes))
 	r.HandleFunc("POST /api/v1/admin/invites", s.admin(s.invite))
 	r.HandleFunc("POST /api/v1/admin/devices/{id}/sub-link", s.admin(s.ensureDeviceSubLink))
+	r.HandleFunc("PUT /api/v1/admin/devices/{id}", s.admin(s.updateDevice))
 	r.HandleFunc("PUT /api/v1/admin/devices/{id}/access", s.admin(s.deviceAccess))
 	r.HandleFunc("DELETE /api/v1/admin/devices/history", s.admin(s.clearDeviceHistory))
 	r.HandleFunc("DELETE /api/v1/admin/devices/{id}", s.admin(s.revoke))
@@ -392,6 +401,14 @@ func (s *server) adminRoutes(r *http.ServeMux) {
 	r.HandleFunc("DELETE /api/v1/admin/groups/{id}", s.admin(s.deleteGroup))
 	r.HandleFunc("POST /api/v1/admin/probes/{id}", s.admin(s.probe))
 	r.HandleFunc("POST /api/v1/admin/backups", s.admin(s.backup))
+	r.HandleFunc("POST /api/v1/admin/backup-bundle", s.admin(s.backupBundleHandler))
+	r.HandleFunc("GET /api/v1/admin/backup-bundle/download", s.admin(s.downloadBackupBundle))
+	r.HandleFunc("GET /api/v1/admin/auto-backup", s.admin(s.getAutoBackup))
+	r.HandleFunc("PUT /api/v1/admin/auto-backup", s.admin(s.putAutoBackup))
+	r.HandleFunc("POST /api/v1/admin/auto-backup/run", s.admin(s.runAutoBackupHandler))
+	r.HandleFunc("GET /api/v1/admin/network", s.admin(s.getNetwork))
+	r.HandleFunc("PUT /api/v1/admin/network", s.admin(s.putNetwork))
+	r.HandleFunc("POST /api/v1/admin/network/diagnose", s.admin(s.diagnoseNetworkHandler))
 	if s.cfg.AdminDir == nil {
 		if bundledAdmin != nil {
 			r.Handle("GET /", http.FileServerFS(bundledAdmin))
@@ -489,14 +506,24 @@ func run(ctx context.Context) error {
 	config := flag.String("config", "server.json", "server settings file")
 	gen := flag.Bool("generate-token", false, "print an administrative token and exit")
 	restore := flag.String("restore", "", "restore a local SQLite backup with the service stopped")
+	restoreBundle := flag.String("restore-bundle", "", "restore a portable .hpbackup bundle with the service stopped")
 	backup := flag.String("backup", "", "write a new SQLite backup with the service stopped")
 	flag.Parse()
-	if *restore != "" && *backup != "" {
-		return errors.New("choose backup or restore")
+	if (*restore != "" && *backup != "") || (*restoreBundle != "" && (*restore != "" || *backup != "")) {
+		return errors.New("choose restore, restore-bundle, or backup")
 	}
 	if *gen {
 		fmt.Println(randomToken())
 		return nil
+	}
+	if *config == "server.json" && *restore == "" && *restoreBundle == "" && *backup == "" {
+		if _, cwdErr := os.Stat("server.json"); errors.Is(cwdErr, os.ErrNotExist) {
+			if exe, exeErr := os.Executable(); exeErr == nil {
+				if _, _, err := ensurePortableConfig(filepath.Dir(exe)); err != nil {
+					return err
+				}
+			}
+		}
 	}
 	path, err := resolveConfigPath(*config)
 	if err != nil {
@@ -524,8 +551,23 @@ func run(ctx context.Context) error {
 	if *restore != "" {
 		return restoreStore(cfg, *restore)
 	}
+	if *restoreBundle != "" {
+		return restorePortableBundle(path, cfg, *restoreBundle)
+	}
 	if *backup != "" {
 		return backupStore(cfg.Database, *backup)
+	}
+	if !cfg.LoopbackDev && cfg.CertFile != "" && cfg.TLSKeyFile != "" {
+		var extras []string
+		if u, err := url.Parse(cfg.PublicURL); err == nil && u.Hostname() != "" {
+			extras = append(extras, u.Hostname())
+		}
+		if cfg.TunnelHost != "" {
+			extras = append(extras, cfg.TunnelHost)
+		}
+		if err := ensurePortableTLSSAN(cfg.CertFile, cfg.TLSKeyFile, extras); err != nil {
+			log.Printf("portable TLS SAN check: %v", err)
+		}
 	}
 	admin := os.Getenv("HOMEPROXY_ADMIN_TOKEN")
 	if cfg.AdminTokenFile != "" {
@@ -539,13 +581,28 @@ func run(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	s.cfgPath = path
 	defer s.db.Close()
+	defer func() {
+		if err := checkpoint(s.db); err != nil {
+			log.Printf("wal checkpoint on shutdown: %v", err)
+		}
+	}()
 	defer func() {
 		s.write.Lock()
 		defer s.write.Unlock()
 		s.core.stop()
 	}()
-	return s.serveAPI(ctx)
+	runCtx, runCancel := context.WithCancel(ctx)
+	defer runCancel()
+	watchShutdownEvent(runCtx, runCancel)
+	if !cfg.LoopbackDev {
+		s.netMgr.start(runCtx)
+		defer s.netMgr.stop()
+		s.backupMgr.start(runCtx)
+		defer s.backupMgr.stop()
+	}
+	return s.serveAPI(runCtx)
 }
 
 func main() {

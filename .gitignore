@@ -11,6 +11,7 @@ node_modules/
 target/
 apps/client/src-tauri/gen/
 apps/client/src-tauri/binaries/
+apps/admin/src-tauri/gen/
 *.sqlite*
 *.pem
 *.pfx

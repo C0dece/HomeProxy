@@ -1438,7 +1438,7 @@
               </div>
             {/if}
 
-            <div class="resources-grid" class:desktop-two-col={!android}>
+            <div class="resources-grid">
             <!-- Локальные ресурсы -->
             <section class="hp-card flush">
               <div class="card-bar between">
@@ -2437,8 +2437,7 @@
   .home-row-title { font-size: .84rem; font-weight: 500; color: #F4F4F5; }
   .mini-res-row { padding: 10px 16px; font-size: .8rem; }
   .compact-empty { gap: 10px; }
-  .resources-grid { display: grid; gap: 16px; align-content: start; }
-  .resources-grid.desktop-two-col { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .resources-grid { display: grid; grid-template-columns: minmax(0, 1fr); gap: 16px; align-content: start; }
   .settings-grid {
     display: grid;
     grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -2702,7 +2701,7 @@
   .toast-dot.warn { background: #FBBF24; }
 
   @media (max-width: 960px) {
-    .resources-grid.desktop-two-col, .settings-grid { grid-template-columns: 1fr; }
+    .settings-grid { grid-template-columns: 1fr; }
   }
   @media (max-width: 800px) {
     .shell-frame.desktop-shell { display: flex; flex-direction: column; }

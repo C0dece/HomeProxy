@@ -20,15 +20,9 @@ use tauri::async_runtime::Mutex as AsyncMutex;
 use url::Url;
 use windows_sys::Win32::{
     Foundation::{CloseHandle, WAIT_OBJECT_0},
-    System::{
-        Registry::{
-            RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY_LOCAL_MACHINE, KEY_READ,
-            REG_EXPAND_SZ, REG_SZ,
-        },
-        Threading::{
-            OpenEventW, OpenProcess, SetEvent, WaitForSingleObject, EVENT_MODIFY_STATE,
-            PROCESS_SYNCHRONIZE,
-        },
+    System::Threading::{
+        OpenEventW, OpenProcess, SetEvent, WaitForSingleObject, EVENT_MODIFY_STATE,
+        PROCESS_SYNCHRONIZE,
     },
 };
 
@@ -70,119 +64,16 @@ fn wide(value: &str) -> Vec<u16> {
     OsStr::new(value).encode_wide().chain(Some(0)).collect()
 }
 
-fn split_windows_args(input: &str) -> Vec<String> {
-    let mut args = Vec::new();
-    let mut current = String::new();
-    let mut in_quotes = false;
-    let mut has_token = false;
-    for ch in input.chars() {
-        match ch {
-            '"' => {
-                in_quotes = !in_quotes;
-                has_token = true;
-            }
-            c if c.is_whitespace() && !in_quotes => {
-                if has_token {
-                    args.push(std::mem::take(&mut current));
-                    has_token = false;
-                }
-            }
-            c => {
-                current.push(c);
-                has_token = true;
-            }
-        }
+pub fn resolve_server_dir() -> Result<PathBuf, String> {
+    let exe = windows_autostart::exe_dir()?;
+    if exe.join("server.json").is_file() || exe.join("data").join("homeproxy.sqlite").is_file() {
+        return Ok(exe);
     }
-    if has_token {
-        args.push(current);
+    let system_dir = PathBuf::from(r"C:\HomeProxy");
+    if system_dir.join("server.json").is_file() {
+        return Ok(system_dir);
     }
-    args
-}
-
-fn parse_service_dir(image_path: &str) -> Option<PathBuf> {
-    let args = split_windows_args(image_path.trim());
-    if args.is_empty() {
-        return None;
-    }
-    for pair in args.windows(2) {
-        let flag = pair[0].to_ascii_lowercase();
-        if flag == "-config" || flag == "--config" {
-            if let Some(parent) = Path::new(&pair[1]).parent() {
-                if !parent.as_os_str().is_empty() {
-                    return Some(parent.to_path_buf());
-                }
-            }
-        }
-    }
-    Path::new(&args[0])
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .map(Path::to_path_buf)
-}
-
-pub fn detect_windows_service_dir() -> Option<PathBuf> {
-    let key_path = wide("SYSTEM\\CurrentControlSet\\Services\\HomeProxyServer");
-    let value_name = wide("ImagePath");
-    let mut hkey = std::ptr::null_mut();
-    let opened = unsafe {
-        RegOpenKeyExW(
-            HKEY_LOCAL_MACHINE,
-            key_path.as_ptr(),
-            0,
-            KEY_READ,
-            &mut hkey,
-        )
-    };
-    if opened != 0 {
-        return None;
-    }
-    let mut kind = 0u32;
-    let mut size = 0u32;
-    let status = unsafe {
-        RegQueryValueExW(
-            hkey,
-            value_name.as_ptr(),
-            std::ptr::null_mut(),
-            &mut kind,
-            std::ptr::null_mut(),
-            &mut size,
-        )
-    };
-    let result = if status == 0 && (kind == REG_SZ || kind == REG_EXPAND_SZ) && size >= 2 {
-        let mut buf = vec![0u16; (size as usize).div_ceil(2)];
-        let status2 = unsafe {
-            RegQueryValueExW(
-                hkey,
-                value_name.as_ptr(),
-                std::ptr::null_mut(),
-                &mut kind,
-                buf.as_mut_ptr().cast(),
-                &mut size,
-            )
-        };
-        if status2 == 0 {
-            let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
-            let raw = String::from_utf16_lossy(&buf[..len]);
-            parse_service_dir(&raw).filter(|d| d.join("server.json").is_file())
-        } else {
-            None
-        }
-    } else {
-        None
-    };
-    unsafe { RegCloseKey(hkey) };
-    result
-}
-
-pub fn resolve_server_dir() -> Result<(PathBuf, bool), String> {
-    if let Some(svc_dir) = detect_windows_service_dir() {
-        return Ok((svc_dir, true));
-    }
-    Ok((windows_autostart::exe_dir()?, false))
-}
-
-fn is_windows_service_dir(dir: &Path) -> bool {
-    detect_windows_service_dir().is_some_and(|svc| svc == dir)
+    Ok(exe)
 }
 
 fn resolve_path(base: &Path, raw: &str) -> PathBuf {
@@ -336,12 +227,6 @@ pub async fn start_and_wait_server(dir: &Path) -> Result<String, String> {
             return Ok(read_admin_token(&info));
         }
     }
-    if is_windows_service_dir(dir) {
-        return Err(
-            "Служба Windows HomeProxyServer остановлена. Запустите её в «Службах» или нажмите «Перезапустить»."
-                .into(),
-        );
-    }
 
     let mut child = spawn_server_process(dir)?;
     let deadline = Instant::now() + Duration::from_secs(18);
@@ -384,9 +269,6 @@ fn signal_server_shutdown(pid: u32) {
 }
 
 pub async fn shutdown_running_server(dir: &Path) {
-    if is_windows_service_dir(dir) {
-        return;
-    }
     let _guard = server_op_lock().lock().await;
     if let Ok((_, body)) = check_health(dir, Duration::from_millis(800)).await {
         if let Some(pid) = body["pid"].as_u64().and_then(|v| u32::try_from(v).ok()) {
@@ -399,11 +281,10 @@ pub async fn shutdown_running_server(dir: &Path) {
 
 pub fn start_watchdog() {
     tauri::async_runtime::spawn(async move {
-        let Ok((dir, is_service)) = resolve_server_dir() else {
+        let Ok(dir) = resolve_server_dir() else {
             return;
         };
-        if !is_service
-            && windows_autostart::effective_app_mode().as_deref() == Some("server")
+        if windows_autostart::effective_app_mode().as_deref() == Some("server")
             && windows_autostart::server_binary_available()
         {
             let _ = start_and_wait_server(&dir).await;
@@ -416,8 +297,7 @@ pub fn start_watchdog() {
             if SHUTTING_DOWN.load(Ordering::Relaxed) {
                 break;
             }
-            if is_service
-                || windows_autostart::effective_app_mode().as_deref() != Some("server")
+            if windows_autostart::effective_app_mode().as_deref() != Some("server")
                 || !windows_autostart::server_binary_available()
             {
                 failures = 0;
@@ -465,7 +345,7 @@ fn is_loopback_server_url(raw: &str, expected_port: u16) -> bool {
 }
 
 pub async fn link_local_agent_inner(force: bool) -> Result<Value, String> {
-    let (dir, _) = resolve_server_dir()?;
+    let dir = resolve_server_dir()?;
     let admin_token = start_and_wait_server(&dir).await?;
     let (local_base, local_port) = local_client_base_url(&dir)?;
 
@@ -581,14 +461,14 @@ pub async fn link_local_agent_inner(force: bool) -> Result<Value, String> {
 
 #[tauri::command]
 pub async fn ensure_server_started() -> Result<Value, String> {
-    let (dir, _) = resolve_server_dir()?;
+    let dir = resolve_server_dir()?;
     let token = start_and_wait_server(&dir).await?;
     Ok(json!({ "started": true, "token": token }))
 }
 
 #[tauri::command]
 pub async fn server_health() -> Result<Value, String> {
-    let (dir, _) = resolve_server_dir()?;
+    let dir = resolve_server_dir()?;
     let (status, body) = check_health(&dir, Duration::from_secs(2)).await?;
     Ok(json!({
         "ok": status == 200,
@@ -604,7 +484,7 @@ pub async fn server_api(
     method: String,
     body: Option<Value>,
 ) -> Result<Value, String> {
-    let (dir, _) = resolve_server_dir()?;
+    let dir = resolve_server_dir()?;
     let info = build_endpoint_info(&dir)?;
     let client = build_client(&info, Duration::from_secs(25))?;
 
@@ -633,7 +513,7 @@ pub async fn server_api(
 #[tauri::command]
 pub async fn server_gui_settings_get() -> Result<Value, String> {
     tauri::async_runtime::spawn_blocking(|| {
-        let (dir, _) = resolve_server_dir()?;
+        let dir = resolve_server_dir()?;
         let stored = windows_autostart::load_settings();
         Ok(json!({
             "autostart": windows_autostart::is_autostart_enabled(),
@@ -649,7 +529,7 @@ pub async fn server_gui_settings_get() -> Result<Value, String> {
 #[tauri::command]
 pub async fn server_gui_settings_set(data: Value) -> Result<Value, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        let (dir, _) = resolve_server_dir()?;
+        let dir = resolve_server_dir()?;
         if let Some(autostart) = data["autostart"].as_bool() {
             windows_autostart::set_autostart(autostart)?;
         }
@@ -674,43 +554,7 @@ pub async fn server_gui_settings_set(data: Value) -> Result<Value, String> {
 
 #[tauri::command]
 pub async fn server_restart() -> Result<Value, String> {
-    let (dir, is_service) = resolve_server_dir()?;
-    if is_service {
-        let status = tauri::async_runtime::spawn_blocking(|| {
-            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-            Command::new("powershell.exe")
-                .args([
-                    "-NoProfile",
-                    "-NonInteractive",
-                    "-WindowStyle",
-                    "Hidden",
-                    "-Command",
-                    "Start-Process -FilePath 'powershell.exe' -ArgumentList @('-NoProfile','-NonInteractive','-WindowStyle','Hidden','-Command','Restart-Service HomeProxyServer -Force') -Verb RunAs -Wait",
-                ])
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .creation_flags(CREATE_NO_WINDOW)
-                .status()
-                .map_err(|err| format!("Не удалось запросить перезапуск службы: {err}"))
-        })
-        .await
-        .map_err(|_| "Перезапуск службы прерван".to_string())??;
-        if !status.success() {
-            return Err("Не удалось перезапустить службу HomeProxyServer".into());
-        }
-        let deadline = Instant::now() + Duration::from_secs(18);
-        while Instant::now() < deadline {
-            if let Ok((200, _)) = check_health(&dir, Duration::from_millis(800)).await {
-                let info = build_endpoint_info(&dir)?;
-                return Ok(json!({ "restarted": true, "token": read_admin_token(&info) }));
-            }
-            tauri::async_runtime::spawn_blocking(|| std::thread::sleep(Duration::from_millis(250)))
-                .await
-                .ok();
-        }
-        return Err("Служба HomeProxyServer перезапущена, но API не ответил".into());
-    }
+    let dir = resolve_server_dir()?;
     shutdown_running_server(&dir).await;
     let token = start_and_wait_server(&dir).await?;
     Ok(json!({ "restarted": true, "token": token }))
@@ -718,17 +562,14 @@ pub async fn server_restart() -> Result<Value, String> {
 
 #[tauri::command]
 pub async fn server_stop() -> Result<(), String> {
-    let (dir, is_service) = resolve_server_dir()?;
-    if is_service {
-        return Err("Системную службу HomeProxyServer можно остановить в оснастке «Службы» Windows".into());
-    }
+    let dir = resolve_server_dir()?;
     shutdown_running_server(&dir).await;
     Ok(())
 }
 
 #[tauri::command]
 pub async fn open_server_folder() -> Result<(), String> {
-    let (dir, _) = resolve_server_dir()?;
+    let dir = resolve_server_dir()?;
     Command::new("explorer.exe")
         .arg(&dir)
         .spawn()
@@ -855,7 +696,7 @@ pub async fn save_backup_file(default_name: String) -> Result<Option<String>, St
 
 #[tauri::command]
 pub async fn export_server_bundle(dest_path: String) -> Result<Value, String> {
-    let (dir, _) = resolve_server_dir()?;
+    let dir = resolve_server_dir()?;
     let info = build_endpoint_info(&dir)?;
     let token = read_admin_token(&info);
     let res = server_api(
@@ -875,7 +716,7 @@ pub async fn export_server_bundle(dest_path: String) -> Result<Value, String> {
 
 #[tauri::command]
 pub async fn restore_server_bundle(bundle_path: String) -> Result<Value, String> {
-    let (dir, is_service) = resolve_server_dir()?;
+    let dir = resolve_server_dir()?;
     let server_exe = dir.join("homeproxy-server.exe");
     if !server_exe.is_file() {
         return Err("homeproxy-server.exe не найден".into());
@@ -883,65 +724,6 @@ pub async fn restore_server_bundle(bundle_path: String) -> Result<Value, String>
     let clean_bundle = bundle_path.trim().to_string();
     if clean_bundle.is_empty() || !Path::new(&clean_bundle).is_file() {
         return Err("Указанный файл резервной копии не найден".into());
-    }
-
-    if is_service {
-        let dir_clone = dir.clone();
-        let exe_clone = server_exe.clone();
-        let bundle_clone = clean_bundle.clone();
-        let status = tauri::async_runtime::spawn_blocking(move || {
-            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-            let script = "$ErrorActionPreference='Stop'; Stop-Service -Name 'HomeProxyServer' -Force; for($i=0;$i -lt 30;$i++){ if(-not (Get-Process -Name 'homeproxy-server' -EA SilentlyContinue)){break}; Start-Sleep -Milliseconds 300 }; try { & $env:HP_EXE -config 'server.json' --restore-bundle $env:HP_BUNDLE; if($LASTEXITCODE -ne 0){ throw 'restore failed' } } finally { Start-Service -Name 'HomeProxyServer' }";
-            Command::new("powershell.exe")
-                .args([
-                    "-NoProfile",
-                    "-NonInteractive",
-                    "-WindowStyle",
-                    "Hidden",
-                    "-Command",
-                    "Start-Process -FilePath 'powershell.exe' -ArgumentList @('-NoProfile','-NonInteractive','-WindowStyle','Hidden','-Command',$env:HP_RESTORE_SCRIPT) -Verb RunAs -Wait",
-                ])
-                .current_dir(&dir_clone)
-                .env("HP_RESTORE_SCRIPT", script)
-                .env("HP_EXE", &exe_clone)
-                .env("HP_BUNDLE", &bundle_clone)
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .creation_flags(CREATE_NO_WINDOW)
-                .status()
-                .map_err(|err| format!("Не удалось запустить восстановление службы: {err}"))
-        })
-        .await
-        .map_err(|_| "Восстановление прервано".to_string())??;
-        if !status.success() {
-            return Err("Не удалось восстановить бэкап для службы HomeProxyServer".into());
-        }
-        let deadline = Instant::now() + Duration::from_secs(18);
-        while Instant::now() < deadline {
-            if let Ok((200, _)) = check_health(&dir, Duration::from_millis(800)).await {
-                break;
-            }
-            tauri::async_runtime::spawn_blocking(|| std::thread::sleep(Duration::from_millis(250)))
-                .await
-                .ok();
-        }
-        let info = build_endpoint_info(&dir)?;
-        let token = read_admin_token(&info);
-        let mut agent_status = Value::Null;
-        let mut link_error = Value::Null;
-        if windows_autostart::effective_app_mode().as_deref() == Some("server") {
-            match link_local_agent_inner(true).await {
-                Ok(v) => agent_status = v["agentStatus"].clone(),
-                Err(err) => link_error = Value::String(err),
-            }
-        }
-        return Ok(json!({
-            "restored": true,
-            "token": token,
-            "agentStatus": agent_status,
-            "linkError": link_error,
-        }));
     }
 
     let _guard = server_op_lock().lock().await;
@@ -1003,7 +785,7 @@ pub async fn restore_server_bundle(bundle_path: String) -> Result<Value, String>
 pub async fn server_firewall_status() -> Result<Value, String> {
     tauri::async_runtime::spawn_blocking(|| {
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        let (dir, _) = resolve_server_dir()?;
+        let dir = resolve_server_dir()?;
         let (api_port, tunnel_port) = server_ports(&dir)?;
         let api_ok = Command::new("netsh")
             .args(["advfirewall", "firewall", "show", "rule", "name=HomeProxy Server API"])
@@ -1038,7 +820,7 @@ pub async fn server_firewall_status() -> Result<Value, String> {
 pub async fn server_firewall_allow() -> Result<bool, String> {
     tauri::async_runtime::spawn_blocking(|| {
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        let (dir, _) = resolve_server_dir()?;
+        let dir = resolve_server_dir()?;
         let (api_port, tunnel_port) = server_ports(&dir)?;
         let inner = build_firewall_script(api_port, tunnel_port);
         let status = Command::new("powershell.exe")
@@ -1070,10 +852,9 @@ pub async fn server_firewall_allow() -> Result<bool, String> {
 mod tests {
     use super::{
         build_endpoint_info, build_firewall_script, local_client_base_url,
-        parse_listen_socket_addr, parse_service_dir, server_ports,
+        parse_listen_socket_addr, server_ports,
     };
     use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-    use std::path::PathBuf;
 
     #[test]
     fn rewrites_unspecified_listen_to_loopback() {
@@ -1147,23 +928,5 @@ mod tests {
         assert!(script.contains("HomeProxy Server Tunnel"));
 
         let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn parses_windows_service_image_path() {
-        assert_eq!(
-            parse_service_dir(r"C:\HomeProxy\homeproxy-server.exe -config C:\HomeProxy\server.json"),
-            Some(PathBuf::from(r"C:\HomeProxy"))
-        );
-        assert_eq!(
-            parse_service_dir(
-                r#""C:\Program Files\Home Proxy\homeproxy-server.exe" -config "D:\My Data\HomeProxy\server.json""#
-            ),
-            Some(PathBuf::from(r"D:\My Data\HomeProxy"))
-        );
-        assert_eq!(
-            parse_service_dir(r#""C:\Program Files\HomeProxy\homeproxy-server.exe""#),
-            Some(PathBuf::from(r"C:\Program Files\HomeProxy"))
-        );
     }
 }

@@ -92,7 +92,7 @@
   let serverProxiesCount = $state<number | null>(null)
   let serverOnlineDevices = $state(0)
   let serverDevicesCount = $state(0)
-  let adminRef = $state<{ refresh: () => void }>()
+  let adminRef = $state<{ refresh: () => void; silentRefresh: () => void }>()
 
   let error = $state('')
   let toast = $state<{ msg: string; kind: 'info' | 'success' | 'warn' } | null>(null)
@@ -188,6 +188,8 @@
   ))
 
   let selectedCandidate = $derived(data?.route.candidates.find(c => c.tag === data?.route.selected) ?? data?.route.candidates[0])
+  let proxyCandidates = $derived((data?.route.candidates ?? []).filter(c => c.tag !== 'home'))
+  let selectedProxyCandidate = $derived(proxyCandidates.find(c => c.tag === data?.route.selected) ?? proxyCandidates[0])
   let filteredApps = $derived(apps.filter(app =>
     (app.name + ' ' + app.path).toLowerCase().includes(appSearch.trim().toLowerCase())
   ))
@@ -564,6 +566,7 @@
       }
       if (res.status === 'linked_local') {
         notify('Этот ПК подключён к локальному серверу', 'success')
+        adminRef?.silentRefresh()
       } else if (res.status === 'already_linked_local') {
         notify('Связь с локальным сервером активна', 'success')
       } else if (res.status === 'linked_remote') {
@@ -976,7 +979,7 @@
             {:else if data.online}
               <span class="signal-bars online">
                 <span class="signal-bars-graph"><span></span><span></span><span></span></span>
-                <span class="mono">{selectedCandidate?.latencyMs ? `Агент · ${selectedCandidate.latencyMs} ms` : 'Агент онлайн'}</span>
+                <span class="mono">{selectedProxyCandidate?.latencyMs ? `Агент · ${selectedProxyCandidate.latencyMs} ms` : 'Агент онлайн'}</span>
               </span>
             {:else}
               <span class="signal-bars offline">
@@ -1035,9 +1038,11 @@
                       {:else if configMode === 'custom' && data.customProxy}
                         <span>{data.customProxy.host}:{data.customProxy.port}</span>
                         {#if selectedCandidate?.latencyMs} · <span class="mono telemetry-txt">{selectedCandidate.latencyMs} ms</span>{/if}
+                      {:else if proxyCandidates.length === 0}
+                        <span class="warn-txt">Нет прокси-узлов</span>
                       {:else}
-                        <span>{candidateTitle(selectedCandidate)}</span>
-                        {#if selectedCandidate?.latencyMs} · <span class="mono telemetry-txt">{selectedCandidate.latencyMs} ms</span>{/if}
+                        <span>{candidateTitle(selectedProxyCandidate)}</span>
+                        {#if selectedProxyCandidate?.latencyMs} · <span class="mono telemetry-txt">{selectedProxyCandidate.latencyMs} ms</span>{/if}
                         {#if data.route.fallback} · <span class="warn-txt">Резервный</span>{/if}
                       {/if}
                     </div>
@@ -1092,10 +1097,10 @@
                     </span>
                   </div>
                 </section>
-              {:else if data.route.candidates.length > 0}
+              {:else if proxyCandidates.length > 0}
                 <section class="hp-card stack node-list">
                   <span class="node-label">Выходной узел</span>
-                  {#each data.route.candidates as cand (cand.tag)}
+                  {#each proxyCandidates as cand (cand.tag)}
                     {@const isSelected = data.route.selected === cand.tag}
                     <button
                       type="button"
@@ -1155,11 +1160,11 @@
                         {:else if configMode === 'custom' && data.customProxy}
                           <span>{data.customProxy.host}:{data.customProxy.port}</span>
                           {#if selectedCandidate?.latencyMs} · <span class="mono telemetry-txt">{selectedCandidate.latencyMs} ms</span>{/if}
-                        {:else if isServerMode && serverProxiesCount === 0}
-                          <span class="warn-txt">Добавьте прокси-узел на сервере</span>
+                        {:else if proxyCandidates.length === 0}
+                          <span class="warn-txt">{isServerMode ? 'Добавьте прокси-узел на сервере' : 'Нет прокси-узлов'}</span>
                         {:else}
-                          <span>{candidateTitle(selectedCandidate)}</span>
-                          {#if selectedCandidate?.latencyMs} · <span class="mono telemetry-txt">{selectedCandidate.latencyMs} ms</span>{/if}
+                          <span>{candidateTitle(selectedProxyCandidate)}</span>
+                          {#if selectedProxyCandidate?.latencyMs} · <span class="mono telemetry-txt">{selectedProxyCandidate.latencyMs} ms</span>{/if}
                           {#if data.route.fallback} · <span class="warn-txt">Резервный</span>{/if}
                         {/if}
                       </div>
@@ -1239,10 +1244,10 @@
                     </span>
                   </div>
                 </section>
-              {:else if data.route.candidates.length > 0}
+              {:else if proxyCandidates.length > 0}
                 <section class="hp-card stack node-list">
                   <span class="node-label">Выходной узел</span>
-                  {#each data.route.candidates as cand (cand.tag)}
+                  {#each proxyCandidates as cand (cand.tag)}
                     {@const isSelected = data.route.selected === cand.tag}
                     <button
                       type="button"
@@ -1272,11 +1277,11 @@
                     </button>
                   {/each}
                 </section>
-              {:else}
+              {:else if !(isServerMode && serverProxiesCount === 0)}
                 <section class="hp-card stack">
-                  <span class="node-label">Состояние подключения</span>
+                  <span class="node-label">Выходной узел</span>
                   <small class="muted">
-                    {data.revision ? 'Конфигурация загружена, ожидание выходных узлов.' : 'Ожидание конфигурации сервера.'}
+                    {data.revision ? 'На сервере ещё нет назначенных прокси-узлов.' : 'Ожидание конфигурации сервера.'}
                   </small>
                 </section>
               {/if}
@@ -1303,13 +1308,12 @@
                     <button
                       type="button"
                       role="switch"
-                      aria-checked={data.tun}
+                      aria-checked={Boolean(data.tun)}
                       aria-label="Системный TUN"
                       class="hp-toggle"
-                      class:on={data.tun}
                       disabled={busy || data.strict || (!data.revision && configMode !== 'custom')}
                       onclick={() => run('windows-tun', { tun: !data?.tun })}
-                    ></button>
+                    ><span class="hp-toggle-thumb"></span></button>
                   </div>
                   <div class="home-row between">
                     <div class="card-head">

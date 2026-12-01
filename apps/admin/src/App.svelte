@@ -419,6 +419,30 @@
     if (view === 'settings') loadUpdates()
   }
 
+  let silentPending = false
+  async function silentLoad() {
+    if (!connected || !token || busy || modal?.open || silentPending) return
+    silentPending = true
+    try {
+      const next = await admin<State>(token, 'state')
+      if (!connected || !token) return
+      data = next
+      onDataLoaded?.(next)
+      try {
+        const health = await fetchHealth()
+        serverRelease = health.body
+        systemHealth = health.ok
+        onHealthChange?.(Boolean(systemHealth), serverRelease?.version)
+      } catch {
+        // Keep last state on transient health timeout during polling.
+      }
+    } catch {
+      // Ignore background poll error to preserve current view.
+    } finally {
+      silentPending = false
+    }
+  }
+
   function applyNetworkForm(cfg: NetworkConfig) {
     networkConfig = cfg
     netTab = cfg.mode === 'lan' ? 'lan' : 'remote'
@@ -783,6 +807,7 @@
     view = next; search = ''; error = ''; message = ''
     if (next === 'settings') loadUpdates()
     else { updateHistory = undefined; updatePolicy = undefined; clientUpdatePolicy = undefined }
+    if (connected) void silentLoad()
   }
 
   $effect(() => {
@@ -1468,22 +1493,32 @@
     }
   }
 
+  export function silentRefresh() {
+    void silentLoad()
+  }
+
   onMount(() => {
+    const timer = setInterval(() => {
+      if (document.visibilityState === 'visible') void silentLoad()
+    }, 5000)
+
     if (desktopGui) {
       connectDesktop()
-      return
+    } else {
+      try {
+        const stored = sessionStorage.getItem(TOKEN_KEY)
+        if (stored) {
+          token = stored
+          void load().catch(() => {
+            token = ''
+            connected = false
+            try { sessionStorage.removeItem(TOKEN_KEY) } catch { /* ignore */ }
+          })
+        }
+      } catch { /* ignore */ }
     }
-    try {
-      const stored = sessionStorage.getItem(TOKEN_KEY)
-      if (stored) {
-        token = stored
-        void load().catch(() => {
-          token = ''
-          connected = false
-          try { sessionStorage.removeItem(TOKEN_KEY) } catch { /* ignore */ }
-        })
-      }
-    } catch { /* ignore */ }
+
+    return () => clearInterval(timer)
   })
 </script>
 

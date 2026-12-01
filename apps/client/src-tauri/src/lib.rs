@@ -330,10 +330,8 @@ fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
                             }
                         })
                         .await;
-                        if let Ok((dir, is_service)) = windows_server::resolve_server_dir() {
-                            if !is_service {
-                                windows_server::shutdown_running_server(&dir).await;
-                            }
+                        if let Ok(dir) = windows_server::resolve_server_dir() {
+                            windows_server::shutdown_running_server(&dir).await;
                         }
                         handle.exit(0);
                     });

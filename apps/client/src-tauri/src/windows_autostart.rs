@@ -47,7 +47,8 @@ pub fn exe_dir() -> Result<PathBuf, String> {
 
 pub fn server_binary_available() -> bool {
     exe_dir().is_ok_and(|dir| dir.join("homeproxy-server.exe").is_file())
-        || crate::windows_server::detect_windows_service_dir().is_some()
+        || crate::windows_server::resolve_server_dir()
+            .is_ok_and(|dir| dir.join("homeproxy-server.exe").is_file())
 }
 
 pub fn effective_app_mode() -> Option<String> {
@@ -57,17 +58,11 @@ pub fn effective_app_mode() -> Option<String> {
             return Some(mode.to_string());
         }
     }
-    if crate::windows_server::detect_windows_service_dir().is_some() {
+    if server_binary_available()
+        && crate::windows_server::resolve_server_dir()
+            .is_ok_and(|dir| dir.join("server.json").is_file() || dir.join("data").join("homeproxy.sqlite").is_file())
+    {
         return Some("server".to_string());
-    }
-    if server_binary_available() {
-        if let Ok(dir) = exe_dir() {
-            if dir.join("server.json").is_file()
-                || dir.join("data").join("homeproxy.sqlite").is_file()
-            {
-                return Some("server".to_string());
-            }
-        }
     }
     if default_dir().is_ok_and(|dir| dir.join("state.dpapi").is_file()) {
         return Some("agent".to_string());

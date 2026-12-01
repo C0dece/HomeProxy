@@ -81,10 +81,36 @@ pub fn tun_task_installed() -> bool {
         .is_ok_and(|s| s.success())
 }
 
+fn tun_task_matches_binary(binary: &Path) -> bool {
+    let Ok(out) = Command::new("schtasks.exe")
+        .args(["/Query", "/TN", TUN_TASK_NAME, "/XML"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+    else {
+        return false;
+    };
+    if !out.status.success() {
+        return false;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let target = binary.to_string_lossy();
+    text.to_lowercase().contains(&target.to_lowercase())
+}
+
+fn utf8_bom_bytes(script: &str) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(3 + script.len());
+    bytes.extend_from_slice(&[0xEF, 0xBB, 0xBF]);
+    bytes.extend_from_slice(script.as_bytes());
+    bytes
+}
+
 fn run_elevated_powershell(script: &str) -> Result<(), String> {
     let temp_script =
         std::env::temp_dir().join(format!("homeproxy-tun-task-{}.ps1", std::process::id()));
-    fs::write(&temp_script, script.as_bytes())
+    fs::write(&temp_script, utf8_bom_bytes(script))
         .map_err(|_| "Не удалось подготовить скрипт настройки задачи TUN")?;
     let path = wide(OsStr::new("powershell.exe"));
     let verb = wide(OsStr::new("runas"));
@@ -130,13 +156,15 @@ pub fn install_tun_task() -> Result<(), String> {
     let _guard = CHANGE.try_lock().map_err(|_| "Режим уже переключается")?;
     let binary = crate::agent_binary()?;
     let directory = default_dir()?;
+    let bin_dir = binary.parent().unwrap_or(&directory);
     let esc = |s: String| s.replace('\'', "''");
     let exe_esc = esc(binary.to_string_lossy().into_owned());
     let dir_esc = esc(directory.to_string_lossy().into_owned());
+    let work_esc = esc(bin_dir.to_string_lossy().into_owned());
     let script = format!(
         "$ErrorActionPreference = 'Stop'\n\
          $user = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name\n\
-         $action = New-ScheduledTaskAction -Execute '{exe_esc}' -Argument 'serve --tun --data \"{dir_esc}\"'\n\
+         $action = New-ScheduledTaskAction -Execute '{exe_esc}' -Argument 'serve --tun --data \"{dir_esc}\"' -WorkingDirectory '{work_esc}'\n\
          $principal = New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive -RunLevel Highest\n\
          $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero) -MultipleInstances IgnoreNew\n\
          Register-ScheduledTask -TaskName '{TUN_TASK_NAME}' -Action $action -Principal $principal -Settings $settings -Force | Out-Null\n"
@@ -175,7 +203,8 @@ pub fn switch(tun: bool) -> Result<Value, String> {
         return Ok(previous);
     }
     if tun {
-        if tun_task_installed() {
+        let binary = crate::agent_binary()?;
+        if tun_task_installed() && tun_task_matches_binary(&binary) {
             if previous["linked"] != true || previous["revision"].is_null() {
                 return Err(
                     "Для запуска TUN подключите локальный Agent и дождитесь получения настроек"
@@ -190,32 +219,26 @@ pub fn switch(tun: bool) -> Result<Value, String> {
                 }
                 std::thread::sleep(Duration::from_millis(100));
             }
-            if let Err(err) = start_tun_task() {
-                let _ = crate::start_local_agent();
-                return Err(err);
-            }
-            let deadline = Instant::now() + Duration::from_secs(25);
-            while Instant::now() < deadline {
-                if listening() {
-                    if let Ok(status) = request("status") {
-                        if status["tun"] == true
-                            && (status["enabled"] == false || status["routingActive"] == true)
-                        {
-                            return Ok(status);
+            if start_tun_task().is_ok() {
+                let deadline = Instant::now() + Duration::from_secs(12);
+                while Instant::now() < deadline {
+                    if listening() {
+                        if let Ok(status) = request("status") {
+                            if status["tun"] == true
+                                && (status["enabled"] == false || status["routingActive"] == true)
+                            {
+                                return Ok(status);
+                            }
                         }
                     }
+                    std::thread::sleep(Duration::from_millis(150));
                 }
-                std::thread::sleep(Duration::from_millis(150));
             }
             if !listening() {
                 let _ = crate::start_local_agent();
-                return Err(
-                    "TUN не запустился через задачу Windows. Восстановлен локальный прокси".into(),
-                );
             }
-            return Err("Системный режим ещё не ответил. Проверьте статус подключения".into());
         }
-        let child = elevate(&crate::agent_binary()?, &directory)?;
+        let child = elevate(&binary, &directory)?;
         let deadline = Instant::now() + Duration::from_secs(35);
         while Instant::now() < deadline {
             if unsafe { WaitForSingleObject(child.0, 150) } == 0 {
@@ -251,4 +274,17 @@ pub fn switch(tun: bool) -> Result<Value, String> {
         return Err("Порт управления занят системным Agent".into());
     }
     Ok(current)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::utf8_bom_bytes;
+
+    #[test]
+    fn writes_utf8_bom_prefix() {
+        let path = r"C:\Users\ф\AppData\Local\HomeProxy Agent\homeproxy-agent.exe";
+        let bytes = utf8_bom_bytes(path);
+        assert!(bytes.starts_with(&[0xEF, 0xBB, 0xBF]));
+        assert_eq!(std::str::from_utf8(&bytes[3..]).unwrap(), path);
+    }
 }

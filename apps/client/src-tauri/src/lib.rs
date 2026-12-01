@@ -311,13 +311,8 @@ fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
                 {
                     let handle = app.clone();
                     tauri::async_runtime::spawn(async move {
-                        if windows_autostart::effective_app_mode().as_deref() == Some("server")
-                            && windows_autostart::server_binary_available()
-                        {
-                            if let Ok(dir) = windows_autostart::exe_dir() {
-                                windows_server::shutdown_running_server(&dir).await;
-                                let _ = windows_server::start_and_wait_server(&dir).await;
-                            }
+                        if windows_autostart::effective_app_mode().as_deref() == Some("server") {
+                            let _ = windows_server::server_restart().await;
                         }
                         show_main_window(&handle);
                     });
@@ -335,8 +330,10 @@ fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
                             }
                         })
                         .await;
-                        if let Ok(dir) = windows_autostart::exe_dir() {
-                            windows_server::shutdown_running_server(&dir).await;
+                        if let Ok((dir, is_service)) = windows_server::resolve_server_dir() {
+                            if !is_service {
+                                windows_server::shutdown_running_server(&dir).await;
+                            }
                         }
                         handle.exit(0);
                     });

@@ -47,6 +47,7 @@ pub fn exe_dir() -> Result<PathBuf, String> {
 
 pub fn server_binary_available() -> bool {
     exe_dir().is_ok_and(|dir| dir.join("homeproxy-server.exe").is_file())
+        || crate::windows_server::detect_windows_service_dir().is_some()
 }
 
 pub fn effective_app_mode() -> Option<String> {
@@ -55,6 +56,9 @@ pub fn effective_app_mode() -> Option<String> {
         if mode == "agent" || mode == "server" {
             return Some(mode.to_string());
         }
+    }
+    if crate::windows_server::detect_windows_service_dir().is_some() {
+        return Some("server".to_string());
     }
     if server_binary_available() {
         if let Ok(dir) = exe_dir() {

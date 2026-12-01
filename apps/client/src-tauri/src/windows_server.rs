@@ -202,6 +202,25 @@ pub async fn check_health(dir: &Path, timeout: Duration) -> Result<(u16, Value),
     Ok((status, body))
 }
 
+fn server_boot_log_path() -> PathBuf {
+    std::env::temp_dir().join("homeproxy-server-boot.log")
+}
+
+fn read_last_boot_error() -> Option<String> {
+    let text = fs::read_to_string(server_boot_log_path()).ok()?;
+    let last_line = text
+        .lines()
+        .rev()
+        .map(str::trim)
+        .find(|line| !line.is_empty())?;
+    if last_line.chars().count() > 220 {
+        let truncated: String = last_line.chars().take(220).collect();
+        Some(format!("{truncated}…"))
+    } else {
+        Some(last_line.to_string())
+    }
+}
+
 fn spawn_server_process(dir: &Path) -> Result<Child, String> {
     let server_exe = dir.join("homeproxy-server.exe");
     if !server_exe.is_file() {
@@ -210,10 +229,20 @@ fn spawn_server_process(dir: &Path) -> Result<Child, String> {
     const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     let mut cmd = Command::new(server_exe);
+    let (stdout_cfg, stderr_cfg) = match fs::File::create(server_boot_log_path()) {
+        Ok(file) => {
+            let stdout = file
+                .try_clone()
+                .map(Stdio::from)
+                .unwrap_or_else(|_| Stdio::null());
+            (stdout, Stdio::from(file))
+        }
+        Err(_) => (Stdio::null(), Stdio::null()),
+    };
     cmd.current_dir(dir)
         .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stdout(stdout_cfg)
+        .stderr(stderr_cfg)
         .creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP);
     cmd.spawn()
         .map_err(|err| format!("Не удалось запустить homeproxy-server.exe: {err}"))
@@ -232,6 +261,11 @@ pub async fn start_and_wait_server(dir: &Path) -> Result<String, String> {
     let deadline = Instant::now() + Duration::from_secs(18);
     while Instant::now() < deadline {
         if let Ok(Some(code)) = child.try_wait() {
+            if let Some(detail) = read_last_boot_error() {
+                return Err(format!(
+                    "homeproxy-server.exe завершился при запуске ({code}): {detail}"
+                ));
+            }
             return Err(format!(
                 "homeproxy-server.exe завершился при запуске ({code}). Проверьте server.json и порты"
             ));

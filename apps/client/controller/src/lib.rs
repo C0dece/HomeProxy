@@ -35,13 +35,38 @@ pub fn default_dir() -> Result<PathBuf, String> {
     .map(PathBuf::from)
     .collect::<Vec<_>>();
 
-    resolve_data_dir_with(
+    let resolved = resolve_data_dir_with(
         env_dir.as_deref(),
         exe_dir.as_deref(),
         local_app_data.as_deref(),
         &system_dirs,
         can_use_portable_dir,
-    )
+    )?;
+
+    if cfg!(windows) && env_dir.is_none() {
+        if let (Some(exe), Some(local)) = (exe_dir.as_deref(), local_app_data.as_deref()) {
+            let app_data_target = local.join("HomeProxy");
+            if resolved == app_data_target {
+                migrate_legacy_data_files(exe, &resolved);
+            }
+        }
+    }
+
+    Ok(resolved)
+}
+
+fn migrate_legacy_data_files(exe_dir: &Path, target_dir: &Path) {
+    let legacy_data_dir = exe_dir.join("data");
+    if !legacy_data_dir.is_dir() {
+        return;
+    }
+    for name in ["state.dpapi", "desktop.json", "control.dpapi"] {
+        let src = legacy_data_dir.join(name);
+        let dst = target_dir.join(name);
+        if src.is_file() && !dst.exists() && std::fs::create_dir_all(target_dir).is_ok() {
+            let _ = std::fs::copy(&src, &dst);
+        }
+    }
 }
 
 fn can_use_portable_dir(exe_dir: &Path) -> bool {
@@ -54,20 +79,42 @@ fn can_use_portable_dir(exe_dir: &Path) -> bool {
     tempfile::NamedTempFile::new_in(probe_parent).is_ok()
 }
 
+fn is_path_equal_or_child(dir: &Path, base: &Path) -> bool {
+    let dir_norm = dir
+        .to_string_lossy()
+        .trim_end_matches(['\\', '/'])
+        .to_ascii_lowercase();
+    let base_norm = base
+        .to_string_lossy()
+        .trim_end_matches(['\\', '/'])
+        .to_ascii_lowercase();
+    if base_norm.is_empty() {
+        return false;
+    }
+    dir_norm == base_norm
+        || dir_norm.starts_with(&(base_norm.clone() + "\\"))
+        || dir_norm.starts_with(&(base_norm + "/"))
+}
+
 fn is_system_install_dir(dir: &Path, system_dirs: &[PathBuf]) -> bool {
-    let dir_norm = dir.to_string_lossy().to_ascii_lowercase();
-    system_dirs.iter().any(|sys| {
-        if sys.as_os_str().is_empty() {
-            return false;
-        }
-        let sys_norm = sys
-            .to_string_lossy()
-            .trim_end_matches(['\\', '/'])
-            .to_ascii_lowercase();
-        dir_norm == sys_norm
-            || dir_norm.starts_with(&(sys_norm.clone() + "\\"))
-            || dir_norm.starts_with(&(sys_norm + "/"))
-    })
+    system_dirs
+        .iter()
+        .filter(|sys| !sys.as_os_str().is_empty())
+        .any(|sys| is_path_equal_or_child(dir, sys))
+}
+
+fn is_installed_app_dir(
+    dir: &Path,
+    local_app_data: Option<&Path>,
+    system_dirs: &[PathBuf],
+) -> bool {
+    if is_system_install_dir(dir, system_dirs) {
+        return true;
+    }
+    if dir.join("uninstall.exe").is_file() {
+        return true;
+    }
+    local_app_data.is_some_and(|local| is_path_equal_or_child(dir, &local.join("HomeProxy Agent")))
 }
 
 fn resolve_data_dir_with<F>(
@@ -85,7 +132,7 @@ where
     }
     if cfg!(windows) {
         if let Some(dir) = exe_dir {
-            if !is_system_install_dir(dir, system_dirs) && is_writable(dir) {
+            if !is_installed_app_dir(dir, local_app_data, system_dirs) && is_writable(dir) {
                 return Ok(dir.join("data"));
             }
         }
@@ -175,6 +222,16 @@ mod dir_tests {
         )
         .unwrap();
         assert_eq!(program_files, local.join("HomeProxy"));
+
+        let nsis_local_install = resolve_data_dir_with(
+            None,
+            Some(&local.join("HomeProxy Agent")),
+            Some(local),
+            &sys,
+            |_| true,
+        )
+        .unwrap();
+        assert_eq!(nsis_local_install, local.join("HomeProxy"));
 
         let read_only =
             resolve_data_dir_with(None, Some(portable_exe), Some(local), &sys, |_| false).unwrap();

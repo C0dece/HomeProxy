@@ -489,12 +489,25 @@ pub fn run() {
                 let current_settings = windows_autostart::load_settings();
                 if mode.as_deref() == Some("server") && windows_autostart::server_binary_available()
                 {
-                    if let Ok(res) = windows_server::link_local_agent_inner(false).await {
-                        let status = &res["agentStatus"];
-                        if !status.is_null() {
-                            let _ = handle.emit("agent-updated", status.clone());
+                    let sync_handle = handle.clone();
+                    let _ = tauri::async_runtime::spawn_blocking(move || {
+                        if start_local_agent().is_ok() {
+                            if let Ok(dir) = default_dir() {
+                                if let Ok(status) =
+                                    control(&dir, CONTROL_PORT, "status", &Value::Null)
+                                {
+                                    if status["linked"] == true {
+                                        if let Ok(synced) =
+                                            control(&dir, CONTROL_PORT, "sync", &Value::Null)
+                                        {
+                                            let _ = sync_handle.emit("agent-updated", synced);
+                                        }
+                                    }
+                                }
+                            }
                         }
-                    }
+                    })
+                    .await;
                 }
                 if current_settings.auto_connect {
                     let _ = tauri::async_runtime::spawn_blocking(move || {

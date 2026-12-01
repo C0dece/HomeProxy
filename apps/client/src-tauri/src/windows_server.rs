@@ -28,9 +28,14 @@ use windows_sys::Win32::{
 
 static SHUTTING_DOWN: AtomicBool = AtomicBool::new(false);
 static SERVER_OP_LOCK: OnceLock<AsyncMutex<()>> = OnceLock::new();
+static LINK_LOCAL_LOCK: OnceLock<AsyncMutex<()>> = OnceLock::new();
 
 fn server_op_lock() -> &'static AsyncMutex<()> {
     SERVER_OP_LOCK.get_or_init(|| AsyncMutex::new(()))
+}
+
+fn link_local_lock() -> &'static AsyncMutex<()> {
+    LINK_LOCAL_LOCK.get_or_init(|| AsyncMutex::new(()))
 }
 
 pub fn mark_shutting_down(value: bool) {
@@ -378,7 +383,44 @@ fn is_loopback_server_url(raw: &str, expected_port: u16) -> bool {
     is_loopback && parsed.port_or_known_default() == Some(expected_port)
 }
 
+async fn revoke_duplicate_local_devices(
+    client: &Client,
+    base_url: &str,
+    admin_token: &str,
+    label: &str,
+) {
+    let state_url = format!("{base_url}/api/v1/admin/state");
+    let Ok(resp) = client
+        .get(state_url)
+        .bearer_auth(admin_token)
+        .send()
+        .await
+    else {
+        return;
+    };
+    if !resp.status().is_success() {
+        return;
+    }
+    let Ok(state) = resp.json::<Value>().await else {
+        return;
+    };
+    let Some(devices) = state["devices"].as_array() else {
+        return;
+    };
+    for device in devices {
+        if device["label"].as_str() == Some(label)
+            && device["status"].as_str() != Some("revoked")
+        {
+            if let Some(id) = device["id"].as_str().filter(|s| !s.is_empty()) {
+                let delete_url = format!("{base_url}/api/v1/admin/devices/{id}");
+                let _ = client.delete(delete_url).bearer_auth(admin_token).send().await;
+            }
+        }
+    }
+}
+
 pub async fn link_local_agent_inner(force: bool) -> Result<Value, String> {
+    let _link_guard = link_local_lock().lock().await;
     let dir = resolve_server_dir()?;
     let admin_token = start_and_wait_server(&dir).await?;
     let (local_base, local_port) = local_client_base_url(&dir)?;
@@ -438,6 +480,7 @@ pub async fn link_local_agent_inner(force: bool) -> Result<Value, String> {
 
     let info = build_endpoint_info(&dir)?;
     let client = build_client(&info, Duration::from_secs(15))?;
+    revoke_duplicate_local_devices(&client, &info.base_url, &admin_token, &label).await;
     let invite_url = format!("{}/api/v1/admin/invites", info.base_url);
     let response = client
         .post(invite_url)

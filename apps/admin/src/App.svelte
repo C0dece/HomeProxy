@@ -7,7 +7,7 @@
   } from 'lucide-svelte'
   import { onMount } from 'svelte'
   import Brand from '../../../packages/ui/Brand.svelte'
-  import { actionNames, scopeOf } from '../../../packages/shared/models'
+  import { actionNames, detectEntryKind, entryBadge, formatEntryDisplay, scopeOf } from '../../../packages/shared/models'
   import type { Action, Rule, RuleKind, ServiceGroup, ServiceGroupEntry } from '../../../packages/shared/models'
   import {
     admin, allowServerFirewall, ensureDesktopServer, exportServerBundle,
@@ -267,49 +267,6 @@
     if (act === 'SERVER_DIRECT') return 'Через сервер'
     if (act === 'BLOCK') return 'Блок'
     return actionNames[act] ?? act
-  }
-
-  function entryBadge(kind: RuleKind): string {
-    if (kind === 'ip_cidr') return 'ip'
-    if (kind === 'process') return 'win'
-    if (kind === 'package') return 'apk'
-    if (kind === 'suffix') return '*.'
-    return 'url'
-  }
-
-  function formatEntryDisplay(entry: { kind: RuleKind; pattern: string }): string {
-    if (entry.kind === 'suffix') return `*.${entry.pattern}/*`
-    if (entry.kind === 'package') return `app:${entry.pattern}`
-    return entry.pattern
-  }
-
-  function detectEntryKind(raw: string): { kind: RuleKind; pattern: string } {
-    let trimmed = raw.trim()
-    if (/^app:/i.test(trimmed)) {
-      return { kind: 'package', pattern: trimmed.slice(4).trim() }
-    }
-    if (/\.exe$/i.test(trimmed)) return { kind: 'process', pattern: trimmed }
-    if (/^[a-z]+:\/\//i.test(trimmed)) {
-      try {
-        trimmed = new URL(trimmed).hostname
-      } catch {
-        trimmed = trimmed.replace(/^[a-z]+:\/\//i, '').split(/[/?#:]/)[0] ?? trimmed
-      }
-    }
-    trimmed = trimmed.replace(/\/\*+$/, '').replace(/\/+$/, '').trim()
-    const isWildcard = trimmed.startsWith('*.')
-    if (isWildcard) {
-      trimmed = trimmed.slice(2)
-    }
-    if (!isWildcard && trimmed.includes('/') && !/^\d{1,3}(?:\.\d{1,3}){3}\/\d+$/.test(trimmed) && !trimmed.includes(':')) {
-      trimmed = trimmed.split('/')[0] ?? trimmed
-    }
-    trimmed = trimmed.replace(/:\d+$/, '').trim().toLowerCase()
-    if (!isWildcard && (trimmed.includes('/') || /^\d{1,3}(?:\.\d{1,3}){3}$/.test(trimmed) || trimmed.includes(':'))) {
-      return { kind: 'ip_cidr', pattern: trimmed }
-    }
-    if (isWildcard) return { kind: 'suffix', pattern: trimmed }
-    return { kind: 'domain', pattern: trimmed }
   }
 
   function baseDomainKey(pattern: string, kind: RuleKind): string {

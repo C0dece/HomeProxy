@@ -8,7 +8,7 @@
   import { listen } from '@tauri-apps/api/event'
   import { onMount } from 'svelte'
   import Brand from '../../../packages/ui/Brand.svelte'
-  import { actionNames } from '../../../packages/shared/models'
+  import { actionNames, detectEntryKind, entryBadge, formatEntryDisplay } from '../../../packages/shared/models'
   import type {
     Action, AutoBaseRoute, ConfigMode, CustomProxy, CustomProxyProtocol,
     Profile, RoutingMode, Rule, RuleKind, ServiceGroup, ServiceGroupEntry
@@ -469,26 +469,6 @@
     return 'Прямой прокси-узел · HTTP'
   }
 
-  function entryBadge(kind: RuleKind): string {
-    if (kind === 'ip_cidr') return 'ip'
-    if (kind === 'process' || kind === 'package') return 'app'
-    return 'dns'
-  }
-
-  function detectEntryKind(raw: string): { kind: RuleKind; pattern: string } {
-    const trimmed = raw.trim()
-    if (/\.exe$/i.test(trimmed)) return { kind: 'process', pattern: trimmed }
-    if (android && /^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z0-9_]+){2,}$/.test(trimmed) &&
-        /^(com|org|ru|net|io|dev|app)\./i.test(trimmed)) {
-      return { kind: 'package', pattern: trimmed }
-    }
-    if (trimmed.includes('/') || /^\d{1,3}(\.\d{1,3}){3}$/.test(trimmed) || trimmed.includes(':')) {
-      return { kind: 'ip_cidr', pattern: trimmed }
-    }
-    if (trimmed.startsWith('*.')) return { kind: 'suffix', pattern: trimmed.slice(2) }
-    return { kind: 'domain', pattern: trimmed }
-  }
-
   function applyOptimisticMode(mode: RoutingMode, baseRoute: AutoBaseRoute) {
     if (!data) return
     const nextProfile: Profile = mode === 'auto'
@@ -639,7 +619,17 @@
     const name = newResName.trim()
     if (!name) return
     const rawItems = (newResAddr.trim() || name).split(',').map(x => x.trim()).filter(Boolean)
-    const entries: ServiceGroupEntry[] = rawItems.map(item => ({ ...detectEntryKind(item), enabled: true }))
+    const seen = new Set<string>()
+    const entries: ServiceGroupEntry[] = []
+    for (const item of rawItems) {
+      const parsed = detectEntryKind(item, { android })
+      if (!parsed.pattern) continue
+      const key = `${parsed.kind}:${parsed.pattern.toLowerCase()}`
+      if (seen.has(key)) continue
+      seen.add(key)
+      entries.push({ ...parsed, enabled: true })
+    }
+    if (!entries.length) return
     const storage = newResStorage === 'global' && data?.canEditGlobal ? 'global' : 'local'
     await saveGroup({
       name,
@@ -688,7 +678,8 @@
   async function addInlineItem(group: ServiceGroup, storage: 'local' | 'global', key: string) {
     const raw = (inlineEntryInputs[key] ?? '').trim()
     if (!raw) return
-    const parsed = detectEntryKind(raw)
+    const parsed = detectEntryKind(raw, { android })
+    if (!parsed.pattern) return
     if (group.entries.some(e => e.kind === parsed.kind && e.pattern.toLowerCase() === parsed.pattern.toLowerCase())) {
       notify('Такой адрес уже есть в группе', 'warn')
       return
@@ -697,7 +688,7 @@
       ...group,
       entries: [...group.entries, { kind: parsed.kind, pattern: parsed.pattern, enabled: true }]
     }
-    await saveGroup(updated, storage, `Добавлено в «${group.name}»: ${parsed.pattern}`)
+    await saveGroup(updated, storage, `Добавлено в «${group.name}»: ${formatEntryDisplay(parsed)}`)
     if (!error) inlineEntryInputs = { ...inlineEntryInputs, [key]: '' }
   }
 
@@ -1775,7 +1766,7 @@
                                 <div class="entry-item between">
                                   <div class="flex entry-left">
                                     <span class="type-chip mono">{entryBadge(entry.kind)}</span>
-                                    <span class="mono entry-val" class:disabled={!enabled} title={entry.pattern}>{entry.pattern}</span>
+                                    <span class="mono entry-val" class:disabled={!enabled} title={formatEntryDisplay(entry)}>{formatEntryDisplay(entry)}</span>
                                   </div>
                                   <div class="flex">
                                     <button
@@ -1808,7 +1799,7 @@
                             <input
                               type="text"
                               class="mono"
-                              placeholder={android ? 'Добавить домен или пакет…' : 'Добавить домен или .exe в группу…'}
+                              placeholder={android ? 'Домен, *.домен или пакет…' : 'Домен, *.домен или .exe…'}
                               value={inlineEntryInputs[gKey] ?? ''}
                               oninput={e => inlineEntryInputs = { ...inlineEntryInputs, [gKey]: e.currentTarget.value }}
                               onkeydown={e => { if (e.key === 'Enter') { e.preventDefault(); void addInlineItem(group, 'local', gKey) } }}
@@ -1824,7 +1815,7 @@
                     {@const activeRule = rule.enabled !== false}
                     <div class="res-header between">
                       <div class="card-head">
-                        <span class="mono rule-pat" class:disabled={!activeRule} title={rule.pattern}>{rule.pattern}</span>
+                        <span class="mono rule-pat" class:disabled={!activeRule} title={formatEntryDisplay(rule)}>{formatEntryDisplay(rule)}</span>
                         <span class="route-pill {routePillClass(rule.action)}">{routeLabel(rule.action)}</span>
                       </div>
                       <div class="flex">
@@ -1916,7 +1907,7 @@
                                   <div class="entry-item between">
                                     <div class="flex entry-left">
                                       <span class="type-chip mono">{entryBadge(entry.kind)}</span>
-                                      <span class="mono entry-val" class:disabled={!enabled} title={entry.pattern}>{entry.pattern}</span>
+                                      <span class="mono entry-val" class:disabled={!enabled} title={formatEntryDisplay(entry)}>{formatEntryDisplay(entry)}</span>
                                     </div>
                                     {#if !locked}
                                       <div class="flex">
@@ -1952,7 +1943,7 @@
                                 <input
                                   type="text"
                                   class="mono"
-                                  placeholder={android ? 'Добавить домен или пакет…' : 'Добавить домен или .exe в группу…'}
+                                  placeholder={android ? 'Домен, *.домен или пакет…' : 'Домен, *.домен или .exe…'}
                                   value={inlineEntryInputs[gKey] ?? ''}
                                   oninput={e => inlineEntryInputs = { ...inlineEntryInputs, [gKey]: e.currentTarget.value }}
                                   onkeydown={e => { if (e.key === 'Enter') { e.preventDefault(); void addInlineItem(group, 'global', gKey) } }}
@@ -1970,7 +1961,7 @@
                       {@const activeRule = rule.enabled !== false}
                       <div class="res-header between">
                         <div class="card-head">
-                          <span class="mono rule-pat" class:disabled={!activeRule} title={rule.pattern}>{rule.pattern}</span>
+                          <span class="mono rule-pat" class:disabled={!activeRule} title={formatEntryDisplay(rule)}>{formatEntryDisplay(rule)}</span>
                           <span class="route-pill {routePillClass(rule.action)}">{routeLabel(rule.action)}</span>
                         </div>
                         {#if editable}
@@ -2527,7 +2518,7 @@
     <form class="stack modal-section bordered-top" onsubmit={confirmCustomResource}>
       <span class="modal-label">Сайт или группа</span>
       <input required placeholder="Название (YouTube, dev.local)" bind:value={newResName} />
-      <input class="mono" placeholder="Домены через запятую" bind:value={newResAddr} />
+      <input class="mono" placeholder="Домены через запятую (например *.ozon.ru, *.ozone.ru)" bind:value={newResAddr} />
       <div class="field-row">
         <select bind:value={newResStorage}>
           <option value="local">Локально</option>

@@ -7,6 +7,7 @@ pub mod policy;
 pub mod portable_update;
 mod processes;
 pub mod secure;
+pub mod traffic_log;
 #[cfg(windows)]
 pub mod windows_firewall;
 mod windows_tun;

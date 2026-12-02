@@ -1,7 +1,9 @@
 use std::{
+    collections::HashMap,
     error::Error,
     io,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs},
+    sync::{Arc, Mutex},
     time::Duration,
 };
 
@@ -18,13 +20,42 @@ use reqwest::{
 use crate::windows_tun::{DOH_ADDRESSES, DOH_NAME};
 
 const DNS_MEDIA_TYPE: &str = "application/dns-message";
-const DOH_URL: &str = "https://dns.quad9.net/dns-query";
+const DOH_PROVIDERS: [(&str, &str, [&str; 4]); 3] = [
+    ("https://dns.quad9.net/dns-query", DOH_NAME, DOH_ADDRESSES),
+    (
+        "https://cloudflare-dns.com/dns-query",
+        "cloudflare-dns.com",
+        [
+            "1.1.1.1",
+            "1.0.0.1",
+            "2606:4700:4700::1111",
+            "2606:4700:4700::1001",
+        ],
+    ),
+    (
+        "https://dns.google/dns-query",
+        "dns.google",
+        [
+            "8.8.8.8",
+            "8.8.4.4",
+            "2001:4860:4860::8888",
+            "2001:4860:4860::8844",
+        ],
+    ),
+];
 
 type DnsError = Box<dyn Error + Send + Sync>;
 
-pub(crate) struct BootstrapDns {
+#[derive(Clone)]
+struct DohEndpoint {
+    url: &'static str,
     client: Client,
+}
+
+pub(crate) struct BootstrapDns {
+    providers: Vec<DohEndpoint>,
     system_fallback: bool,
+    cache: Arc<Mutex<HashMap<String, Vec<SocketAddr>>>>,
 }
 
 impl BootstrapDns {
@@ -36,9 +67,8 @@ impl BootstrapDns {
         Self::build(true)
     }
 
-    fn build(system_fallback: bool) -> Result<Self, reqwest::Error> {
-        let addresses =
-            DOH_ADDRESSES.map(|ip| SocketAddr::new(ip.parse().expect("static DoH IP"), 443));
+    fn build_client(name: &str, ips: [&str; 4]) -> Result<Client, reqwest::Error> {
+        let addresses = ips.map(|ip| SocketAddr::new(ip.parse().expect("static DoH IP"), 443));
         Client::builder()
             .no_proxy()
             .https_only(true)
@@ -46,12 +76,28 @@ impl BootstrapDns {
             .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(Duration::from_secs(3))
             .timeout(Duration::from_secs(5))
-            .resolve_to_addrs(DOH_NAME, &addresses)
+            .resolve_to_addrs(name, &addresses)
             .build()
-            .map(|client| Self {
-                client,
-                system_fallback,
-            })
+    }
+
+    fn build(system_fallback: bool) -> Result<Self, reqwest::Error> {
+        let count = if system_fallback {
+            DOH_PROVIDERS.len()
+        } else {
+            1
+        };
+        let mut providers = Vec::with_capacity(count);
+        for &(url, name, ips) in &DOH_PROVIDERS[..count] {
+            providers.push(DohEndpoint {
+                url,
+                client: Self::build_client(name, ips)?,
+            });
+        }
+        Ok(Self {
+            providers,
+            system_fallback,
+            cache: Arc::new(Mutex::new(HashMap::new())),
+        })
     }
 }
 
@@ -82,7 +128,7 @@ fn system_resolve_real(host: &str) -> Vec<SocketAddr> {
 }
 
 async fn query(
-    client: &Client,
+    endpoint: &DohEndpoint,
     name: DnsName,
     kind: RecordType,
 ) -> Result<Vec<SocketAddr>, DnsError> {
@@ -92,8 +138,9 @@ async fn query(
         .set_id(0)
         .set_recursion_desired(true)
         .add_query(question.clone());
-    let mut response = client
-        .post(DOH_URL)
+    let mut response = endpoint
+        .client
+        .post(endpoint.url)
         .header(ACCEPT, DNS_MEDIA_TYPE)
         .header(CONTENT_TYPE, DNS_MEDIA_TYPE)
         .body(request.to_vec()?)
@@ -162,10 +209,12 @@ fn decode_answer(data: &[u8], question: &Query) -> Result<Vec<SocketAddr>, DnsEr
 
 impl Resolve for BootstrapDns {
     fn resolve(&self, name: Name) -> Resolving {
-        let client = self.client.clone();
+        let providers = self.providers.clone();
         let system_fallback = self.system_fallback;
+        let cache = self.cache.clone();
         Box::pin(async move {
             let host = name.as_str().trim_end_matches('.');
+            let cache_key = host.to_ascii_lowercase();
             if host.eq_ignore_ascii_case("localhost") {
                 return Ok(Box::new(
                     [
@@ -184,39 +233,52 @@ impl Resolve for BootstrapDns {
             }
             let mut dns_name = DnsName::from_ascii(name.as_str())?;
             dns_name.set_fqdn(true);
-            let (ipv4, ipv6) = futures_util::future::join(
-                query(&client, dns_name.clone(), RecordType::A),
-                query(&client, dns_name, RecordType::AAAA),
-            )
-            .await;
-            if std::env::var_os("HOMEPROXY_DIAGNOSTIC_CORE_STDERR").is_some() {
-                for error in [&ipv4, &ipv6]
-                    .into_iter()
-                    .filter_map(|result| result.as_ref().err())
-                {
-                    eprintln!("STRICT DoH: {error:?}");
-                }
-            }
-            let addresses: Vec<_> = ipv4
-                .into_iter()
-                .chain(ipv6)
-                .flatten()
-                .filter(|addr| !is_fake_ip(addr.ip()))
-                .collect();
-            if addresses.is_empty() {
-                if system_fallback {
-                    let fallback = system_resolve_real(host);
-                    if !fallback.is_empty() {
-                        return Ok(Box::new(fallback.into_iter()) as Addrs);
+            for endpoint in &providers {
+                let (ipv4, ipv6) = futures_util::future::join(
+                    query(endpoint, dns_name.clone(), RecordType::A),
+                    query(endpoint, dns_name.clone(), RecordType::AAAA),
+                )
+                .await;
+                if std::env::var_os("HOMEPROXY_DIAGNOSTIC_CORE_STDERR").is_some() {
+                    for error in [&ipv4, &ipv6]
+                        .into_iter()
+                        .filter_map(|result| result.as_ref().err())
+                    {
+                        eprintln!("DoH ({}): {error:?}", endpoint.url);
                     }
                 }
-                return Err(io::Error::new(
-                    io::ErrorKind::NotFound,
-                    "No address from bootstrap DoH",
-                )
-                .into());
+                let addresses: Vec<_> = ipv4
+                    .into_iter()
+                    .chain(ipv6)
+                    .flatten()
+                    .filter(|addr| !is_fake_ip(addr.ip()))
+                    .collect();
+                if !addresses.is_empty() {
+                    if let Ok(mut map) = cache.lock() {
+                        map.insert(cache_key, addresses.clone());
+                    }
+                    return Ok(Box::new(addresses.into_iter()) as Addrs);
+                }
             }
-            Ok(Box::new(addresses.into_iter()) as Addrs)
+            if system_fallback {
+                let fallback = system_resolve_real(host);
+                if !fallback.is_empty() {
+                    if let Ok(mut map) = cache.lock() {
+                        map.insert(cache_key, fallback.clone());
+                    }
+                    return Ok(Box::new(fallback.into_iter()) as Addrs);
+                }
+                if let Some(cached) = cache
+                    .lock()
+                    .ok()
+                    .and_then(|map| map.get(&cache_key).cloned())
+                {
+                    if !cached.is_empty() {
+                        return Ok(Box::new(cached.into_iter()) as Addrs);
+                    }
+                }
+            }
+            Err(io::Error::new(io::ErrorKind::NotFound, "No address from bootstrap DoH").into())
         })
     }
 }

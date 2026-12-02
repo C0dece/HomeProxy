@@ -1,15 +1,19 @@
 use std::{
     collections::HashMap,
-    io::Write,
+    io::{BufRead, BufReader, Read, Write},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
+    sync::Arc,
     time::{Duration, Instant},
 };
 
 use reqwest::blocking::Client;
 use serde_json::{json, Value};
 
-use crate::policy::{Candidate, Generated, Ports};
+use crate::{
+    policy::{Candidate, Generated, Ports},
+    traffic_log::{classify_outbound, TrafficLog},
+};
 
 pub struct Engine {
     path: PathBuf,
@@ -17,6 +21,7 @@ pub struct Engine {
     token: String,
     client: Client,
     tun: bool,
+    log: Arc<TrafficLog>,
     child: Option<Child>,
     installed: Option<Generated>,
     selected: Option<String>,
@@ -40,6 +45,7 @@ impl Engine {
         token: String,
         tun: bool,
         strict: bool,
+        log: Arc<TrafficLog>,
     ) -> Result<Self, String> {
         let client = Client::builder()
             .no_proxy()
@@ -67,6 +73,7 @@ impl Engine {
             token,
             client,
             tun,
+            log,
             child: None,
             installed: None,
             selected: None,
@@ -84,14 +91,18 @@ impl Engine {
         })
     }
 
-    fn command(path: &Path, action: &str) -> Command {
+    fn command(path: &Path, action: &str, pipe_output: bool) -> Command {
         let mut command = Command::new(path);
         command
             .args([action, "--disable-color", "-c", "stdin"])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null());
-        if std::env::var_os("HOMEPROXY_DIAGNOSTIC_CORE_STDERR").is_none() {
-            command.stderr(Stdio::null());
+            .stdin(Stdio::piped());
+        if pipe_output {
+            command.stdout(Stdio::piped()).stderr(Stdio::piped());
+        } else {
+            command.stdout(Stdio::null());
+            if std::env::var_os("HOMEPROXY_DIAGNOSTIC_CORE_STDERR").is_none() {
+                command.stderr(Stdio::null());
+            }
         }
         #[cfg(windows)]
         {
@@ -101,17 +112,9 @@ impl Engine {
         command
     }
 
-    fn spawn(&self, config: &Value, action: &str) -> Result<Child, String> {
-        let mut diagnostic_config;
-        let config = if std::env::var_os("HOMEPROXY_DIAGNOSTIC_CORE_STDERR").is_some() {
-            diagnostic_config = config.clone();
-            diagnostic_config["log"] = json!({"level": "info"});
-            &diagnostic_config
-        } else {
-            config
-        };
+    fn spawn(&self, config: &Value, action: &str, pipe_output: bool) -> Result<Child, String> {
         let bytes = serde_json::to_vec(config).map_err(|_| "Неверная конфигурация")?;
-        let mut child = Self::command(&self.path, action)
+        let mut child = Self::command(&self.path, action, pipe_output)
             .spawn()
             .map_err(|_| "Не удалось запустить sing-box")?;
         #[cfg(windows)]
@@ -138,8 +141,17 @@ impl Engine {
         Ok(child)
     }
 
+    fn spawn_log_reader<R: Read + Send + 'static>(reader: R, log: Arc<TrafficLog>) {
+        std::thread::spawn(move || {
+            let buffered = BufReader::new(reader);
+            for line in buffered.lines().map_while(Result::ok) {
+                log.ingest_core_line(&line);
+            }
+        });
+    }
+
     fn validate(&self, cfg: &Value) -> Result<(), String> {
-        let mut child = self.spawn(cfg, "check")?;
+        let mut child = self.spawn(cfg, "check", false)?;
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
             if let Some(status) = child.try_wait().map_err(|_| "Сбой проверки sing-box")?
@@ -160,14 +172,21 @@ impl Engine {
     }
 
     fn launch(&mut self, cfg: &Value) -> Result<(), String> {
-        let runtime_config;
-        let cfg = if self.tun {
-            runtime_config = crate::windows_tun::with_fresh_interface(cfg)?;
-            &runtime_config
+        let mut runtime_config = if self.tun {
+            crate::windows_tun::with_fresh_interface(cfg)?
         } else {
-            cfg
+            cfg.clone()
         };
-        self.child = Some(self.spawn(cfg, "run")?);
+        runtime_config["log"] = json!({"level": "debug", "timestamp": false});
+        let mut spawned = self.spawn(&runtime_config, "run", true)?;
+        if let Some(stdout) = spawned.stdout.take() {
+            Self::spawn_log_reader(stdout, self.log.clone());
+        }
+        if let Some(stderr) = spawned.stderr.take() {
+            Self::spawn_log_reader(stderr, self.log.clone());
+        }
+        self.child = Some(spawned);
+        let cfg = &runtime_config;
         let deadline = Instant::now() + Duration::from_secs(if self.tun { 15 } else { 4 });
         while Instant::now() < deadline {
             let child = self.child.as_mut().expect("started sing-box child");
@@ -231,8 +250,27 @@ impl Engine {
             .ok()
             .filter(|r| r.status().is_success())
             .ok_or("Не удалось переключить маршрут")?;
-        self.selected = (tag != "unavailable").then(|| tag.to_string());
+        let next = (tag != "unavailable").then(|| tag.to_string());
+        if self.selected != next {
+            if let Some(selected) = &next {
+                let latency_hint = self
+                    .latencies
+                    .get(selected)
+                    .map(|ms| format!(" ({ms}ms)"))
+                    .unwrap_or_default();
+                self.log
+                    .record_agent("PROBE", &format!("selected={selected}{latency_hint}"));
+            } else {
+                self.log
+                    .record_agent("PROBE", "all proxy candidates unavailable");
+            }
+        }
+        self.selected = next;
         Ok(())
+    }
+
+    pub fn has_selected(&mut self) -> bool {
+        self.alive() && self.selected.is_some()
     }
 
     pub fn select_candidate(&mut self, tag: &str) -> Result<(), String> {
@@ -253,14 +291,14 @@ impl Engine {
         generated: Generated,
         probe_url: &str,
         require_route: bool,
-    ) -> Result<(), String> {
+    ) -> Result<bool, String> {
         if self.alive()
             && self
                 .installed
                 .as_ref()
                 .is_some_and(|current| current.config == generated.config)
         {
-            return Ok(());
+            return Ok(false);
         }
         self.validate(&generated.config)?;
         let old_candidates: Vec<String> = self
@@ -327,7 +365,7 @@ impl Engine {
                 self.installed = None;
             }
         }
-        result
+        result.map(|()| true)
     }
 
     pub fn alive(&mut self) -> bool {
@@ -432,6 +470,86 @@ impl Engine {
             self.select(best.unwrap_or("unavailable"))?;
         }
         Ok(())
+    }
+
+    pub fn active_connections(&mut self) -> Vec<Value> {
+        if !self.alive() {
+            return Vec::new();
+        }
+        let Ok(resp) = self
+            .client
+            .get(self.url("connections"))
+            .bearer_auth(&self.token)
+            .send()
+        else {
+            return Vec::new();
+        };
+        if !resp.status().is_success() {
+            return Vec::new();
+        }
+        let Ok(body) = resp.json::<Value>() else {
+            return Vec::new();
+        };
+        let Some(items) = body["connections"].as_array() else {
+            return Vec::new();
+        };
+        items
+            .iter()
+            .filter_map(|conn| {
+                let meta = &conn["metadata"];
+                let inbound = meta["inbound"].as_str().unwrap_or_default();
+                let inbound_name = meta["inboundName"].as_str().unwrap_or_default();
+                let chains: Vec<String> = conn["chains"]
+                    .as_array()
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|v| v.as_str().map(str::to_string))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                if inbound == "probe"
+                    || inbound_name == "probe"
+                    || chains.iter().any(|c| c == "probe")
+                {
+                    return None;
+                }
+                let outbound = chains.first().map(String::as_str).unwrap_or("unknown");
+                let route = classify_outbound(outbound);
+                let host = meta["host"].as_str().unwrap_or_default().to_string();
+                let dest_ip = meta["destinationIP"].as_str().unwrap_or_default();
+                let dest_port = meta["destinationPort"].as_str().unwrap_or_default();
+                let destination = if !dest_ip.is_empty() && !dest_port.is_empty() {
+                    format!("{dest_ip}:{dest_port}")
+                } else {
+                    dest_ip.to_string()
+                };
+                let process = meta["processPath"].as_str().unwrap_or_default().to_string();
+                let network = meta["network"].as_str().unwrap_or_default().to_string();
+                let rule = conn["rule"].as_str().unwrap_or_default().to_string();
+                let rule_payload = conn["rulePayload"].as_str().unwrap_or_default();
+                let full_rule = if !rule.is_empty() && !rule_payload.is_empty() {
+                    format!("{rule}={rule_payload}")
+                } else if !rule.is_empty() {
+                    rule
+                } else {
+                    rule_payload.to_string()
+                };
+                Some(json!({
+                    "id": conn["id"].as_str().unwrap_or_default(),
+                    "host": host,
+                    "destination": destination,
+                    "network": network,
+                    "route": route,
+                    "outbound": outbound,
+                    "chains": chains,
+                    "rule": full_rule,
+                    "process": process,
+                    "upload": conn["upload"].as_u64().unwrap_or(0),
+                    "download": conn["download"].as_u64().unwrap_or(0),
+                    "start": conn["start"].as_str().unwrap_or_default(),
+                }))
+            })
+            .collect()
     }
 
     pub fn status(&self) -> Value {

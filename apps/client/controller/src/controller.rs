@@ -2,12 +2,13 @@ use std::{
     io::{ErrorKind, Read},
     net::{IpAddr, TcpListener},
     path::{Path, PathBuf},
+    sync::Arc,
     time::{Duration, Instant},
 };
 
 use reqwest::{
     blocking::{Client, RequestBuilder, Response},
-    header::IF_NONE_MATCH,
+    header::{ETAG, IF_NONE_MATCH},
     StatusCode, Url,
 };
 use serde::{Deserialize, Serialize};
@@ -20,7 +21,9 @@ use crate::{
         effective_rules, generate, generate_custom, parse_web, Action, Configuration, CustomProxy,
         Ports, Profile, ProxyListen, Rule, ServiceGroup,
     },
-    random_token, secure, windows_tun,
+    random_token, secure,
+    traffic_log::TrafficLog,
+    windows_tun,
 };
 
 pub struct Options {
@@ -54,6 +57,7 @@ fn default_base_route() -> String {
 struct Stored {
     enrollment: Option<Enrollment>,
     remote: Option<Configuration>,
+    remote_etag: Option<String>,
     previous_ack: u64,
     local: Vec<Rule>,
     local_groups: Vec<ServiceGroup>,
@@ -89,6 +93,7 @@ impl Default for Stored {
         Self {
             enrollment: None,
             remote: None,
+            remote_etag: None,
             previous_ack: 0,
             local: Vec::new(),
             local_groups: Vec::new(),
@@ -115,6 +120,7 @@ struct Controller {
     http_local_tls: Client,
     engine: Engine,
     engine_token: String,
+    log: Arc<TrafficLog>,
     online: bool,
     last_error: Option<String>,
     tun_conflict: Option<String>,
@@ -313,6 +319,17 @@ pub fn serve(options: Options) -> Result<(), String> {
         control: free_port(&reserved)?,
         listen,
     };
+    let log = Arc::new(TrafficLog::new(&options.directory));
+    log.record_agent(
+        "AGENT",
+        &format!(
+            "started tun={} strict={} proxy_port={} linked={}",
+            options.tun,
+            options.strict,
+            ports.proxy,
+            state.enrollment.is_some()
+        ),
+    );
     let engine_token = random_token()?;
     let engine = Engine::new(
         options.binary.clone(),
@@ -320,6 +337,7 @@ pub fn serve(options: Options) -> Result<(), String> {
         engine_token.clone(),
         options.tun,
         options.strict,
+        log.clone(),
     )?;
     let http = build_http_client(false, options.tun, options.strict)?;
     let http_local_tls = build_http_client(true, options.tun, options.strict)?;
@@ -337,6 +355,7 @@ pub fn serve(options: Options) -> Result<(), String> {
         http_local_tls,
         engine,
         engine_token,
+        log,
         online: false,
         last_error: None,
         tun_conflict: None,
@@ -524,13 +543,22 @@ impl Controller {
                     .as_ref()
                     .map(|r| r.probe_url.as_str())
                     .unwrap_or("https://cp.cloudflare.com/generate_204");
-                self.engine.replace(generated, probe_url, verify)?;
-                if self.options.tun && !was_alive {
+                let restarted = self.engine.replace(generated, probe_url, verify)?;
+                self.log.record_agent(
+                    "AGENT",
+                    &format!(
+                        "apply mode=custom profile={:?} enabled=true restarted={restarted}",
+                        state.profile
+                    ),
+                );
+                if self.options.tun && (restarted || !was_alive) {
                     windows_tun::flush_dns_cache();
                     self.tun_conflict = windows_tun::detect_conflicting_tun();
                 }
             } else {
                 self.engine.clear();
+                self.log
+                    .record_agent("AGENT", "apply mode=custom enabled=false");
                 if self.options.tun && was_alive {
                     self.tun_conflict = None;
                     windows_tun::flush_dns_cache();
@@ -565,13 +593,28 @@ impl Controller {
                     self.options.strict,
                 )?;
             }
-            self.engine.replace(generated, &remote.probe_url, verify)?;
-            if self.options.tun && !was_alive {
+            let restarted = self.engine.replace(generated, &remote.probe_url, verify)?;
+            self.log.record_agent(
+                "AGENT",
+                &format!(
+                    "apply mode=subscription rev={} profile={:?} enabled=true restarted={restarted}",
+                    remote.revision, state.profile
+                ),
+            );
+            if self.options.tun && (restarted || !was_alive) {
                 windows_tun::flush_dns_cache();
                 self.tun_conflict = windows_tun::detect_conflicting_tun();
             }
         } else {
             self.engine.clear();
+            self.log.record_agent(
+                "AGENT",
+                &format!(
+                    "apply stopped enabled={} linked={}",
+                    state.enabled,
+                    state.enrollment.is_some()
+                ),
+            );
             if self.options.tun && was_alive {
                 self.tun_conflict = None;
                 windows_tun::flush_dns_cache();
@@ -674,8 +717,12 @@ impl Controller {
                 self.sync_delay = Duration::from_secs(10);
             }
             Err(error) => {
+                self.sync_delay = (self.sync_delay * 2).min(Duration::from_secs(30));
+                self.log.record_agent(
+                    "SYNC",
+                    &format!("error: {error} (retry in {}s)", self.sync_delay.as_secs()),
+                );
                 self.last_error = Some(error);
-                self.sync_delay = (self.sync_delay * 2).min(Duration::from_secs(120));
             }
         }
         self.next_sync = Instant::now() + self.sync_delay;
@@ -685,14 +732,16 @@ impl Controller {
         let Some(e) = self.state.enrollment.clone() else {
             return Ok(());
         };
+        let was_online = self.online;
         let config_url = Self::endpoint(&e, "config")?;
         let app_version =
             option_env!("HOMEPROXY_RELEASE_VERSION").unwrap_or(env!("CARGO_PKG_VERSION"));
-        let etag = self
-            .state
-            .remote
-            .as_ref()
-            .map(|current| format!("\"{}-{}\"", current.device_id, current.revision));
+        let etag = self.state.remote_etag.clone().or_else(|| {
+            self.state
+                .remote
+                .as_ref()
+                .map(|current| format!("\"{}-{}\"", current.device_id, current.revision))
+        });
         self.online = false;
         let response = self
             .send_request(&config_url, |client| {
@@ -705,11 +754,17 @@ impl Controller {
                 }
                 req
             })
-            .map_err(|_| "Сервер недоступен. Используется сохранённая конфигурация")?;
+            .map_err(|err| {
+                let host = e.url.host_str().unwrap_or("server");
+                self.log
+                    .record_agent("SYNC", &format!("request failed ({host}): {err}"));
+                "Сервер недоступен. Используется сохранённая конфигурация".to_string()
+            })?;
         self.online = matches!(response.status(), StatusCode::OK | StatusCode::NOT_MODIFIED);
         match response.status() {
             StatusCode::UNAUTHORIZED => {
                 self.engine.clear();
+                self.log.record_agent("SYNC", "revoked (401 unauthorized)");
                 let next = Stored {
                     local: self.state.local.clone(),
                     proxy_listen: self.state.proxy_listen.clone(),
@@ -721,18 +776,22 @@ impl Controller {
                 self.state = next;
                 return Err("Сервер отозвал доступ устройства".into());
             }
-            StatusCode::NOT_MODIFIED => (),
+            StatusCode::NOT_MODIFIED => {
+                if !was_online {
+                    let rev = self.state.remote.as_ref().map(|r| r.revision).unwrap_or(0);
+                    self.log
+                        .record_agent("SYNC", &format!("online (unchanged rev={rev})"));
+                }
+            }
             StatusCode::OK => {
+                let next_etag = response
+                    .headers()
+                    .get(ETAG)
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_string);
                 let mut config: Configuration = response_json(response)?;
                 parse_web(&config.probe_url, self.options.allow_loopback_http)?;
-                if config.api != 1
-                    || config.revision == 0
-                    || config.proxies.len() > 16
-                    || config.rules.len() > 4096
-                    || self.state.remote.as_ref().is_some_and(|old| {
-                        old.device_id != config.device_id || old.revision >= config.revision
-                    })
-                {
+                if !is_compatible_remote_config(self.state.remote.as_ref(), &config) {
                     return Err("Версия конфигурации несовместима".into());
                 }
                 for rule in &mut config.rules {
@@ -749,20 +808,43 @@ impl Controller {
                         entry.normalize()?;
                     }
                 }
-                let verify = self.state.remote.as_ref().is_some_and(|old| {
-                    let removed = old.proxies.iter().any(|known| {
-                        !config
-                            .proxies
-                            .iter()
-                            .any(|candidate| candidate.id == known.id)
+                let verify = self.engine.has_selected()
+                    && self.state.remote.as_ref().is_some_and(|old| {
+                        let removed = old.proxies.iter().any(|known| {
+                            !config
+                                .proxies
+                                .iter()
+                                .any(|candidate| candidate.id == known.id)
+                        });
+                        !removed && (old.home != config.home || old.proxies != config.proxies)
                     });
-                    !removed && (old.home != config.home || old.proxies != config.proxies)
-                });
+                let new_rev = config.revision;
+                let groups_len = config.groups.len();
+                let rules_len = config.rules.len();
+                let proxies_len = config.proxies.len();
                 let mut next = self.state.clone();
+                if next
+                    .remote
+                    .as_ref()
+                    .is_some_and(|old| old.revision > new_rev)
+                {
+                    next.previous_ack = 0;
+                }
                 next.remote = Some(config);
+                next.remote_etag = next_etag;
                 self.commit(next, verify)?;
+                self.log.record_agent(
+                    "SYNC",
+                    &format!(
+                        "applied rev={new_rev} groups={groups_len} rules={rules_len} proxies={proxies_len} verify={verify}"
+                    ),
+                );
             }
-            _ => return Err("Сервер временно не может выдать настройки".into()),
+            status => {
+                self.log
+                    .record_agent("SYNC", &format!("unexpected server status {status}"));
+                return Err("Сервер временно не может выдать настройки".into());
+            }
         }
         if let Some(revision) = self
             .state
@@ -889,6 +971,7 @@ impl Controller {
             "custom": self.state.custom,
             "error": self.last_error,
             "tunConflict": self.tun_conflict,
+            "logPath": self.log.path().to_string_lossy(),
             "rules": self.state.local,
             "localGroups": self.state.local_groups,
             "remoteRules": remote.map(|r| &r.rules),
@@ -930,6 +1013,9 @@ impl Controller {
                 if next.enabled && next.routing_mode == "off" {
                     next.routing_mode = "auto".into();
                 }
+                if next.enabled && next.enrollment.is_some() {
+                    self.next_sync = Instant::now();
+                }
                 self.commit(next, false)?;
             }
             "quick-mode" => {
@@ -960,6 +1046,9 @@ impl Controller {
                     }
                     _ => return Err("Неверный быстрый режим".into()),
                 }
+                if next.enabled && next.enrollment.is_some() {
+                    self.next_sync = Instant::now();
+                }
                 self.commit(next, false)?;
             }
             "set-config-mode" => {
@@ -968,6 +1057,9 @@ impl Controller {
                     return Err("Неверный источник конфигурации".into());
                 }
                 next.config_mode = mode.into();
+                if mode == "subscription" && next.enrollment.is_some() {
+                    self.next_sync = Instant::now();
+                }
                 self.commit(next, false)?;
             }
             "save-custom-proxy" => {
@@ -1181,6 +1273,19 @@ impl Controller {
                 self.next_sync = Instant::now();
             }
             "list-apps" => return Ok(json!(crate::processes::running()?)),
+            "logs" => {
+                let limit = data["limit"].as_u64().unwrap_or(200) as usize;
+                let mut payload = self.log.snapshot(limit);
+                payload["active"] = json!(self.engine.active_connections());
+                return Ok(payload);
+            }
+            "logs-clear" => {
+                self.log.clear()?;
+                return Ok(json!({
+                    "ok": true,
+                    "path": self.log.path().to_string_lossy(),
+                }));
+            }
             "explain" => {
                 let host = data["host"]
                     .as_str()
@@ -1291,6 +1396,14 @@ impl Controller {
         }
         Ok(self.status())
     }
+}
+
+fn is_compatible_remote_config(old: Option<&Configuration>, next: &Configuration) -> bool {
+    next.api == 1
+        && next.revision > 0
+        && next.proxies.len() <= 16
+        && next.rules.len() <= 4096
+        && !old.is_some_and(|prev| prev.device_id != next.device_id)
 }
 
 fn cidr_contains(cidr: &str, ip: std::net::IpAddr) -> bool {
@@ -1504,5 +1617,53 @@ mod link_tests {
         };
         let untouched = super::effective_remote_for_local_server(&base_remote, Some(&remote_env));
         assert_eq!(untouched.home.host, "home.example.com");
+    }
+
+    #[test]
+    fn allows_same_or_restored_revision_for_same_device() {
+        use crate::policy::{Configuration, ServerEndpoint};
+
+        let make_cfg = |device_id: &str, revision: u64| Configuration {
+            client_updates_paused: false,
+            can_edit_global: true,
+            api: 1,
+            device_id: device_id.into(),
+            revision,
+            rules: vec![],
+            groups: vec![],
+            home: ServerEndpoint {
+                host: "home.example.com".into(),
+                port: 8444,
+                id: "id-1".into(),
+                direct_id: "dir-1".into(),
+                server_name: "www.cloudflare.com".into(),
+                public_key: "pub".into(),
+                short_id: "01234567".into(),
+            },
+            proxies: vec![],
+            probe_url: "https://www.gstatic.com/generate_204".into(),
+        };
+
+        let current = make_cfg("dev-1", 10);
+        assert!(super::is_compatible_remote_config(
+            Some(&current),
+            &make_cfg("dev-1", 11)
+        ));
+        assert!(super::is_compatible_remote_config(
+            Some(&current),
+            &make_cfg("dev-1", 10)
+        ));
+        assert!(super::is_compatible_remote_config(
+            Some(&current),
+            &make_cfg("dev-1", 5)
+        ));
+        assert!(!super::is_compatible_remote_config(
+            Some(&current),
+            &make_cfg("dev-2", 11)
+        ));
+        assert!(!super::is_compatible_remote_config(
+            Some(&current),
+            &make_cfg("dev-1", 0)
+        ));
     }
 }

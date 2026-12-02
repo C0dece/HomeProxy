@@ -91,6 +91,22 @@ mod server_stubs {
     pub async fn server_firewall_allow() -> Result<bool, String> {
         Err(UNSUPPORTED.into())
     }
+    #[tauri::command]
+    pub async fn open_logs_folder() -> Result<(), String> {
+        Err(UNSUPPORTED.into())
+    }
+}
+
+#[cfg(windows)]
+#[tauri::command]
+async fn open_logs_folder() -> Result<(), String> {
+    let dir = default_dir()?.join("logs");
+    std::fs::create_dir_all(&dir).map_err(|_| "Не удалось создать папку логов".to_string())?;
+    std::process::Command::new("explorer.exe")
+        .arg(&dir)
+        .spawn()
+        .map_err(|_| "Не удалось открыть папку логов".to_string())?;
+    Ok(())
 }
 
 #[cfg(windows)]
@@ -174,6 +190,7 @@ async fn agent_command(
             }
             if changed {
                 windows_autostart::save_settings(&stored)?;
+                refresh_tray_menu(&app);
             }
             Ok(desktop_settings_payload(&stored))
         })
@@ -273,31 +290,64 @@ fn tray_quick_mode(app: &tauri::AppHandle, mode: &'static str) {
 }
 
 #[cfg(not(target_os = "android"))]
-fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
+const MAIN_TRAY_ID: &str = "main-tray";
+
+#[cfg(not(target_os = "android"))]
+fn tray_includes_server_restart() -> bool {
+    #[cfg(windows)]
+    {
+        windows_autostart::effective_app_mode().as_deref() == Some("server")
+            && windows_autostart::server_binary_available()
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+#[cfg(not(target_os = "android"))]
+fn build_tray_menu<R: tauri::Runtime, M: tauri::Manager<R>>(
+    manager: &M,
+    include_server_restart: bool,
+) -> tauri::Result<tauri::menu::Menu<R>> {
     use tauri::menu::{MenuBuilder, MenuItemBuilder, PredefinedMenuItem};
+
+    let open = MenuItemBuilder::with_id("open", "Открыть HomeProxy").build(manager)?;
+    let mode_off = MenuItemBuilder::with_id("mode_off", "Выкл").build(manager)?;
+    let mode_rules = MenuItemBuilder::with_id("mode_rules", "Авто").build(manager)?;
+    let mode_all = MenuItemBuilder::with_id("mode_all", "Весь трафик").build(manager)?;
+    let quit = MenuItemBuilder::with_id("quit", "Выход").build(manager)?;
+    let mut builder = MenuBuilder::new(manager)
+        .item(&open)
+        .item(&PredefinedMenuItem::separator(manager)?)
+        .item(&mode_off)
+        .item(&mode_rules)
+        .item(&mode_all)
+        .item(&PredefinedMenuItem::separator(manager)?);
+    if include_server_restart {
+        let restart_server =
+            MenuItemBuilder::with_id("restart_server", "Перезапустить сервер").build(manager)?;
+        builder = builder.item(&restart_server);
+    }
+    builder.item(&quit).build()
+}
+
+#[cfg(windows)]
+fn refresh_tray_menu(app: &tauri::AppHandle) {
+    if let Some(tray) = app.tray_by_id(MAIN_TRAY_ID) {
+        if let Ok(menu) = build_tray_menu(app, tray_includes_server_restart()) {
+            let _ = tray.set_menu(Some(menu));
+        }
+    }
+}
+
+#[cfg(not(target_os = "android"))]
+fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
     use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 
-    let open = MenuItemBuilder::with_id("open", "Открыть HomeProxy").build(app)?;
-    let mode_off = MenuItemBuilder::with_id("mode_off", "Выкл").build(app)?;
-    let mode_rules = MenuItemBuilder::with_id("mode_rules", "Авто").build(app)?;
-    let mode_all = MenuItemBuilder::with_id("mode_all", "Весь трафик").build(app)?;
-    let restart_server =
-        MenuItemBuilder::with_id("restart_server", "Перезапустить сервер").build(app)?;
-    let quit = MenuItemBuilder::with_id("quit", "Выход").build(app)?;
-    let menu = MenuBuilder::new(app)
-        .items(&[
-            &open,
-            &PredefinedMenuItem::separator(app)?,
-            &mode_off,
-            &mode_rules,
-            &mode_all,
-            &PredefinedMenuItem::separator(app)?,
-            &restart_server,
-            &quit,
-        ])
-        .build()?;
+    let menu = build_tray_menu(app, tray_includes_server_restart())?;
 
-    let mut builder = TrayIconBuilder::new()
+    let mut builder = TrayIconBuilder::with_id(MAIN_TRAY_ID)
         .menu(&menu)
         .tooltip("HomeProxy")
         .show_menu_on_left_click(false)
@@ -485,30 +535,25 @@ pub fn run() {
             windows_server::start_watchdog();
             let handle = app.handle().clone();
             tauri::async_runtime::spawn(async move {
-                let mode = windows_autostart::effective_app_mode();
                 let current_settings = windows_autostart::load_settings();
-                if mode.as_deref() == Some("server") && windows_autostart::server_binary_available()
-                {
-                    let sync_handle = handle.clone();
-                    let _ = tauri::async_runtime::spawn_blocking(move || {
-                        if start_local_agent().is_ok() {
-                            if let Ok(dir) = default_dir() {
-                                if let Ok(status) =
-                                    control(&dir, CONTROL_PORT, "status", &Value::Null)
-                                {
-                                    if status["linked"] == true {
-                                        if let Ok(synced) =
-                                            control(&dir, CONTROL_PORT, "sync", &Value::Null)
-                                        {
-                                            let _ = sync_handle.emit("agent-updated", synced);
-                                        }
+                let sync_handle = handle.clone();
+                let _ = tauri::async_runtime::spawn_blocking(move || {
+                    if start_local_agent().is_ok() {
+                        if let Ok(dir) = default_dir() {
+                            if let Ok(status) = control(&dir, CONTROL_PORT, "status", &Value::Null)
+                            {
+                                if status["linked"] == true {
+                                    if let Ok(synced) =
+                                        control(&dir, CONTROL_PORT, "sync", &Value::Null)
+                                    {
+                                        let _ = sync_handle.emit("agent-updated", synced);
                                     }
                                 }
                             }
                         }
-                    })
-                    .await;
-                }
+                    }
+                })
+                .await;
                 if current_settings.auto_connect {
                     let _ = tauri::async_runtime::spawn_blocking(move || {
                         if start_local_agent().is_ok() {
@@ -562,7 +607,8 @@ pub fn run() {
         windows_server::export_server_bundle,
         windows_server::restore_server_bundle,
         windows_server::server_firewall_status,
-        windows_server::server_firewall_allow
+        windows_server::server_firewall_allow,
+        open_logs_folder
     ]);
     #[cfg(all(not(target_os = "android"), not(windows)))]
     let builder = builder.invoke_handler(tauri::generate_handler![
@@ -583,7 +629,8 @@ pub fn run() {
         server_stubs::export_server_bundle,
         server_stubs::restore_server_bundle,
         server_stubs::server_firewall_status,
-        server_stubs::server_firewall_allow
+        server_stubs::server_firewall_allow,
+        server_stubs::open_logs_folder
     ]);
     builder
         .run(tauri::generate_context!())

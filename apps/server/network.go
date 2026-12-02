@@ -873,6 +873,9 @@ func (s *server) putNetwork(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	if tHost != curTHost || tPort != curTPort {
+		_, _ = s.db.Exec("UPDATE state SET revision = revision + 1")
+	}
 	s.cfgMu.Lock()
 	s.cfg.Listen = nextListen
 	s.cfg.TunnelListen = nextTunnelListen

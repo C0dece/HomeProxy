@@ -1,8 +1,8 @@
 <script lang="ts">
   import {
     ChevronDown, ChevronRight, CirclePower, Copy, Download, Eye, EyeOff,
-    Globe, HardDrive, KeyRound, Layers, LayoutDashboard, Monitor, Plus,
-    RefreshCw, Router, Server, Settings, Shield, X
+    FolderOpen, Globe, HardDrive, KeyRound, Layers, LayoutDashboard, Monitor, Plus,
+    RefreshCw, Router, ScrollText, Server, Settings, Shield, Trash2, X
   } from 'lucide-svelte'
   import { invoke } from '@tauri-apps/api/core'
   import { listen } from '@tauri-apps/api/event'
@@ -31,6 +31,12 @@
     appDir: string
   }
   type RecentDomain = { domain: string; rule: string; chain: string; lastSeen: number; count: number }
+  type ConnLogItem = { time: string; route: string; outbound: string; target: string; inbound: string; rule?: string }
+  type ActiveConnItem = {
+    id: string; host: string; destination: string; network: string; route: string;
+    outbound: string; chains: string[]; rule: string; process: string; upload: number; download: number
+  }
+  type LogsPayload = { path: string; lines: string[]; connections: ConnLogItem[]; active: ActiveConnItem[] }
 
   type Status = {
     platform?: 'android'
@@ -60,6 +66,7 @@
     autoBaseRoute?: AutoBaseRoute
     error: string | null
     tunConflict?: string | null
+    logPath?: string
     rules: Rule[]
     localGroups?: ServiceGroup[]
     remoteRules: Rule[] | null
@@ -89,7 +96,7 @@
 
   let data = $state<Status>()
   let android = $derived(data?.platform === 'android')
-  type TabId = 'home' | 'resources' | 'settings' | 'srv-overview' | 'srv-resources' | 'srv-proxies' | 'srv-access'
+  type TabId = 'home' | 'resources' | 'logs' | 'settings' | 'srv-overview' | 'srv-resources' | 'srv-proxies' | 'srv-access'
   let tab = $state<TabId>('home')
   let settingsSub = $state<'agent' | 'server'>('agent')
   let androidResSub = $state<'groups' | 'live'>('groups')
@@ -163,15 +170,17 @@
       ? 'Главная'
       : tab === 'resources'
         ? (isServerMode ? 'Ресурсы ПК' : 'Ресурсы')
-        : tab === 'srv-overview'
-          ? 'Обзор сервера'
-          : tab === 'srv-resources'
-            ? 'Общие ресурсы'
-            : tab === 'srv-proxies'
-              ? 'Прокси-узлы'
-              : tab === 'srv-access'
-                ? 'Доступ и ссылки'
-                : 'Настройки'
+        : tab === 'logs'
+          ? 'Логи и подключения'
+          : tab === 'srv-overview'
+            ? 'Обзор сервера'
+            : tab === 'srv-resources'
+              ? 'Общие ресурсы'
+              : tab === 'srv-proxies'
+                ? 'Прокси-узлы'
+                : tab === 'srv-access'
+                  ? 'Доступ и ссылки'
+                  : 'Настройки'
   )
   let apps = $state<Application[]>([])
   let appSearch = $state('')
@@ -192,6 +201,16 @@
   let explanation = $state<{ action: Action; scope: string; groupName?: string | null; rule: Rule | null }>()
   let update = $state<Update>()
   let channel = $state('stable')
+  let logsData = $state<LogsPayload | null>(null)
+  let logsFilter = $state<'all' | 'conn' | 'sync'>('all')
+  let logsLoading = $state(false)
+  let lastSilentSyncAt = 0
+
+  let filteredLogLines = $derived((logsData?.lines ?? []).filter(line => {
+    if (logsFilter === 'conn') return line.includes(' [CONN] ')
+    if (logsFilter === 'sync') return line.includes(' [SYNC] ') || line.includes(' [AGENT] ') || line.includes(' [CORE] ') || line.includes(' [PROBE] ')
+    return true
+  }))
 
   let configMode = $derived<ConfigMode>(data?.configMode ?? 'subscription')
   let routingMode = $derived<RoutingMode>(data?.routingMode ?? (!data?.enabled ? 'off' : data.profile === 'DIRECT_INTERNET' ? 'auto' : 'all'))
@@ -779,6 +798,94 @@
     } catch { /* ignore */ }
   }
 
+  async function silentSync() {
+    if (busy || pendingQuick > 0 || android || !data?.linked) return
+    const now = Date.now()
+    if (now - lastSilentSyncAt < 3000) return
+    lastSilentSyncAt = now
+    try {
+      const updated = await talk<Status>('sync')
+      if (!busy && pendingQuick === 0) {
+        data = updated
+        syncForms(updated)
+      }
+    } catch { /* ignore */ }
+  }
+
+  function routeBadgeLabel(route: string): string {
+    if (route === 'PROXY') return 'Прокси'
+    if (route === 'DIRECT') return 'Прямой'
+    if (route === 'SERVER_DIRECT') return 'Сервер'
+    if (route === 'BLOCK') return 'Блок'
+    return route
+  }
+
+  function routeBadgeClass(route: string): string {
+    if (route === 'BLOCK') return 'block'
+    if (route === 'DIRECT' || route === 'SERVER_DIRECT') return 'direct'
+    return 'proxy'
+  }
+
+  async function loadLogs(silent = false) {
+    if (android) return
+    if (!silent) logsLoading = true
+    try {
+      logsData = await talk<LogsPayload>('logs', { limit: 250 })
+    } catch (failure) {
+      if (!silent) error = String(failure)
+    } finally {
+      if (!silent) logsLoading = false
+    }
+  }
+
+  async function clearLogs() {
+    if (android || busy) return
+    try {
+      await talk('logs-clear')
+      await loadLogs(true)
+      notify('Логи очищены', 'info')
+    } catch (failure) {
+      error = String(failure)
+    }
+  }
+
+  async function copyLogsForAi() {
+    await loadLogs(true)
+    const activeLines = (logsData?.active ?? []).map(c => {
+      const target = c.host ? `${c.host} (${c.destination || '-'})` : (c.destination || '-')
+      const proc = c.process ? ` | proc=${c.process}` : ''
+      const rule = c.rule ? ` | rule=${c.rule}` : ''
+      return `ACTIVE ${c.route} (${c.outbound}) | ${target}${proc}${rule}`
+    })
+    const tail = (logsData?.lines ?? []).slice(-120)
+    const report = [
+      `HomeProxy Diagnostics`,
+      `mode=${appMode ?? 'unknown'} tun=${Boolean(data?.tun)} routing=${routingMode} base=${autoBaseRoute} rev=${data?.revision ?? 'none'} online=${Boolean(data?.online)} selected=${data?.route?.selected ?? 'none'}`,
+      `log_file=${logsData?.path || data?.logPath || 'unavailable'}`,
+      data?.error ? `agent_error=${data.error}` : '',
+      '',
+      `=== ACTIVE CONNECTIONS (${activeLines.length}) ===`,
+      ...(activeLines.length ? activeLines : ['(none)']),
+      '',
+      `=== AGENT LOG TAIL (${tail.length}) ===`,
+      ...(tail.length ? tail : ['(empty)'])
+    ].filter(Boolean).join('\n')
+    try {
+      await navigator.clipboard.writeText(report)
+      notify('Логи скопированы для AI', 'success')
+    } catch {
+      notify('Не удалось скопировать в буфер', 'warn')
+    }
+  }
+
+  async function openLogsFolder() {
+    try {
+      await invoke('open_logs_folder')
+    } catch (failure) {
+      error = String(failure)
+    }
+  }
+
   async function handleLocalLink(force: boolean) {
     if (busy) return
     busy = true
@@ -890,6 +997,7 @@
       if (result) {
         data = result
         syncForms(result)
+        if (result.linked && !android) void silentSync()
       }
     } catch (failure) {
       error = String(failure)
@@ -933,19 +1041,29 @@
       if (!busy && !updateBusy && tab === 'settings') {
         void talk<Update>('update-status').then(value => update = value).catch(() => {})
       }
+      if (!busy && !android && tab === 'logs') {
+        void loadLogs(true)
+      }
       if (!busy && android && tab === 'resources' && androidResSub === 'live') {
         void talk<{ domains: RecentDomain[] }>('recent-domains').then(value => recentDomains = value.domains).catch(() => {})
       }
     }
 
     function resumed() {
-      if ((android || tab === 'settings') && !document.hidden) refresh()
+      if (!document.hidden) {
+        refresh()
+        if (!android && data?.linked && Date.now() - lastSilentSyncAt >= 10_000) {
+          void silentSync()
+        }
+      }
     }
     const timer = setInterval(refresh, 4000)
     document.addEventListener('visibilitychange', resumed)
+    window.addEventListener('focus', resumed)
     return () => {
       clearInterval(timer)
       document.removeEventListener('visibilitychange', resumed)
+      window.removeEventListener('focus', resumed)
       stopListen?.()
       stopUpdateListen?.()
     }
@@ -1138,6 +1256,9 @@
             </button>
 
             <span class="aside-group-label">Система</span>
+            <button type="button" class:current={tab === 'logs'} aria-current={tab === 'logs' ? 'page' : undefined} onclick={() => { tab = 'logs'; void loadLogs() }}>
+              <ScrollText size={15} /> Логи
+            </button>
             <button type="button" class:current={tab === 'settings'} aria-current={tab === 'settings' ? 'page' : undefined} onclick={() => { tab = 'settings'; void run('update-status') }}>
               <Settings size={15} /> Настройки
             </button>
@@ -1147,6 +1268,9 @@
             </button>
             <button type="button" class:current={tab === 'resources'} aria-current={tab === 'resources' ? 'page' : undefined} onclick={() => tab = 'resources'}>
               <Layers size={15} /> Ресурсы
+            </button>
+            <button type="button" class:current={tab === 'logs'} aria-current={tab === 'logs' ? 'page' : undefined} onclick={() => { tab = 'logs'; void loadLogs() }}>
+              <ScrollText size={15} /> Логи
             </button>
             <button type="button" class:current={tab === 'settings'} aria-current={tab === 'settings' ? 'page' : undefined} onclick={() => { tab = 'settings'; void run('update-status') }}>
               <Settings size={15} /> Настройки
@@ -1257,6 +1381,23 @@
               <button type="button" class="primary small" onclick={openAddResourceModal}>
                 <Plus size={14} /> Добавить ресурс
               </button>
+            {:else if tab === 'logs'}
+              <div class="flex logs-actions">
+                <button type="button" class="primary small" onclick={() => void copyLogsForAi()}>
+                  <Copy size={14} /> Копировать для AI
+                </button>
+                {#if data.windows}
+                  <button type="button" class="small" onclick={() => void openLogsFolder()}>
+                    <FolderOpen size={14} /> Открыть папку
+                  </button>
+                {/if}
+                <button type="button" class="small" disabled={logsLoading} onclick={() => void loadLogs()}>
+                  <RefreshCw size={14} /> Обновить
+                </button>
+                <button type="button" class="small ghost danger" onclick={() => void clearLogs()}>
+                  <Trash2 size={14} /> Очистить
+                </button>
+              </div>
             {/if}
           </div>
         {/if}
@@ -1984,6 +2125,85 @@
           {/if}
         </div>
 
+      {:else if tab === 'logs' && !android}
+        <div class="stack logs-panel">
+          <section class="hp-card logs-meta-bar">
+            <div class="card-head">
+              <span class="section-title">Файл журнала для AI и диагностики</span>
+              <small class="mono muted log-path-text" title={logsData?.path || data.logPath || ''}>
+                {logsData?.path || data.logPath || 'Файл будет создан при запуске агента'}
+              </small>
+            </div>
+            <span class="count-tag mono">{logsData?.lines?.length ?? 0} строк</span>
+          </section>
+
+          <section class="hp-card flush">
+            <div class="card-bar between">
+              <span class="section-title">Подключения в реальном времени</span>
+              <span class="count-tag mono">
+                {(logsData?.active?.length ?? 0)} активн. · {(logsData?.connections?.length ?? 0)} в истории
+              </span>
+            </div>
+            <div class="list-divide conn-list">
+              {#each (logsData?.active ?? []).slice(0, 30) as conn (conn.id || `${conn.host}-${conn.destination}`)}
+                <div class="conn-row between">
+                  <div class="flex conn-left">
+                    <span class="route-pill {routeBadgeClass(conn.route)}">{routeBadgeLabel(conn.route)}</span>
+                    <span class="mono conn-target" title={conn.host || conn.destination}>
+                      {conn.host || conn.destination || '—'}
+                    </span>
+                    <span class="type-chip mono">{conn.outbound}</span>
+                  </div>
+                  <div class="flex conn-right">
+                    {#if conn.process}
+                      <small class="mono muted conn-meta" title={conn.process}>{conn.process.split('\\').pop()?.split('/').pop() || conn.process}</small>
+                    {/if}
+                    {#if conn.rule}
+                      <small class="mono muted conn-meta" title={conn.rule}>{conn.rule}</small>
+                    {/if}
+                    <span class="type-chip live-chip">live</span>
+                  </div>
+                </div>
+              {/each}
+              {#each (logsData?.connections ?? []).slice(0, 80) as item, idx (`${item.time}-${item.target}-${idx}`)}
+                <div class="conn-row between">
+                  <div class="flex conn-left">
+                    <span class="route-pill {routeBadgeClass(item.route)}">{routeBadgeLabel(item.route)}</span>
+                    <span class="mono conn-target" title={item.target}>{item.target}</span>
+                    <span class="type-chip mono">{item.outbound}</span>
+                  </div>
+                  <div class="flex conn-right">
+                    {#if item.rule}
+                      <small class="mono muted conn-meta" title={item.rule}>{item.rule}</small>
+                    {/if}
+                    <small class="mono muted">{item.time.slice(11)}</small>
+                  </div>
+                </div>
+              {:else}
+                {#if !(logsData?.active?.length)}
+                  <p class="empty pad">Пока нет зафиксированных подключений. Откройте сайт или включите прокси.</p>
+                {/if}
+              {/each}
+            </div>
+          </section>
+
+          <section class="hp-card flush">
+            <div class="card-bar between">
+              <span class="section-title">Журнал агента (agent.log)</span>
+              <div class="hp-segmented mini logs-filter-seg">
+                <button type="button" class:active={logsFilter === 'all'} onclick={() => logsFilter = 'all'}>Все</button>
+                <button type="button" class:active={logsFilter === 'conn'} onclick={() => logsFilter = 'conn'}>Подключения</button>
+                <button type="button" class:active={logsFilter === 'sync'} onclick={() => logsFilter = 'sync'}>Синк и ошибки</button>
+              </div>
+            </div>
+            {#if filteredLogLines.length}
+              <pre class="log-viewer mono">{filteredLogLines.join('\n')}</pre>
+            {:else}
+              <p class="empty pad">Записи по выбранному фильтру отсутствуют.</p>
+            {/if}
+          </section>
+        </div>
+
       {:else if tab === 'settings'}
         <div class="stack settings-panel">
           {#if data.windows && desktop}
@@ -2650,7 +2870,7 @@
     gap: 16px;
     align-content: start;
   }
-  .page-title { min-height: 34px; }
+  .page-title { min-height: 34px; flex-wrap: wrap; gap: 12px; }
   .page-title h1 { font-size: 1.3rem; font-weight: 600; color: #FFFFFF; margin: 0; }
   .mobile-frame .stage-body { padding: 14px; padding-bottom: 84px; }
 
@@ -2914,6 +3134,56 @@
   .adv-form { margin-top: 10px; gap: 10px; }
   .full-w { width: 100%; }
   .diag-res { font-size: .8rem; color: #E4E4E7; font-weight: 500; }
+
+  .logs-panel { gap: 16px; }
+  .logs-actions { gap: 8px; flex-wrap: wrap; }
+  .logs-meta-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 12px 16px;
+  }
+  .logs-meta-bar .card-head { min-width: 0; flex: 1; }
+  .log-path-text {
+    display: block;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-size: .74rem;
+  }
+  .conn-list { max-height: 320px; overflow-y: auto; }
+  .conn-row { padding: 8px 16px; gap: 12px; font-size: .78rem; }
+  .conn-left { min-width: 0; flex: 1; gap: 8px; flex-wrap: nowrap; }
+  .conn-right { flex: none; gap: 8px; max-width: 45%; flex-wrap: nowrap; }
+  .logs-filter-seg { grid-auto-flow: column; grid-auto-columns: max-content; }
+  .conn-target {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    color: #F4F4F5;
+  }
+  .conn-meta {
+    max-width: 190px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-size: .7rem;
+  }
+  .live-chip { background: rgba(16, 185, 129, 0.14); color: #6EE7B7; }
+  .log-viewer {
+    margin: 0;
+    padding: 12px 16px;
+    max-height: 360px;
+    overflow: auto;
+    font-size: .74rem;
+    line-height: 1.5;
+    color: #E4E4E7;
+    background: #09090B;
+    white-space: pre-wrap;
+    word-break: break-word;
+  }
 
   .bottom-nav {
     position: sticky;

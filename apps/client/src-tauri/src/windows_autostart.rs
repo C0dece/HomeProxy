@@ -59,8 +59,9 @@ pub fn effective_app_mode() -> Option<String> {
         }
     }
     if server_binary_available()
-        && crate::windows_server::resolve_server_dir()
-            .is_ok_and(|dir| dir.join("server.json").is_file() || dir.join("data").join("homeproxy.sqlite").is_file())
+        && crate::windows_server::resolve_server_dir().is_ok_and(|dir| {
+            dir.join("server.json").is_file() || dir.join("data").join("homeproxy.sqlite").is_file()
+        })
     {
         return Some("server".to_string());
     }

@@ -390,12 +390,7 @@ async fn revoke_duplicate_local_devices(
     label: &str,
 ) {
     let state_url = format!("{base_url}/api/v1/admin/state");
-    let Ok(resp) = client
-        .get(state_url)
-        .bearer_auth(admin_token)
-        .send()
-        .await
-    else {
+    let Ok(resp) = client.get(state_url).bearer_auth(admin_token).send().await else {
         return;
     };
     if !resp.status().is_success() {
@@ -408,12 +403,14 @@ async fn revoke_duplicate_local_devices(
         return;
     };
     for device in devices {
-        if device["label"].as_str() == Some(label)
-            && device["status"].as_str() != Some("revoked")
-        {
+        if device["label"].as_str() == Some(label) && device["status"].as_str() != Some("revoked") {
             if let Some(id) = device["id"].as_str().filter(|s| !s.is_empty()) {
                 let delete_url = format!("{base_url}/api/v1/admin/devices/{id}");
-                let _ = client.delete(delete_url).bearer_auth(admin_token).send().await;
+                let _ = client
+                    .delete(delete_url)
+                    .bearer_auth(admin_token)
+                    .send()
+                    .await;
             }
         }
     }
@@ -696,11 +693,19 @@ fn run_ps_dialog(script: &str, env_pairs: &[(&str, &str)]) -> Result<Option<Stri
          {script}"
     );
     let mut cmd = Command::new("powershell.exe");
-    cmd.args(["-NoProfile", "-NonInteractive", "-STA", "-WindowStyle", "Hidden", "-Command", &full])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .creation_flags(CREATE_NO_WINDOW);
+    cmd.args([
+        "-NoProfile",
+        "-NonInteractive",
+        "-STA",
+        "-WindowStyle",
+        "Hidden",
+        "-Command",
+        &full,
+    ])
+    .stdin(Stdio::null())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped())
+    .creation_flags(CREATE_NO_WINDOW);
     for (k, v) in env_pairs {
         cmd.env(k, v);
     }
@@ -832,7 +837,9 @@ pub async fn restore_server_bundle(bundle_path: String) -> Result<Value, String>
 
     if !restore_res.status.success() {
         let _ = start_and_wait_server(&dir).await;
-        let stderr = String::from_utf8_lossy(&restore_res.stderr).trim().to_string();
+        let stderr = String::from_utf8_lossy(&restore_res.stderr)
+            .trim()
+            .to_string();
         return Err(if stderr.is_empty() {
             "Не удалось восстановить бэкап".into()
         } else {
@@ -865,7 +872,13 @@ pub async fn server_firewall_status() -> Result<Value, String> {
         let dir = resolve_server_dir()?;
         let (api_port, tunnel_port) = server_ports(&dir)?;
         let api_ok = Command::new("netsh")
-            .args(["advfirewall", "firewall", "show", "rule", "name=HomeProxy Server API"])
+            .args([
+                "advfirewall",
+                "firewall",
+                "show",
+                "rule",
+                "name=HomeProxy Server API",
+            ])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -874,7 +887,13 @@ pub async fn server_firewall_status() -> Result<Value, String> {
             .is_ok_and(|s| s.success());
         let tunnel_ok = match tunnel_port {
             Some(_) => Command::new("netsh")
-                .args(["advfirewall", "firewall", "show", "rule", "name=HomeProxy Server Tunnel"])
+                .args([
+                    "advfirewall",
+                    "firewall",
+                    "show",
+                    "rule",
+                    "name=HomeProxy Server Tunnel",
+                ])
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())

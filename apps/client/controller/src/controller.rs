@@ -314,6 +314,11 @@ pub fn serve(options: Options) -> Result<(), String> {
     )?;
     let http = build_http_client(false, options.strict)?;
     let http_local_tls = build_http_client(true, options.strict)?;
+    let initial_sync = if options.tun && state.remote.is_some() {
+        Instant::now() + Duration::from_secs(3)
+    } else {
+        Instant::now()
+    };
     let mut ctl = Controller {
         options,
         ports,
@@ -325,7 +330,7 @@ pub fn serve(options: Options) -> Result<(), String> {
         engine_token,
         online: false,
         last_error: None,
-        next_sync: Instant::now(),
+        next_sync: initial_sync,
         sync_delay: Duration::from_secs(5),
         stopping: false,
     };

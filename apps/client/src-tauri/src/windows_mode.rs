@@ -50,6 +50,7 @@ fn elevate(binary: &Path, directory: &Path) -> Result<Elevated, String> {
         lpVerb: verb.as_ptr(),
         lpFile: path.as_ptr(),
         lpParameters: args.as_ptr(),
+        nShow: 0,
         ..Default::default()
     };
     if unsafe { ShellExecuteExW(&mut info) } == 0 {
@@ -125,6 +126,7 @@ fn run_elevated_powershell(script: &str) -> Result<(), String> {
         lpVerb: verb.as_ptr(),
         lpFile: path.as_ptr(),
         lpParameters: args.as_ptr(),
+        nShow: 0,
         ..Default::default()
     };
     let launched = unsafe { ShellExecuteExW(&mut info) };
@@ -166,7 +168,7 @@ pub fn install_tun_task() -> Result<(), String> {
          $user = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name\n\
          $action = New-ScheduledTaskAction -Execute '{exe_esc}' -Argument 'serve --tun --data \"{dir_esc}\"' -WorkingDirectory '{work_esc}'\n\
          $principal = New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive -RunLevel Highest\n\
-         $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero) -MultipleInstances IgnoreNew\n\
+         $settings = New-ScheduledTaskSettingsSet -Hidden -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero) -MultipleInstances IgnoreNew\n\
          Register-ScheduledTask -TaskName '{TUN_TASK_NAME}' -Action $action -Principal $principal -Settings $settings -Force | Out-Null\n"
     );
     run_elevated_powershell(&script)?;
@@ -205,7 +207,9 @@ pub fn switch(tun: bool) -> Result<Value, String> {
     if tun {
         let binary = crate::agent_binary()?;
         if tun_task_installed() && tun_task_matches_binary(&binary) {
-            if previous["linked"] != true || previous["revision"].is_null() {
+            if (previous["linked"] != true && previous["configMode"] != "custom")
+                || (previous["linked"] == true && previous["revision"].is_null())
+            {
                 return Err(
                     "Для запуска TUN подключите локальный Agent и дождитесь получения настроек"
                         .into(),
@@ -220,7 +224,7 @@ pub fn switch(tun: bool) -> Result<Value, String> {
                 std::thread::sleep(Duration::from_millis(100));
             }
             if start_tun_task().is_ok() {
-                let deadline = Instant::now() + Duration::from_secs(12);
+                let deadline = Instant::now() + Duration::from_secs(25);
                 while Instant::now() < deadline {
                     if listening() {
                         if let Ok(status) = request("status") {
@@ -232,6 +236,13 @@ pub fn switch(tun: bool) -> Result<Value, String> {
                         }
                     }
                     std::thread::sleep(Duration::from_millis(150));
+                }
+                if listening() {
+                    if let Ok(status) = request("status") {
+                        if status["tun"] == true {
+                            return Ok(status);
+                        }
+                    }
                 }
             }
             if !listening() {

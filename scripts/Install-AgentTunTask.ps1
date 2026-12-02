@@ -36,7 +36,7 @@ $user = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
 $argument = "serve --tun --data `"$DataDir`""
 $action = New-ScheduledTaskAction -Execute $resolvedExe -Argument $argument
 $principal = New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive -RunLevel Highest
-$settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero) -MultipleInstances IgnoreNew
+$settings = New-ScheduledTaskSettingsSet -Hidden -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero) -MultipleInstances IgnoreNew
 
 if ($PSCmdlet.ShouldProcess($TaskName, 'Register scheduled TUN task with highest privileges')) {
     Register-ScheduledTask -TaskName $TaskName -Action $action -Principal $principal -Settings $settings -Force | Out-Null

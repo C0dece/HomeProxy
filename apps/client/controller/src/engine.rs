@@ -186,6 +186,7 @@ impl Engine {
             Self::spawn_log_reader(stderr, self.log.clone());
         }
         self.child = Some(spawned);
+        #[cfg(windows)]
         let cfg = &runtime_config;
         let deadline = Instant::now() + Duration::from_secs(if self.tun { 15 } else { 4 });
         while Instant::now() < deadline {

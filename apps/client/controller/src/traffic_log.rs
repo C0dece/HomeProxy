@@ -462,6 +462,11 @@ impl TrafficLog {
                 if let Some(after_match) = router_msg.strip_prefix("match[") {
                     if let Some((_, rule_expr_and_out)) = after_match.split_once("] ") {
                         if let Some((rule_part, out_part)) = rule_expr_and_out.split_once(" => ") {
+                            if rule_part.contains("inbound=probe") {
+                                let entry = guard.pending.entry(conn_id.to_string()).or_default();
+                                entry.is_probe = true;
+                                return;
+                            }
                             if !out_part.trim_start().starts_with("sniff") {
                                 let rule_expr = rule_part.trim();
                                 if !rule_expr.is_empty() {
@@ -538,7 +543,7 @@ impl TrafficLog {
                                 || is_fake_ip_target(raw_target)
                                 || !raw_target.contains(&pending.domain))
                         {
-                            let base = if raw_target.is_empty() {
+                            let base = if !pending.target.is_empty() {
                                 pending.target.as_str()
                             } else {
                                 raw_target
@@ -701,11 +706,31 @@ mod tests {
             "INFO [c3d4e5f6 2ms] outbound/vless[server-direct]: outbound connection to 2ip.ru:443",
         );
 
-        // 4. Probe connection must be ignored
+        // 4. Probe connection must be ignored even if matched only by inbound=probe rule
         log.ingest_core_line(
-            "INFO [p0000001 0ms] inbound/mixed[probe]: inbound connection to cp.cloudflare.com:443",
+            "INFO[0000] [p0000001 0ms] inbound/mixed[probe]: inbound connection from 127.0.0.1:50000",
         );
-        log.ingest_core_line("INFO [p0000001 1ms] outbound/http[direct-0]: outbound connection to cp.cloudflare.com:443");
+        log.ingest_core_line("INFO[0000] [p0000001 1ms] outbound/http[direct-0]: outbound connection to cp.cloudflare.com:443");
+        log.ingest_core_line(
+            "DEBUG[0000] [p0000002 0ms] router: match[1] inbound=probe auth_user=[home] => home",
+        );
+        log.ingest_core_line(
+            "INFO[0000] [p0000002 1ms] outbound/vless[home]: outbound connection to github.com:443",
+        );
+
+        // 5. Upstream HTTP proxy target keeps original destination port (:443) rather than proxy port (:6760)
+        log.ingest_core_line(
+            "INFO[0001] [e5f6a7b8 0ms] inbound/tun[windows-tun]: inbound connection to 142.250.196.106:443",
+        );
+        log.ingest_core_line(
+            "DEBUG[0001] [e5f6a7b8 1ms] router: sniffed protocol: tls, domain: daily-cloudcode-pa.googleapis.com",
+        );
+        log.ingest_core_line(
+            "DEBUG[0001] [e5f6a7b8 1ms] router: match[6] domain_suffix=googleapis.com => selected-proxy",
+        );
+        log.ingest_core_line(
+            "INFO[0001] [e5f6a7b8 2ms] outbound/http[direct-0]: outbound connection to 173.211.40.175:6760",
+        );
 
         // 5. Blocked connection (sing-box 1.14 format with elapsed prefix & sniff match)
         log.ingest_core_line(
@@ -722,20 +747,23 @@ mod tests {
 
         let snap = log.snapshot(50);
         let conns = snap["connections"].as_array().unwrap();
-        assert_eq!(conns.len(), 4);
+        assert_eq!(conns.len(), 5);
         assert_eq!(conns[0]["route"], "BLOCK");
         assert_eq!(conns[0]["target"], "ads.example:443");
-        assert_eq!(conns[1]["route"], "SERVER_DIRECT");
-        assert_eq!(conns[1]["outbound"], "server-direct");
-        assert_eq!(conns[2]["route"], "DIRECT");
-        assert_eq!(conns[2]["target"], "ya.ru:443");
-        assert_eq!(conns[3]["route"], "PROXY");
-        assert_eq!(conns[3]["outbound"], "direct-0");
-        assert_eq!(conns[3]["target"], "chatgpt.com:443");
-        assert_eq!(conns[3]["rule"], "domain_suffix=chatgpt.com");
+        assert_eq!(conns[1]["route"], "PROXY");
+        assert_eq!(conns[1]["target"], "daily-cloudcode-pa.googleapis.com:443");
+        assert_eq!(conns[2]["route"], "SERVER_DIRECT");
+        assert_eq!(conns[2]["outbound"], "server-direct");
+        assert_eq!(conns[3]["route"], "DIRECT");
+        assert_eq!(conns[3]["target"], "ya.ru:443");
+        assert_eq!(conns[4]["route"], "PROXY");
+        assert_eq!(conns[4]["outbound"], "direct-0");
+        assert_eq!(conns[4]["target"], "chatgpt.com:443");
+        assert_eq!(conns[4]["rule"], "domain_suffix=chatgpt.com");
 
         let text = std::fs::read_to_string(log.path()).unwrap();
         assert!(!text.contains("cp.cloudflare.com"));
+        assert!(!text.contains("github.com:443"));
         assert!(text.contains("[CONN] PROXY (direct-0) | chatgpt.com:443"));
 
         log.clear().unwrap();

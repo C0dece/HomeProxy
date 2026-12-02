@@ -12,6 +12,120 @@ fn normalized_path(path: &Path) -> String {
     text.strip_prefix(r"\\?\").unwrap_or(&text).to_string()
 }
 
+fn build_regular_tun_dns(
+    route_rules: &[Value],
+    has_server_direct: bool,
+    profile: Profile,
+    custom: Action,
+    origin: &Url,
+) -> Value {
+    let mut servers = vec![
+        json!({
+            "type": "hosts",
+            "tag": "windows-loopback",
+            "predefined": {"localhost": ["127.0.0.1", "::1"]}
+        }),
+        json!({
+            "type": "https",
+            "tag": "bootstrap-dns",
+            "server": DOH_ADDRESSES[0],
+            "path": "/dns-query",
+            "tls": {"enabled": true, "server_name": DOH_NAME}
+        }),
+        json!({
+            "type": "https",
+            "tag": "proxy-dns",
+            "server": DOH_ADDRESSES[0],
+            "path": "/dns-query",
+            "tls": {"enabled": true, "server_name": DOH_NAME},
+            "detour": "selected-proxy"
+        }),
+    ];
+    if has_server_direct {
+        servers.push(json!({
+            "type": "https",
+            "tag": "server-dns",
+            "server": DOH_ADDRESSES[0],
+            "path": "/dns-query",
+            "tls": {"enabled": true, "server_name": DOH_NAME},
+            "detour": "server-direct"
+        }));
+    }
+
+    let mut dns_rules = vec![json!({
+        "domain": ["localhost"],
+        "action": "route",
+        "server": "windows-loopback"
+    })];
+    if let Some(Host::Domain(name)) = origin.host() {
+        if !name.eq_ignore_ascii_case("localhost")
+            && !name.to_ascii_lowercase().ends_with(".local")
+            && name.contains('.')
+        {
+            dns_rules.push(json!({
+                "domain": [name],
+                "action": "route",
+                "server": "bootstrap-dns"
+            }));
+        }
+    }
+    // Strip HTTPS/SVCB records so Chromium does not adopt ECH or ALPN h3, keeping TLS SNI sniffable.
+    dns_rules.push(json!({
+        "query_type": ["HTTPS"],
+        "action": "predefined",
+        "rcode": "NOERROR"
+    }));
+
+    for rule in route_rules {
+        if rule.get("inbound").is_some()
+            || rule.get("process_path_regex").is_some()
+            || rule.get("ip_cidr").is_some()
+            || rule.get("port").is_some()
+        {
+            continue;
+        }
+        let has_domain = rule.get("domain").is_some();
+        let has_suffix = rule.get("domain_suffix").is_some();
+        if !has_domain && !has_suffix {
+            continue;
+        }
+        let mut dns_rule = match rule["action"].as_str() {
+            Some("reject") => json!({"action": "reject"}),
+            Some("route") => {
+                let server = match rule["outbound"].as_str() {
+                    Some("local-direct") => "bootstrap-dns",
+                    Some("selected-proxy") => "proxy-dns",
+                    Some("server-direct") if has_server_direct => "server-dns",
+                    _ => continue,
+                };
+                json!({"action": "route", "server": server})
+            }
+            _ => continue,
+        };
+        if let Some(domains) = rule.get("domain") {
+            dns_rule["domain"] = domains.clone();
+        }
+        if let Some(suffixes) = rule.get("domain_suffix") {
+            dns_rule["domain_suffix"] = suffixes.clone();
+        }
+        dns_rules.push(dns_rule);
+    }
+
+    let final_server = match (profile, custom) {
+        (Profile::DirectInternet, _) | (Profile::Custom, Action::LocalDirect | Action::Block) => {
+            "bootstrap-dns"
+        }
+        (Profile::Custom, Action::ServerDirect) if has_server_direct => "server-dns",
+        _ => "proxy-dns",
+    };
+
+    json!({
+        "servers": servers,
+        "rules": dns_rules,
+        "final": final_server
+    })
+}
+
 pub(crate) fn configure(
     config: &mut Value,
     profile: Profile,
@@ -147,43 +261,42 @@ pub(crate) fn configure(
     }
     config["route"]["auto_detect_interface"] = json!(true);
     config["route"]["default_domain_resolver"] = json!("bootstrap-dns");
-    let mut dns = tun_dns(profile, custom);
-    dns["servers"]
-        .as_array_mut()
-        .ok_or("Отсутствуют серверы DNS Windows TUN")?
-        .push(json!({
-            "type": "hosts", "tag": "windows-loopback",
-            "predefined": {"localhost": ["127.0.0.1", "::1"]}
-        }));
-    dns["servers"]
-        .as_array_mut()
-        .ok_or("Отсутствуют серверы DNS Windows TUN")?
-        .push(
-            json!({"type": "https", "tag": "bootstrap-dns", "server": DOH_ADDRESSES[0],
-            "path": "/dns-query", "tls": {"enabled": true, "server_name": DOH_NAME}}),
-        );
-    {
-        let dns_rules = dns["rules"]
+    let has_server_direct = config["outbounds"]
+        .as_array()
+        .is_some_and(|outs| outs.iter().any(|o| o["tag"] == "server-direct"));
+    let dns = if strict {
+        let mut dns = tun_dns(profile, custom);
+        dns["servers"]
             .as_array_mut()
-            .ok_or("Отсутствуют правила DNS Windows TUN")?;
-        dns_rules.insert(
-            0,
-            json!({"domain": ["localhost"], "action": "route", "server": "windows-loopback"}),
-        );
-        if !strict {
-            if let Some(Host::Domain(name)) = origin.host() {
-                if !name.eq_ignore_ascii_case("localhost")
-                    && !name.to_ascii_lowercase().ends_with(".local")
-                    && name.contains('.')
-                {
-                    dns_rules.insert(
-                        1,
-                        json!({"domain": [name], "action": "route", "server": "bootstrap-dns"}),
-                    );
-                }
-            }
+            .ok_or("Отсутствуют серверы DNS Windows TUN")?
+            .push(json!({
+                "type": "hosts", "tag": "windows-loopback",
+                "predefined": {"localhost": ["127.0.0.1", "::1"]}
+            }));
+        dns["servers"]
+            .as_array_mut()
+            .ok_or("Отсутствуют серверы DNS Windows TUN")?
+            .push(
+                json!({"type": "https", "tag": "bootstrap-dns", "server": DOH_ADDRESSES[0],
+                "path": "/dns-query", "tls": {"enabled": true, "server_name": DOH_NAME}}),
+            );
+        {
+            let dns_rules = dns["rules"]
+                .as_array_mut()
+                .ok_or("Отсутствуют правила DNS Windows TUN")?;
+            dns_rules.insert(
+                0,
+                json!({"domain": ["localhost"], "action": "route", "server": "windows-loopback"}),
+            );
         }
-    }
+        dns
+    } else {
+        let route_rules = config["route"]["rules"]
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        build_regular_tun_dns(route_rules, has_server_direct, profile, custom, origin)
+    };
     for outbound in config["outbounds"]
         .as_array_mut()
         .ok_or("Отсутствуют выходы ядра")?
@@ -501,23 +614,49 @@ mod tests {
             ],
             "route": {
                 "default_domain_resolver":"system",
-                "rules":[{"action":"sniff"},{"action":"route","outbound":"selected-proxy"}]
+                "rules":[
+                    {"action":"sniff"},
+                    {"domain_suffix":["ozon.ru","ozone.ru"],"action":"route","outbound":"local-direct"},
+                    {"domain_suffix":["chatgpt.com"],"action":"route","outbound":"selected-proxy"},
+                    {"action":"route","outbound":"selected-proxy"}
+                ]
             }
         });
         configure(
             &mut domain_config,
-            Profile::Auto,
-            Action::Proxy,
+            Profile::DirectInternet,
+            Action::LocalDirect,
             &Url::parse("https://hp.example.test:8443").unwrap(),
             Path::new(r"C:\Apps\HomeProxy\homeproxy-agent.exe"),
             false,
         )
         .unwrap();
+        assert!(!domain_config["dns"]["servers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["type"] == "fakeip"));
+        assert_eq!(domain_config["dns"]["final"], "bootstrap-dns");
         assert_eq!(
             domain_config["dns"]["rules"][1]["domain"],
             json!(["hp.example.test"])
         );
         assert_eq!(domain_config["dns"]["rules"][1]["server"], "bootstrap-dns");
+        assert_eq!(
+            domain_config["dns"]["rules"][2]["query_type"],
+            json!(["HTTPS"])
+        );
+        assert_eq!(domain_config["dns"]["rules"][2]["action"], "predefined");
+        assert_eq!(
+            domain_config["dns"]["rules"][3]["domain_suffix"],
+            json!(["ozon.ru", "ozone.ru"])
+        );
+        assert_eq!(domain_config["dns"]["rules"][3]["server"], "bootstrap-dns");
+        assert_eq!(
+            domain_config["dns"]["rules"][4]["domain_suffix"],
+            json!(["chatgpt.com"])
+        );
+        assert_eq!(domain_config["dns"]["rules"][4]["server"], "proxy-dns");
 
         let binary = std::env::var_os("HOMEPROXY_TEST_SINGBOX")
             .map(PathBuf::from)

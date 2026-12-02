@@ -117,12 +117,17 @@ struct Controller {
     engine_token: String,
     online: bool,
     last_error: Option<String>,
+    tun_conflict: Option<String>,
     next_sync: Instant,
     sync_delay: Duration,
     stopping: bool,
 }
 
-fn build_http_client(accept_invalid_certs: bool, strict: bool) -> Result<Client, String> {
+fn build_http_client(
+    accept_invalid_certs: bool,
+    tun: bool,
+    strict: bool,
+) -> Result<Client, String> {
     let mut builder = Client::builder()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
@@ -135,11 +140,15 @@ fn build_http_client(accept_invalid_certs: bool, strict: bool) -> Result<Client,
         let resolver = crate::bootstrap_dns::BootstrapDns::new()
             .map_err(|_| "Не удалось подготовить защищённый DNS для STRICT")?;
         builder.dns_resolver(std::sync::Arc::new(resolver))
+    } else if tun {
+        let resolver = crate::bootstrap_dns::BootstrapDns::new_tun_safe()
+            .map_err(|_| "Не удалось подготовить защищённый DNS для TUN")?;
+        builder.dns_resolver(std::sync::Arc::new(resolver))
     } else {
         builder
     };
     #[cfg(not(windows))]
-    let _ = strict;
+    let _ = (tun, strict);
     builder
         .build()
         .map_err(|_| "Не удалось создать защищённое подключение".into())
@@ -312,8 +321,8 @@ pub fn serve(options: Options) -> Result<(), String> {
         options.tun,
         options.strict,
     )?;
-    let http = build_http_client(false, options.strict)?;
-    let http_local_tls = build_http_client(true, options.strict)?;
+    let http = build_http_client(false, options.tun, options.strict)?;
+    let http_local_tls = build_http_client(true, options.tun, options.strict)?;
     let initial_sync = if options.tun && state.remote.is_some() {
         Instant::now() + Duration::from_secs(3)
     } else {
@@ -330,6 +339,7 @@ pub fn serve(options: Options) -> Result<(), String> {
         engine_token,
         online: false,
         last_error: None,
+        tun_conflict: None,
         next_sync: initial_sync,
         sync_delay: Duration::from_secs(5),
         stopping: false,
@@ -372,6 +382,10 @@ pub fn serve(options: Options) -> Result<(), String> {
                 Err(err) => reply(request, 422, json!({"error": err})),
             }
             if ctl.stopping {
+                if ctl.options.tun {
+                    ctl.engine.clear();
+                    windows_tun::flush_dns_cache();
+                }
                 return Ok(());
             }
             if ctl.engine.needs_probe {
@@ -391,6 +405,13 @@ pub fn serve(options: Options) -> Result<(), String> {
                         ctl.last_error = Some(error);
                     }
                 }
+            }
+            if ctl.options.tun {
+                ctl.tun_conflict = if ctl.engine.alive() {
+                    windows_tun::detect_conflicting_tun()
+                } else {
+                    None
+                };
             }
             next_probe = Instant::now() + Duration::from_secs(ctl.options.probe_seconds);
         }
@@ -468,6 +489,7 @@ impl Controller {
     }
 
     fn apply(&mut self, state: &Stored, verify: bool) -> Result<(), String> {
+        let was_alive = self.engine.alive();
         let mut ports = self.ports.clone();
         ports.listen = state.proxy_listen.clone();
         ports.proxy = ports.listen.port;
@@ -503,8 +525,16 @@ impl Controller {
                     .map(|r| r.probe_url.as_str())
                     .unwrap_or("https://cp.cloudflare.com/generate_204");
                 self.engine.replace(generated, probe_url, verify)?;
+                if self.options.tun && !was_alive {
+                    windows_tun::flush_dns_cache();
+                    self.tun_conflict = windows_tun::detect_conflicting_tun();
+                }
             } else {
                 self.engine.clear();
+                if self.options.tun && was_alive {
+                    self.tun_conflict = None;
+                    windows_tun::flush_dns_cache();
+                }
             }
         } else if let Some(remote) = state.remote.as_ref().filter(|_| state.enabled) {
             let effective_remote =
@@ -536,8 +566,16 @@ impl Controller {
                 )?;
             }
             self.engine.replace(generated, &remote.probe_url, verify)?;
+            if self.options.tun && !was_alive {
+                windows_tun::flush_dns_cache();
+                self.tun_conflict = windows_tun::detect_conflicting_tun();
+            }
         } else {
             self.engine.clear();
+            if self.options.tun && was_alive {
+                self.tun_conflict = None;
+                windows_tun::flush_dns_cache();
+            }
         }
         self.ports = ports;
         Ok(())
@@ -850,6 +888,7 @@ impl Controller {
             "profile": self.state.profile,
             "custom": self.state.custom,
             "error": self.last_error,
+            "tunConflict": self.tun_conflict,
             "rules": self.state.local,
             "localGroups": self.state.local_groups,
             "remoteRules": remote.map(|r| &r.rules),

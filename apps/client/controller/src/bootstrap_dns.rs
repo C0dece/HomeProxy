@@ -1,7 +1,7 @@
 use std::{
     error::Error,
     io,
-    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs},
     time::Duration,
 };
 
@@ -22,10 +22,21 @@ const DOH_URL: &str = "https://dns.quad9.net/dns-query";
 
 type DnsError = Box<dyn Error + Send + Sync>;
 
-pub(crate) struct BootstrapDns(Client);
+pub(crate) struct BootstrapDns {
+    client: Client,
+    system_fallback: bool,
+}
 
 impl BootstrapDns {
     pub(crate) fn new() -> Result<Self, reqwest::Error> {
+        Self::build(false)
+    }
+
+    pub(crate) fn new_tun_safe() -> Result<Self, reqwest::Error> {
+        Self::build(true)
+    }
+
+    fn build(system_fallback: bool) -> Result<Self, reqwest::Error> {
         let addresses =
             DOH_ADDRESSES.map(|ip| SocketAddr::new(ip.parse().expect("static DoH IP"), 443));
         Client::builder()
@@ -37,8 +48,37 @@ impl BootstrapDns {
             .timeout(Duration::from_secs(5))
             .resolve_to_addrs(DOH_NAME, &addresses)
             .build()
-            .map(Self)
+            .map(|client| Self {
+                client,
+                system_fallback,
+            })
     }
+}
+
+fn is_fake_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let [a, b, _, _] = v4.octets();
+            a == 198 && (b == 18 || b == 19)
+        }
+        IpAddr::V6(v6) => (v6.segments()[0] & 0xffc0) == 0xfc00,
+    }
+}
+
+fn is_local_domain(host: &str) -> bool {
+    let trimmed = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    !trimmed.contains('.')
+        || trimmed.ends_with(".local")
+        || trimmed.ends_with(".lan")
+        || trimmed.ends_with(".home")
+        || trimmed.ends_with(".internal")
+}
+
+fn system_resolve_real(host: &str) -> Vec<SocketAddr> {
+    let Ok(addrs) = (host, 0u16).to_socket_addrs() else {
+        return Vec::new();
+    };
+    addrs.filter(|addr| !is_fake_ip(addr.ip())).collect()
 }
 
 async fn query(
@@ -122,13 +162,11 @@ fn decode_answer(data: &[u8], question: &Query) -> Result<Vec<SocketAddr>, DnsEr
 
 impl Resolve for BootstrapDns {
     fn resolve(&self, name: Name) -> Resolving {
-        let client = self.0.clone();
+        let client = self.client.clone();
+        let system_fallback = self.system_fallback;
         Box::pin(async move {
-            if name
-                .as_str()
-                .trim_end_matches('.')
-                .eq_ignore_ascii_case("localhost")
-            {
+            let host = name.as_str().trim_end_matches('.');
+            if host.eq_ignore_ascii_case("localhost") {
                 return Ok(Box::new(
                     [
                         IpAddr::V4(Ipv4Addr::LOCALHOST),
@@ -137,6 +175,12 @@ impl Resolve for BootstrapDns {
                     .into_iter()
                     .map(|ip| SocketAddr::new(ip, 0)),
                 ) as Addrs);
+            }
+            if system_fallback && is_local_domain(host) {
+                let local_addrs = system_resolve_real(host);
+                if !local_addrs.is_empty() {
+                    return Ok(Box::new(local_addrs.into_iter()) as Addrs);
+                }
             }
             let mut dns_name = DnsName::from_ascii(name.as_str())?;
             dns_name.set_fqdn(true);
@@ -153,8 +197,19 @@ impl Resolve for BootstrapDns {
                     eprintln!("STRICT DoH: {error:?}");
                 }
             }
-            let addresses: Vec<_> = ipv4.into_iter().chain(ipv6).flatten().collect();
+            let addresses: Vec<_> = ipv4
+                .into_iter()
+                .chain(ipv6)
+                .flatten()
+                .filter(|addr| !is_fake_ip(addr.ip()))
+                .collect();
             if addresses.is_empty() {
+                if system_fallback {
+                    let fallback = system_resolve_real(host);
+                    if !fallback.is_empty() {
+                        return Ok(Box::new(fallback.into_iter()) as Addrs);
+                    }
+                }
                 return Err(io::Error::new(
                     io::ErrorKind::NotFound,
                     "No address from bootstrap DoH",
@@ -204,5 +259,22 @@ mod tests {
         );
         response.set_id(1);
         assert!(decode_answer(&response.to_vec().unwrap(), &question).is_err());
+    }
+
+    #[test]
+    fn filters_fake_ip_and_detects_local_domains() {
+        assert!(is_fake_ip("198.18.1.145".parse().unwrap()));
+        assert!(is_fake_ip("198.19.0.1".parse().unwrap()));
+        assert!(is_fake_ip("fc00::1".parse().unwrap()));
+        assert!(!is_fake_ip("172.16.0.3".parse().unwrap()));
+        assert!(!is_fake_ip("173.211.40.175".parse().unwrap()));
+        assert!(!is_fake_ip("127.0.0.1".parse().unwrap()));
+
+        assert!(is_local_domain("codeceserver"));
+        assert!(is_local_domain("home.local"));
+        assert!(is_local_domain("router.lan"));
+        assert!(is_local_domain("nas.home."));
+        assert!(is_local_domain("api.internal"));
+        assert!(!is_local_domain("codeceserver.myftp.org"));
     }
 }

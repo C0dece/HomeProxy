@@ -59,6 +59,7 @@
     routingMode?: RoutingMode
     autoBaseRoute?: AutoBaseRoute
     error: string | null
+    tunConflict?: string | null
     rules: Rule[]
     localGroups?: ServiceGroup[]
     remoteRules: Rule[] | null
@@ -1271,6 +1272,11 @@
         {#if !isServerTab}
           {#if error}<p class="notice error" role="alert">{error}</p>{/if}
           {#if data.error}<p class="notice warning" role="status">{data.error}</p>{/if}
+          {#if data.tun && data.tunConflict}
+            <p class="notice warning" role="status">
+              Обнаружен другой активный TUN-адаптер ({data.tunConflict}). Отключите его, чтобы избежать конфликта DNS и маршрутов.
+            </p>
+          {/if}
         {/if}
 
         {#if tab === 'home'}

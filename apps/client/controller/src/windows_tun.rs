@@ -30,6 +30,10 @@ pub(crate) fn configure(
             "127.0.0.0/8",
             "10.0.0.0/8",
             "169.254.0.0/16",
+            "172.16.0.0/14",
+            "172.20.0.0/15",
+            "172.23.0.0/16",
+            "172.24.0.0/13",
             "192.168.0.0/16",
             "::1/128",
             "fe80::/10",
@@ -42,8 +46,11 @@ pub(crate) fn configure(
                 let [a, b, _, _] = ip.octets();
                 let in_tun_subnet =
                     (u32::from(ip) & !3u32) == u32::from(std::net::Ipv4Addr::new(172, 22, 133, 0));
-                let in_base =
-                    ip.is_loopback() || a == 10 || (a == 169 && b == 254) || (a == 192 && b == 168);
+                let in_base = ip.is_loopback()
+                    || a == 10
+                    || (a == 169 && b == 254)
+                    || (a == 172 && (16..=31).contains(&b) && b != 22)
+                    || (a == 192 && b == 168);
                 if !in_base && !in_tun_subnet {
                     excluded.push(format!("{ip}/32"));
                 }
@@ -82,11 +89,18 @@ pub(crate) fn configure(
         .port_or_known_default()
         .ok_or("У сервера нет порта")?;
     let agent_pattern = process_pattern(&normalized_path(agent_executable));
-    let mut management = json!({
-        "inbound": "windows-tun",
-        "process_path_regex": [agent_pattern],
-        "port": port, "action": "route", "outbound": "local-direct"
-    });
+    let mut management = if strict {
+        json!({
+            "inbound": "windows-tun",
+            "process_path_regex": [agent_pattern],
+            "port": port, "action": "route", "outbound": "local-direct"
+        })
+    } else {
+        json!({
+            "inbound": "windows-tun",
+            "port": port, "action": "route", "outbound": "local-direct"
+        })
+    };
     match origin.host().ok_or("У сервера нет адреса")? {
         Host::Domain(name) => management["domain"] = json!([name]),
         Host::Ipv4(ip) => management["ip_cidr"] = json!([format!("{ip}/32")]),
@@ -251,6 +265,91 @@ pub(crate) fn check_elevation() -> Result<(), String> {
     Err("Этот режим TUN доступен только на Windows".into())
 }
 
+#[cfg(windows)]
+pub(crate) fn flush_dns_cache() {
+    use std::{
+        os::windows::process::CommandExt,
+        process::{Command, Stdio},
+    };
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let _ = Command::new("ipconfig.exe")
+        .arg("/flushdns")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW)
+        .status();
+}
+
+#[cfg(not(windows))]
+pub(crate) fn flush_dns_cache() {}
+
+#[cfg(any(windows, test))]
+fn parse_conflicting_tun_dns(output: &str) -> Option<String> {
+    let mut current_iface: Option<String> = None;
+    for line in output.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if !line.starts_with(char::is_whitespace) {
+            if let (Some(start), Some(end)) = (trimmed.find('"'), trimmed.rfind('"')) {
+                if end > start {
+                    current_iface = Some(trimmed[start + 1..end].trim().to_string());
+                    continue;
+                }
+            }
+            current_iface = None;
+            continue;
+        }
+        let Some(iface) = current_iface.as_deref() else {
+            continue;
+        };
+        for token in trimmed.split_whitespace() {
+            if let Ok(ip) = token.parse::<std::net::Ipv4Addr>() {
+                let [a, b, _, _] = ip.octets();
+                if a == 198
+                    && (b == 18 || b == 19)
+                    && !iface.to_ascii_lowercase().starts_with("homeproxy")
+                {
+                    return Some(if iface.is_empty() || iface.contains('\u{FFFD}') {
+                        "другой VPN-клиент".to_string()
+                    } else {
+                        iface.to_string()
+                    });
+                }
+            }
+        }
+    }
+    None
+}
+
+#[cfg(windows)]
+pub(crate) fn detect_conflicting_tun() -> Option<String> {
+    use std::{
+        os::windows::process::CommandExt,
+        process::{Command, Stdio},
+    };
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let out = Command::new("netsh.exe")
+        .args(["interface", "ipv4", "show", "dnsservers"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    parse_conflicting_tun_dns(&String::from_utf8_lossy(&out.stdout))
+}
+
+#[cfg(not(windows))]
+pub(crate) fn detect_conflicting_tun() -> Option<String> {
+    None
+}
+
 #[cfg(all(test, windows))]
 mod tests {
     use super::*;
@@ -377,17 +476,20 @@ mod tests {
         let excluded = config["inbounds"][1]["route_exclude_address"]
             .as_array()
             .unwrap();
+        assert!(excluded.iter().any(|v| v == "172.16.0.0/14"));
         assert!(excluded.iter().any(|v| v == "192.168.0.0/16"));
         let management = &config["route"]["rules"][2];
-        assert!(management["process_path_regex"][0]
+        assert!(management.get("process_path_regex").is_none());
+        assert_eq!(management["ip_cidr"], json!(["192.168.1.50/32"]));
+        let bypass = &config["route"]["rules"][3];
+        assert!(bypass["process_path_regex"][0]
             .as_str()
             .unwrap()
             .contains("C:\\\\Users"));
-        assert!(!management["process_path_regex"][0]
+        assert!(!bypass["process_path_regex"][0]
             .as_str()
             .unwrap()
             .contains("\\\\\\\\\\?\\\\"));
-        let bypass = &config["route"]["rules"][3];
         assert_eq!(bypass["process_path_regex"].as_array().unwrap().len(), 3);
 
         let mut domain_config = json!({
@@ -445,5 +547,30 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn detects_conflicting_fake_ip_tun_from_netsh_output() {
+        let ru_output = concat!(
+            "Настройка интерфейса \"Mihomo\"\n",
+            "    Статически настроенные DNS-серверы:    198.18.0.2\n",
+            "Настройка интерфейса \"Radmin VPN\"\n",
+            "    DNS-серверы со статической настройкой:    Нет\n",
+            "Настройка интерфейса \"Ethernet\"\n",
+            "    DNS-серверы с настройкой через DHCP:  10.48.5.6\n",
+            "                                          172.16.0.3\n",
+        );
+        assert_eq!(
+            parse_conflicting_tun_dns(ru_output).as_deref(),
+            Some("Mihomo")
+        );
+
+        let en_homeproxy_only = concat!(
+            "Configuration for interface \"HomeProxy-abcd\"\n",
+            "    Statically Configured DNS Servers:    198.18.0.2\n",
+            "Configuration for interface \"Ethernet\"\n",
+            "    DNS servers configured through DHCP:  1.1.1.1\n",
+        );
+        assert_eq!(parse_conflicting_tun_dns(en_homeproxy_only), None);
     }
 }

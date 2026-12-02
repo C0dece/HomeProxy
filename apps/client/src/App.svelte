@@ -78,6 +78,14 @@
     offer: { channel: string; version: string; size: number | null; notes: string | null } | null
   }
 
+  type UpdateProgress = {
+    stage: string
+    percent: number | null
+    downloaded?: number | null
+    total?: number | null
+    message: string
+  }
+
   let data = $state<Status>()
   let android = $derived(data?.platform === 'android')
   type TabId = 'home' | 'resources' | 'settings' | 'srv-overview' | 'srv-resources' | 'srv-proxies' | 'srv-access'
@@ -99,6 +107,11 @@
   let toastTimer: ReturnType<typeof setTimeout> | undefined
   let starting = $state(true)
   let busy = $state(false)
+  let busyLabel = $state('')
+  let pendingQuick = $state(0)
+  let quickChain: Promise<void> = Promise.resolve()
+  let updateBusy = $state(false)
+  let updateProgress = $state<UpdateProgress | null>(null)
   let link = $state('')
 
   // Custom proxy form
@@ -236,9 +249,74 @@
     } catch { /* non-Windows */ }
   }
 
+  const busyLabels: Record<string, string> = {
+    connect: 'Подключение…',
+    start: 'Запуск агента…',
+    sync: 'Синхронизация…',
+    'windows-tun': 'Переключение TUN…',
+    'install-tun-task': 'Настройка задачи TUN…',
+    'proxy-settings': 'Применение настроек…',
+    'save-custom-proxy': 'Сохранение прокси…',
+    'set-config-mode': 'Смена источника…',
+    disconnect: 'Отключение…',
+    explain: 'Проверка маршрута…',
+    'list-apps': 'Поиск приложений…'
+  }
+
+  function formatMb(bytes?: number | null): string {
+    if (bytes == null || bytes < 0) return '0.0 МБ'
+    return `${(bytes / (1024 * 1024)).toFixed(1)} МБ`
+  }
+
+  async function runUpdate(command: string, payload: unknown = null) {
+    if (command === 'update-confirm') {
+      if (busy || updateBusy) return
+      busy = true
+      busyLabel = 'Установка обновления…'
+      updateBusy = true
+      updateProgress = { stage: 'extracting', percent: null, message: 'Подготовка обновления…' }
+    } else {
+      if (updateBusy) return
+      updateBusy = true
+      if (command === 'update-check') {
+        if (update) update.offer = null
+        updateProgress = { stage: 'checking', percent: null, message: 'Проверка обновлений…' }
+      } else if (command === 'update-install') {
+        updateProgress = {
+          stage: 'downloading',
+          percent: 0,
+          downloaded: 0,
+          total: update?.offer?.size ?? null,
+          message: 'Загрузка обновления…'
+        }
+      }
+    }
+    error = ''
+    try {
+      if (command === 'update-permission' || command === 'update-confirm') {
+        await talk(command)
+      } else {
+        update = await talk<Update>(command, payload)
+      }
+    } catch (failure) {
+      error = String(failure)
+    } finally {
+      updateBusy = false
+      updateProgress = null
+      if (command === 'update-confirm') {
+        busy = false
+        busyLabel = ''
+      }
+    }
+  }
+
   async function run(command: string, payload: unknown = null) {
+    if (command.startsWith('update-')) {
+      return runUpdate(command, payload)
+    }
     if (busy) return
     busy = true
+    busyLabel = busyLabels[command] ?? 'Выполнение…'
     error = ''
     try {
       if (command === 'explain') {
@@ -247,8 +325,6 @@
         apps = await talk('list-apps')
       } else if (command === 'vpn-settings') {
         await talk('vpn-settings')
-      } else if (command === 'update-permission' || command === 'update-confirm') {
-        await talk(command)
       } else if (command === 'recent-domains') {
         recentDomains = (await talk<{ domains: RecentDomain[] }>(command)).domains
       } else if (command === 'clear-recent-domains') {
@@ -261,9 +337,6 @@
         if (desktop) desktop = { ...desktop, tunTaskInstalled: res.tunTaskInstalled }
         else await loadDesktopSettings()
         notify('Задача TUN без UAC настроена', 'success')
-      } else if (command.startsWith('update-')) {
-        if (command === 'update-check' && update) update.offer = null
-        update = await talk<Update>(command, payload)
       } else {
         if (command === 'start') await invoke('start_agent')
         const result = await talk<Status>(command === 'start' ? 'status' : command, payload)
@@ -283,7 +356,85 @@
       error = String(failure)
     } finally {
       busy = false
+      busyLabel = ''
     }
+  }
+
+  function enqueueQuickStatus(
+    command: string,
+    payload: unknown,
+    applyOptimistic: () => void,
+    successMsg?: string
+  ): Promise<void> {
+    if (busy) return Promise.resolve()
+    applyOptimistic()
+    error = ''
+    pendingQuick += 1
+    const taskPromise = quickChain.then(async () => {
+      let result: Status | null = null
+      let failed = false
+      try {
+        if (command === 'select-proxy') {
+          await talk(command, payload)
+          if (pendingQuick === 1) {
+            result = await talk<Status>('status')
+          }
+        } else {
+          result = await talk<Status>(command, payload)
+        }
+      } catch (failure) {
+        failed = true
+        error = String(failure)
+      } finally {
+        pendingQuick = Math.max(0, pendingQuick - 1)
+        if (pendingQuick === 0) {
+          if (failed) {
+            try {
+              const fresh = await talk<Status>('status')
+              data = fresh
+              syncForms(fresh)
+            } catch { /* ignore */ }
+          } else if (result) {
+            data = result
+            syncForms(result)
+            if (successMsg) notify(successMsg, 'success')
+          }
+        }
+      }
+    })
+    quickChain = taskPromise.catch(() => {})
+    return taskPromise
+  }
+
+  function enqueueQuickDesktop(
+    payload: Record<string, unknown>,
+    applyOptimistic: () => void
+  ): Promise<void> {
+    if (busy) return Promise.resolve()
+    applyOptimistic()
+    error = ''
+    pendingQuick += 1
+    const taskPromise = quickChain.then(async () => {
+      let result: DesktopSettings | null = null
+      let failed = false
+      try {
+        result = await talk<DesktopSettings>('desktop-settings-set', payload)
+      } catch (failure) {
+        failed = true
+        error = String(failure)
+      } finally {
+        pendingQuick = Math.max(0, pendingQuick - 1)
+        if (pendingQuick === 0) {
+          if (failed) {
+            await loadDesktopSettings()
+          } else if (result) {
+            desktop = result
+          }
+        }
+      }
+    })
+    quickChain = taskPromise.catch(() => {})
+    return taskPromise
   }
 
   function routePillClass(act: Action): string {
@@ -337,21 +488,54 @@
     return { kind: 'domain', pattern: trimmed }
   }
 
-  async function togglePower() {
+  function applyOptimisticMode(mode: RoutingMode, baseRoute: AutoBaseRoute) {
     if (!data) return
-    if (data.alwaysOn) return
+    const nextProfile: Profile = mode === 'auto'
+      ? (baseRoute === 'proxy' ? 'AUTO' : 'DIRECT_INTERNET')
+      : mode === 'all'
+        ? 'AUTO'
+        : data.profile
+    data = {
+      ...data,
+      enabled: mode !== 'off',
+      routingMode: mode,
+      autoBaseRoute: baseRoute,
+      profile: nextProfile
+    }
+  }
+
+  async function togglePower() {
+    if (!data || data.alwaysOn) return
     const nextMode: RoutingMode = routingMode === 'off' ? 'auto' : 'off'
-    await run('quick-mode', { mode: nextMode, baseRoute: autoBaseRoute })
-    notify(nextMode === 'off' ? 'Отключено' : 'Включено (Авто)', nextMode === 'off' ? 'warn' : 'success')
+    await enqueueQuickStatus(
+      'quick-mode',
+      { mode: nextMode, baseRoute: autoBaseRoute },
+      () => applyOptimisticMode(nextMode, autoBaseRoute),
+      nextMode === 'off' ? 'Отключено' : 'Включено (Авто)'
+    )
   }
 
   async function setMode(mode: RoutingMode) {
-    await run('quick-mode', { mode, baseRoute: autoBaseRoute })
+    await enqueueQuickStatus(
+      'quick-mode',
+      { mode, baseRoute: autoBaseRoute },
+      () => applyOptimisticMode(mode, autoBaseRoute)
+    )
   }
 
   async function setBaseRoute(base: AutoBaseRoute) {
-    await run('quick-mode', { mode: 'auto', baseRoute: base })
-    notify(`Основной трафик: ${base === 'direct' ? 'Прямой' : 'Через прокси'}`)
+    await enqueueQuickStatus(
+      'quick-mode',
+      { mode: 'auto', baseRoute: base },
+      () => applyOptimisticMode('auto', base),
+      `Основной трафик: ${base === 'direct' ? 'Прямой' : 'Через прокси'}`
+    )
+  }
+
+  function selectProxyNode(tag: string) {
+    void enqueueQuickStatus('select-proxy', { tag }, () => {
+      if (data) data = { ...data, route: { ...data.route, selected: tag } }
+    })
   }
 
   async function saveCustomProxyForm(finishOnboardingFlow = false) {
@@ -392,10 +576,26 @@
     resourceModal?.showModal()
   }
 
+  function patchGroupsList(list: ServiceGroup[] | null | undefined, group: ServiceGroup): ServiceGroup[] {
+    const items = list ?? []
+    if (group.id) {
+      const idx = items.findIndex(g => g.id === group.id)
+      if (idx >= 0) return items.map((g, i) => i === idx ? group : g)
+    }
+    const filtered = items.filter(g => g.name.toLowerCase() !== group.name.toLowerCase())
+    return [group, ...filtered]
+  }
+
   async function saveGroup(group: ServiceGroup, storage: 'local' | 'global', msgText?: string) {
     const cmd = storage === 'local' ? 'save-local-group' : 'save-shared-group'
-    await run(cmd, group)
-    if (!error && msgText) notify(msgText, 'success')
+    await enqueueQuickStatus(cmd, group, () => {
+      if (!data) return
+      if (storage === 'local') {
+        data = { ...data, localGroups: patchGroupsList(data.localGroups, group) }
+      } else {
+        data = { ...data, remoteGroups: patchGroupsList(data.remoteGroups, group) }
+      }
+    }, msgText)
   }
 
   async function addResourceFromApp(app: Application) {
@@ -469,8 +669,19 @@
 
   async function deleteGroup(group: ServiceGroup, storage: 'local' | 'global') {
     if (!group.id) return
-    await run(storage === 'local' ? 'delete-local-group' : 'delete-shared-group', { id: group.id })
-    if (!error) notify('Ресурс удалён')
+    await enqueueQuickStatus(
+      storage === 'local' ? 'delete-local-group' : 'delete-shared-group',
+      { id: group.id },
+      () => {
+        if (!data) return
+        if (storage === 'local') {
+          data = { ...data, localGroups: (data.localGroups ?? []).filter(g => g.id !== group.id) }
+        } else {
+          data = { ...data, remoteGroups: (data.remoteGroups ?? []).filter(g => g.id !== group.id) }
+        }
+      },
+      'Ресурс удалён'
+    )
   }
 
   async function addInlineItem(group: ServiceGroup, storage: 'local' | 'global', key: string) {
@@ -514,13 +725,35 @@
 
   function toggleRuleEnabled(rule: Rule) {
     const nextEnabled = rule.enabled === false
-    if (!rule.id) void run('local-rule', { ...rule, enabled: nextEnabled })
-    else if (rule.userId && !rule.locked) void run('personal-rule', { ...rule, enabled: nextEnabled })
+    const patch = (list: Rule[] | null | undefined) => (list ?? []).map(r =>
+      r.kind === rule.kind && r.pattern === rule.pattern && r.id === rule.id
+        ? { ...r, enabled: nextEnabled }
+        : r
+    )
+    if (!rule.id) {
+      void enqueueQuickStatus('local-rule', { ...rule, enabled: nextEnabled }, () => {
+        if (data) data = { ...data, rules: patch(data.rules) }
+      })
+    } else if (rule.userId && !rule.locked) {
+      void enqueueQuickStatus('personal-rule', { ...rule, enabled: nextEnabled }, () => {
+        if (data) data = { ...data, remoteRules: patch(data.remoteRules) }
+      })
+    }
   }
 
   function removeRule(rule: Rule) {
-    if (!rule.id) void run('local-rule', { ...rule, action: 'INHERIT' })
-    else if (rule.userId && !rule.locked) void run('delete-personal-rule', { id: rule.id })
+    const drop = (list: Rule[] | null | undefined) => (list ?? []).filter(r =>
+      !(r.kind === rule.kind && r.pattern === rule.pattern && r.id === rule.id)
+    )
+    if (!rule.id) {
+      void enqueueQuickStatus('local-rule', { ...rule, action: 'INHERIT' }, () => {
+        if (data) data = { ...data, rules: drop(data.rules) }
+      })
+    } else if (rule.userId && !rule.locked) {
+      void enqueueQuickStatus('delete-personal-rule', { id: rule.id }, () => {
+        if (data) data = { ...data, remoteRules: drop(data.remoteRules) }
+      })
+    }
   }
 
   function saveProxySettings(event?: SubmitEvent) {
@@ -557,6 +790,7 @@
   async function handleLocalLink(force: boolean) {
     if (busy) return
     busy = true
+    busyLabel = 'Подключение к серверу…'
     error = ''
     try {
       const res = await linkLocalAgent(force)
@@ -576,6 +810,7 @@
       error = String(failure)
     } finally {
       busy = false
+      busyLabel = ''
     }
   }
 
@@ -586,6 +821,7 @@
       return
     }
     busy = true
+    busyLabel = 'Переключение режима…'
     error = ''
     try {
       desktop = await talk<DesktopSettings>('desktop-settings-set', { appMode: target })
@@ -621,12 +857,14 @@
       error = String(failure)
     } finally {
       busy = false
+      busyLabel = ''
     }
   }
 
   async function restartServerFromDesktop() {
     if (busy) return
     busy = true
+    busyLabel = 'Перезапуск сервера…'
     error = ''
     try {
       await restartDesktopServer()
@@ -637,6 +875,7 @@
       error = String(failure)
     } finally {
       busy = false
+      busyLabel = ''
     }
   }
 
@@ -670,27 +909,36 @@
   onMount(() => {
     void bootstrapAgent()
     let stopListen: (() => void) | undefined
+    let stopUpdateListen: (() => void) | undefined
     void listen<Status>('agent-updated', event => {
-      if (!busy && event.payload) {
+      if (!busy && pendingQuick === 0 && event.payload) {
         data = event.payload
         syncForms(event.payload)
       }
     }).then(fn => { stopListen = fn }).catch(() => {})
+    void listen<UpdateProgress>('update-progress', event => {
+      if (!event.payload) return
+      if (event.payload.stage === 'idle') {
+        if (!updateBusy) updateProgress = null
+      } else {
+        updateProgress = event.payload
+      }
+    }).then(fn => { stopUpdateListen = fn }).catch(() => {})
 
     function refresh() {
       if (starting) return
-      if (!busy && (!data || data.linked || android || configMode === 'custom')) {
+      if (!busy && pendingQuick === 0 && (!data || data.linked || android || configMode === 'custom')) {
         void talk<Status>('status').then(value => {
-          if (busy) return
+          if (busy || pendingQuick > 0) return
           if (!data) error = ''
           data = value
           syncForms(value)
           if (value.windows && !desktop) void loadDesktopSettings()
         }).catch(() => {
-          if (!busy && (data?.linked || android)) error = 'Локальный агент недоступен'
+          if (!busy && pendingQuick === 0 && (data?.linked || android)) error = 'Локальный агент недоступен'
         })
       }
-      if (!busy && tab === 'settings') {
+      if (!busy && !updateBusy && tab === 'settings') {
         void talk<Update>('update-status').then(value => update = value).catch(() => {})
       }
       if (!busy && android && tab === 'resources' && androidResSub === 'live') {
@@ -707,6 +955,7 @@
       clearInterval(timer)
       document.removeEventListener('visibilitychange', resumed)
       stopListen?.()
+      stopUpdateListen?.()
     }
   })
 </script>
@@ -957,6 +1206,9 @@
           </div>
         {/if}
         <div class="flex header-statuses">
+          {#if busy && busyLabel}
+            <span class="status-chip busy-chip">{busyLabel}</span>
+          {/if}
           {#if isServerMode}
             <span class="status-chip">
               <span class="signal-bars" class:online={serverHealthOk === true} class:offline={serverHealthOk !== true}>
@@ -995,6 +1247,15 @@
           {/if}
         </div>
       </header>
+      {#if busy || pendingQuick > 0 || updateBusy || starting}
+        <div class="hp-top-progress" role="progressbar" aria-label="Выполнение операции">
+          <div
+            class="hp-top-progress-bar"
+            class:indeterminate={updateProgress?.percent == null}
+            style:width={updateProgress?.percent != null ? `${updateProgress.percent}%` : undefined}
+          ></div>
+        </div>
+      {/if}
 
       <main class="stage-body stack" class:agent-content={!android}>
         {#if !android && !isServerTab}
@@ -1107,7 +1368,7 @@
                       class="proxy-pick between"
                       class:selected={isSelected}
                       disabled={busy || !data.enabled}
-                      onclick={() => run('select-proxy', { tag: cand.tag })}
+                      onclick={() => selectProxyNode(cand.tag)}
                     >
                       <span class="flex">
                         <span class="node-dot" class:on={isSelected}></span>
@@ -1254,7 +1515,7 @@
                       class="proxy-pick between"
                       class:selected={isSelected}
                       disabled={busy || !data.enabled}
-                      onclick={() => run('select-proxy', { tag: cand.tag })}
+                      onclick={() => selectProxyNode(cand.tag)}
                     >
                       <span class="flex">
                         <span class="node-dot" class:on={isSelected}></span>
@@ -1885,26 +2146,47 @@
                   <span class="section-title">Обновления</span>
                   <small class="mono muted">{update ? `v${update.installed}` : 'Проверка версии'}</small>
                 </div>
-                <button type="button" class="small" disabled={busy || update?.active} onclick={() => run('update-check', { channel })}>
-                  <RefreshCw size={13} /> Проверить
+                <button type="button" class="small" disabled={updateBusy || busy || update?.active} onclick={() => runUpdate('update-check', { channel })}>
+                  <RefreshCw size={13} /> {updateBusy && updateProgress?.stage === 'checking' ? 'Проверка…' : 'Проверить'}
                 </button>
               </div>
+              {#if updateBusy || updateProgress}
+                <div class="hp-progress-box">
+                  <div class="hp-progress-meta">
+                    <span>{updateProgress?.message || 'Выполнение…'}</span>
+                    {#if updateProgress?.percent != null}
+                      <span class="mono">
+                        {updateProgress.percent}%{#if updateProgress.total} · {formatMb(updateProgress.downloaded)} / {formatMb(updateProgress.total)}{/if}
+                      </span>
+                    {/if}
+                  </div>
+                  <div class="hp-progress-track">
+                    <div
+                      class="hp-progress-fill"
+                      class:indeterminate={updateProgress?.percent == null}
+                      style:width={updateProgress?.percent != null ? `${updateProgress.percent}%` : undefined}
+                    ></div>
+                  </div>
+                </div>
+              {/if}
               {#if update?.paused}
                 <p class="notice warning">Администратор приостановил обновления.</p>
               {:else if update?.notice}
                 <p class="muted">{update.notice}</p>
               {/if}
               {#if update?.confirm}
-                <button type="button" class="primary small" disabled={busy} onclick={() => run('update-confirm')}>Подтвердить установку</button>
+                <button type="button" class="primary small" disabled={updateBusy || busy} onclick={() => runUpdate('update-confirm')}>
+                  {updateBusy ? 'Установка…' : 'Подтвердить установку'}
+                </button>
               {:else if update?.offer?.channel === channel}
                 <div class="between">
                   <span>Доступна v{update.offer.version}</span>
                   {#if update.allowed}
-                    <button type="button" class="primary small" disabled={busy} onclick={() => run('update-install', { channel, version: update?.offer?.version })}>
-                      <Download size={13} /> Установить
+                    <button type="button" class="primary small" disabled={updateBusy || busy} onclick={() => runUpdate('update-install', { channel, version: update?.offer?.version })}>
+                      <Download size={13} /> {updateBusy && updateProgress?.stage === 'downloading' ? 'Загрузка…' : 'Установить'}
                     </button>
                   {:else}
-                    <button type="button" class="small" disabled={busy} onclick={() => run('update-permission')}>Разрешить установку</button>
+                    <button type="button" class="small" disabled={updateBusy || busy} onclick={() => runUpdate('update-permission')}>Разрешить установку</button>
                   {/if}
                 </div>
               {/if}
@@ -1936,7 +2218,7 @@
                             aria-checked={desktop.autostart}
                             aria-label="Запускать при входе в Windows"
                             disabled={busy}
-                            onclick={() => run('desktop-settings-set', { autostart: !desktop?.autostart })}
+                            onclick={() => enqueueQuickDesktop({ autostart: !desktop?.autostart }, () => { if (desktop) desktop = { ...desktop, autostart: !desktop.autostart } })}
                           ><span class="hp-toggle-thumb"></span></button>
                         </div>
                         <div class="setting-row between">
@@ -1948,7 +2230,7 @@
                             aria-checked={desktop.startMinimized}
                             aria-label="Запускать свёрнутым в трей"
                             disabled={busy}
-                            onclick={() => run('desktop-settings-set', { startMinimized: !desktop?.startMinimized })}
+                            onclick={() => enqueueQuickDesktop({ startMinimized: !desktop?.startMinimized }, () => { if (desktop) desktop = { ...desktop, startMinimized: !desktop.startMinimized } })}
                           ><span class="hp-toggle-thumb"></span></button>
                         </div>
                         <div class="setting-row between">
@@ -1960,7 +2242,7 @@
                             aria-checked={desktop.autoConnect}
                             aria-label="Включать прокси при запуске"
                             disabled={busy}
-                            onclick={() => run('desktop-settings-set', { autoConnect: !desktop?.autoConnect })}
+                            onclick={() => enqueueQuickDesktop({ autoConnect: !desktop?.autoConnect }, () => { if (desktop) desktop = { ...desktop, autoConnect: !desktop.autoConnect } })}
                           ><span class="hp-toggle-thumb"></span></button>
                         </div>
                         {#if isServerMode}
@@ -1973,7 +2255,7 @@
                               aria-checked={desktop.serverAutoRestart}
                               aria-label="Автовосстановление сервера"
                               disabled={busy}
-                              onclick={() => run('desktop-settings-set', { serverAutoRestart: !desktop?.serverAutoRestart })}
+                              onclick={() => enqueueQuickDesktop({ serverAutoRestart: !desktop?.serverAutoRestart }, () => { if (desktop) desktop = { ...desktop, serverAutoRestart: !desktop.serverAutoRestart } })}
                             ><span class="hp-toggle-thumb"></span></button>
                           </div>
                           <div class="setting-row between">
@@ -2358,6 +2640,7 @@
     border: 1px solid rgba(255, 255, 255, 0.08);
     background: rgba(255, 255, 255, 0.035);
   }
+  .busy-chip { color: #E4E4E7; font-size: .72rem; }
   .mobile-frame .app-header { background: var(--hp-surface); padding-inline: 14px; }
   .desktop-full .app-header { background: #09090B; }
   .stage-center { flex: 1; display: grid; place-items: center; padding: 24px; }

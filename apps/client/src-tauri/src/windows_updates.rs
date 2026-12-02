@@ -12,7 +12,7 @@ use std::{
     process::{Command, Stdio},
     time::{Duration, Instant},
 };
-use tauri::{async_runtime::Mutex, AppHandle, Manager};
+use tauri::{async_runtime::Mutex, AppHandle, Emitter, Manager};
 use url::Url;
 use zip::ZipArchive;
 
@@ -252,16 +252,64 @@ fn build_http_client(timeout: Duration) -> Result<reqwest::Client, String> {
         .map_err(|_| "Не удалось создать HTTP-клиент обновлений".into())
 }
 
-async fn fetch_limited(
+fn emit_progress<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    stage: &str,
+    percent: Option<u8>,
+    downloaded: Option<u64>,
+    total: Option<u64>,
+    message: &str,
+) {
+    let _ = app.emit(
+        "update-progress",
+        json!({
+            "stage": stage,
+            "percent": percent,
+            "downloaded": downloaded,
+            "total": total,
+            "message": message,
+        }),
+    );
+}
+
+struct ProgressResetGuard<'a, R: tauri::Runtime> {
+    app: &'a AppHandle<R>,
+    active: bool,
+}
+
+impl<'a, R: tauri::Runtime> ProgressResetGuard<'a, R> {
+    fn new(app: &'a AppHandle<R>) -> Self {
+        Self { app, active: true }
+    }
+
+    fn disarm(&mut self) {
+        self.active = false;
+    }
+}
+
+impl<R: tauri::Runtime> Drop for ProgressResetGuard<'_, R> {
+    fn drop(&mut self) {
+        if self.active {
+            emit_progress(self.app, "idle", None, None, None, "");
+        }
+    }
+}
+
+async fn fetch_limited_stream<F>(
     client: &reqwest::Client,
     url: &str,
     max_bytes: usize,
-) -> Result<Vec<u8>, String> {
+    expected_total: Option<u64>,
+    mut on_progress: F,
+) -> Result<Vec<u8>, String>
+where
+    F: FnMut(u64, Option<u64>),
+{
     let parsed = Url::parse(url).map_err(|_| "Некорректный URL обновления")?;
     if parsed.scheme() != "https" || !parsed.username().is_empty() || parsed.password().is_some() {
         return Err("Загрузка обновлений требует HTTPS".into());
     }
-    let response = client
+    let mut response = client
         .get(parsed)
         .send()
         .await
@@ -275,14 +323,41 @@ async fn fetch_limited(
             return Err("Превышен допустимый размер пакета обновления".into());
         }
     }
-    let bytes = response
-        .bytes()
+    let total = response.content_length().or(expected_total);
+    let mut bytes =
+        Vec::with_capacity(total.map(|t| t.min(max_bytes as u64) as usize).unwrap_or(0));
+    let mut last_emit = Instant::now();
+    let mut last_percent: Option<u8> = Some(0);
+    on_progress(0, total);
+    while let Some(chunk) = response
+        .chunk()
         .await
-        .map_err(|err| format!("Ошибка чтения ответа: {err}"))?;
-    if bytes.len() > max_bytes {
-        return Err("Превышен допустимый размер пакета обновления".into());
+        .map_err(|err| format!("Ошибка чтения ответа: {err}"))?
+    {
+        if bytes.len().saturating_add(chunk.len()) > max_bytes {
+            return Err("Превышен допустимый размер пакета обновления".into());
+        }
+        bytes.extend_from_slice(&chunk);
+        let downloaded = bytes.len() as u64;
+        let percent = total
+            .filter(|&t| t > 0)
+            .map(|t| ((downloaded.saturating_mul(100)) / t).min(100) as u8);
+        if percent != last_percent || last_emit.elapsed() >= Duration::from_millis(100) {
+            last_percent = percent;
+            last_emit = Instant::now();
+            on_progress(downloaded, total);
+        }
     }
-    Ok(bytes.to_vec())
+    on_progress(bytes.len() as u64, total);
+    Ok(bytes)
+}
+
+async fn fetch_limited(
+    client: &reqwest::Client,
+    url: &str,
+    max_bytes: usize,
+) -> Result<Vec<u8>, String> {
+    fetch_limited_stream(client, url, max_bytes, None, |_, _| {}).await
 }
 
 fn extract_portable_zip(zip_bytes: &[u8], stage_dir: &Path) -> Result<(), String> {
@@ -350,6 +425,8 @@ pub(crate) async fn command<R: tauri::Runtime>(
     match command {
         "update-status" => {}
         "update-check" => {
+            let _progress_guard = ProgressResetGuard::new(app);
+            emit_progress(app, "checking", None, None, None, "Проверка обновлений…");
             let channel = data["channel"].as_str().ok_or("Укажите канал")?;
             if !matches!(channel, "dev" | "beta" | "stable") {
                 return Err("Неизвестный канал обновлений".into());
@@ -421,7 +498,8 @@ pub(crate) async fn command<R: tauri::Runtime>(
             }
         }
         "update-install" => {
-            let (download_url, expected_size, expected_sha) = {
+            let _progress_guard = ProgressResetGuard::new(app);
+            let (download_url, expected_size, expected_sha, version) = {
                 let selected = offer
                     .as_ref()
                     .filter(|entry| {
@@ -433,15 +511,50 @@ pub(crate) async fn command<R: tauri::Runtime>(
                     selected.artifact.url.clone(),
                     selected.artifact.size,
                     selected.artifact.sha256.clone(),
+                    selected.artifact.version.clone(),
                 )
             };
+            emit_progress(
+                app,
+                "downloading",
+                Some(0),
+                Some(0),
+                Some(expected_size),
+                &format!("Загрузка v{version}…"),
+            );
             let client = build_http_client(Duration::from_secs(180))?;
-            let bytes = fetch_limited(&client, &download_url, expected_size as usize)
-                .await
-                .map_err(|_| "Пакет не загрузился или превысил допустимый размер".to_string())?;
+            let bytes = fetch_limited_stream(
+                &client,
+                &download_url,
+                expected_size as usize,
+                Some(expected_size),
+                |downloaded, total| {
+                    let pct = total
+                        .filter(|&t| t > 0)
+                        .map(|t| ((downloaded.saturating_mul(100)) / t).min(100) as u8);
+                    emit_progress(
+                        app,
+                        "downloading",
+                        pct,
+                        Some(downloaded),
+                        total,
+                        &format!("Загрузка v{version}…"),
+                    );
+                },
+            )
+            .await
+            .map_err(|_| "Пакет не загрузился или превысил допустимый размер".to_string())?;
             if bytes.len() as u64 != expected_size {
                 return Err("Размер загруженного пакета не совпадает с манифестом".into());
             }
+            emit_progress(
+                app,
+                "verifying",
+                Some(100),
+                Some(expected_size),
+                Some(expected_size),
+                "Проверка целостности (SHA-256)…",
+            );
             let digest = format!("{:x}", Sha256::digest(&bytes));
             if !digest.eq_ignore_ascii_case(expected_sha.trim()) {
                 return Err("Контрольная сумма пакета обновления не совпадает".into());
@@ -451,6 +564,7 @@ pub(crate) async fn command<R: tauri::Runtime>(
             }
         }
         "update-confirm" => {
+            let mut progress_guard = ProgressResetGuard::new(app);
             let bytes = {
                 let selected = offer.as_ref().ok_or("Подготовьте обновление")?;
                 selected.staged.clone().ok_or("Подготовьте обновление")?
@@ -468,12 +582,21 @@ pub(crate) async fn command<R: tauri::Runtime>(
                 .to_string();
             let stage_dir = exe_dir.join(".update-stage");
             let stage_clone = stage_dir.clone();
+            emit_progress(
+                app,
+                "extracting",
+                None,
+                None,
+                None,
+                "Распаковка обновления…",
+            );
             tauri::async_runtime::spawn_blocking(move || {
                 extract_portable_zip(&bytes, &stage_clone)
             })
             .await
             .map_err(|_| "Распаковка обновления прервана")??;
 
+            emit_progress(app, "applying", None, None, None, "Перезапуск и установка…");
             let stopped = tauri::async_runtime::spawn_blocking(stop_controller)
                 .await
                 .map_err(|_| "Не удалось остановить контроллер")??;
@@ -533,6 +656,7 @@ pub(crate) async fn command<R: tauri::Runtime>(
                 return Err("Не удалось запустить установщик portable-обновления".into());
             }
 
+            progress_guard.disarm();
             app.exit(0);
             return Ok(build_status_json(
                 &installed_version,
@@ -545,6 +669,7 @@ pub(crate) async fn command<R: tauri::Runtime>(
             if let Some(entry) = offer.as_mut() {
                 entry.staged = None;
             }
+            emit_progress(app, "idle", None, None, None, "");
             notice = Some("Подготовка обновления отменена");
         }
         _ => return Err("Неизвестное действие обновления".into()),

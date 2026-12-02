@@ -141,6 +141,9 @@
   let message = $state('')
   let connected = $state(false)
   let busy = $state(false)
+  let busyLabel = $state('')
+  let pendingQuick = $state(0)
+  let quickChain: Promise<void> = Promise.resolve()
   let modal = $state<HTMLDialogElement>()
   let modalBackdropDown = false
   let dialog = $state<Dialog>('invite')
@@ -211,8 +214,18 @@
   let restoringBundle = $state(false)
 
   let title = $derived(views.find(item => item.id === view)?.label ?? 'Обзор')
-  let activeDevices = $derived((data?.devices ?? []).filter(d => d.status !== 'revoked' && !d.expired))
-  let historyDevices = $derived((data?.devices ?? []).filter(d => d.status === 'revoked' || Boolean(d.expired)))
+  let activeDevices = $derived(
+    (data?.devices ?? [])
+      .filter(d => d.status !== 'revoked' && !d.expired)
+      .slice()
+      .sort((a, b) => a.label.localeCompare(b.label, 'ru', { sensitivity: 'base' }) || a.id.localeCompare(b.id))
+  )
+  let historyDevices = $derived(
+    (data?.devices ?? [])
+      .filter(d => d.status === 'revoked' || Boolean(d.expired))
+      .slice()
+      .sort((a, b) => (b.closedAt ?? b.seen ?? 0) - (a.closedAt ?? a.seen ?? 0) || a.id.localeCompare(b.id))
+  )
   let onlineCount = $derived(activeDevices.filter(d => d.online).length)
 
   function matches(...fields: string[]) {
@@ -421,7 +434,7 @@
 
   let silentPending = false
   async function silentLoad() {
-    if (!connected || !token || busy || modal?.open || silentPending) return
+    if (!connected || !token || busy || pendingQuick > 0 || modal?.open || silentPending) return
     silentPending = true
     try {
       const next = await admin<State>(token, 'state')
@@ -542,7 +555,7 @@
       message = updated.restartRequired
         ? 'Сетевые настройки сохранены. Перезапустите сервер для применения новых портов.'
         : 'Сетевые настройки сохранены'
-    })
+    }, 'Сохранение сети…')
   }
 
   function allowFirewallNow() {
@@ -583,7 +596,7 @@
       } finally {
         exportingBundle = false
       }
-    })
+    }, 'Экспорт бэкапа…')
   }
 
   function restoreFullBundle() {
@@ -609,7 +622,7 @@
       } finally {
         restoringBundle = false
       }
-    })
+    }, 'Восстановление бэкапа…')
   }
 
   async function chooseAutoBackupDir() {
@@ -660,7 +673,7 @@
       } finally {
         runningAutoBackup = false
       }
-    })
+    }, 'Создание бэкапа…')
   }
 
   function updateGuiSettings(patch: Partial<Pick<ServerGuiSettings, 'autostart' | 'startMinimized' | 'autoRestart'>>) {
@@ -677,7 +690,7 @@
       if (res.token) token = res.token
       await load()
       message = 'Сервер перезапущен'
-    })
+    }, 'Перезапуск сервера…')
   }
 
   function connectDesktop() {
@@ -754,7 +767,7 @@
       } finally {
         updatingServer = false
       }
-    })
+    }, 'Обновление сервера…')
   }
 
   function setUpdatesPaused(paused: boolean) {
@@ -774,11 +787,39 @@
     })
   }
 
-  async function task(work: () => Promise<void>) {
-    busy = true; error = ''; message = ''
+  async function task(work: () => Promise<void>, label = 'Выполнение…') {
+    busy = true; busyLabel = label; error = ''; message = ''
     try { await work() }
     catch (e) { error = e instanceof Error ? e.message : 'Операция прервана' }
-    finally { busy = false }
+    finally { busy = false; busyLabel = '' }
+  }
+
+  function enqueueQuick(
+    applyOptimistic: () => void,
+    work: () => Promise<void>,
+    successText?: string
+  ) {
+    if (busy) return
+    applyOptimistic()
+    error = ''
+    pendingQuick += 1
+    const next = quickChain.then(async () => {
+      let failed = false
+      try {
+        await work()
+      } catch (e) {
+        failed = true
+        error = e instanceof Error ? e.message : 'Операция прервана'
+      } finally {
+        pendingQuick = Math.max(0, pendingQuick - 1)
+        if (pendingQuick === 0) {
+          await silentLoad()
+          onStateMutated?.()
+          if (!failed && successText) message = successText
+        }
+      }
+    })
+    quickChain = next.catch(() => {})
   }
 
   function signIn(event: SubmitEvent) {
@@ -962,12 +1003,20 @@
 
   function toggleDeviceAccess(device: Device) {
     const next = device.accessEnabled === false
-    void task(async () => {
-      await admin(token, `devices/${device.id}/access`, 'PUT', { accessEnabled: next })
-      await load()
-      onStateMutated?.()
-      message = `${device.label}: доступ ${next ? 'включён' : 'приостановлен'}`
-    })
+    enqueueQuick(
+      () => {
+        if (data) {
+          data = {
+            ...data,
+            devices: data.devices.map(d => d.id === device.id ? { ...d, accessEnabled: next } : d)
+          }
+        }
+      },
+      async () => {
+        await admin(token, `devices/${device.id}/access`, 'PUT', { accessEnabled: next })
+      },
+      `${device.label}: доступ ${next ? 'включён' : 'приостановлен'}`
+    )
   }
 
   function clearHistory() {
@@ -976,33 +1025,54 @@
       await load()
       onStateMutated?.()
       message = 'История очищена'
-    })
+    }, 'Очистка истории…')
   }
 
   function toggleRule(rule: Rule) {
-    void task(async () => {
-      await admin(token, 'rules', 'PUT', {
-        userId: rule.userId ?? '',
-        pattern: rule.pattern,
-        kind: rule.kind,
-        action: rule.action,
-        enabled: !(rule.enabled ?? true),
-        locked: Boolean(rule.locked),
-        revision: rule.revision ?? 0
-      })
-      await load()
-      onStateMutated?.()
-      message = 'Изменения сохранены'
-    })
+    const nextEnabled = !(rule.enabled ?? true)
+    enqueueQuick(
+      () => {
+        if (data) {
+          data = {
+            ...data,
+            rules: data.rules.map(r =>
+              r.pattern === rule.pattern && r.kind === rule.kind && (r.userId ?? '') === (rule.userId ?? '')
+                ? { ...r, enabled: nextEnabled }
+                : r
+            )
+          }
+        }
+      },
+      async () => {
+        await admin(token, 'rules', 'PUT', {
+          userId: rule.userId ?? '',
+          pattern: rule.pattern,
+          kind: rule.kind,
+          action: rule.action,
+          enabled: nextEnabled,
+          locked: Boolean(rule.locked),
+          revision: rule.revision ?? 0
+        })
+      },
+      'Изменения сохранены'
+    )
   }
 
   function saveGroupSnapshot(nextGroup: ServiceGroup, noticeText = 'Изменения сохранены') {
-    void task(async () => {
-      await admin(token, 'groups', 'PUT', nextGroup)
-      await load()
-      onStateMutated?.()
-      message = noticeText
-    })
+    enqueueQuick(
+      () => {
+        if (data) {
+          data = {
+            ...data,
+            groups: data.groups.map(g => (g.id ?? g.name) === (nextGroup.id ?? nextGroup.name) ? nextGroup : g)
+          }
+        }
+      },
+      async () => {
+        await admin(token, 'groups', 'PUT', nextGroup)
+      },
+      noticeText
+    )
   }
 
   function toggleGroup(group: ServiceGroup) {
@@ -1038,20 +1108,32 @@
   }
 
   function setRuleRoute(rule: Rule, nextAction: Action) {
-    void task(async () => {
-      await admin(token, 'rules', 'PUT', {
-        userId: rule.userId ?? '',
-        pattern: rule.pattern,
-        kind: rule.kind,
-        action: nextAction,
-        enabled: rule.enabled !== false,
-        locked: Boolean(rule.locked),
-        revision: rule.revision ?? 0
-      })
-      await load()
-      onStateMutated?.()
-      message = `${rule.pattern}: ${routeLabel(nextAction)}`
-    })
+    enqueueQuick(
+      () => {
+        if (data) {
+          data = {
+            ...data,
+            rules: data.rules.map(r =>
+              r.pattern === rule.pattern && r.kind === rule.kind && (r.userId ?? '') === (rule.userId ?? '')
+                ? { ...r, action: nextAction }
+                : r
+            )
+          }
+        }
+      },
+      async () => {
+        await admin(token, 'rules', 'PUT', {
+          userId: rule.userId ?? '',
+          pattern: rule.pattern,
+          kind: rule.kind,
+          action: nextAction,
+          enabled: rule.enabled !== false,
+          locked: Boolean(rule.locked),
+          revision: rule.revision ?? 0
+        })
+      },
+      `${rule.pattern}: ${routeLabel(nextAction)}`
+    )
   }
 
   function addQuickResource() {
@@ -2092,8 +2174,6 @@
               {:else}
                 <div class="list-divide">
                   {#each filteredActive as device (device.id)}
-                    {@const userObj = data.users.find(u => u.id === device.userId)}
-                    {@const deviceEditGlobal = Boolean(device.canEditGlobal || userObj?.canEditGlobal)}
                     <div class="device-row between">
                       <div class="card-head">
                         <div class="flex">
@@ -2101,9 +2181,6 @@
                           <span class="link-badge" class:perm={device.linkType === 'permanent' || device.expires === 0}>
                             {formatLinkBadge(device)}
                           </span>
-                          {#if deviceEditGlobal}
-                            <span class="dup-tag">общие ресурсы</span>
-                          {/if}
                         </div>
                         <small class="muted">
                           {platformLabel(device)}
@@ -2299,6 +2376,19 @@
                   <a class="small-link" href={serverUpdate?.releaseUrl || 'https://github.com/C0dece/HomeProxy/releases/latest'} target="_blank" rel="noopener noreferrer">GitHub</a>
                 </div>
               </div>
+
+              {#if checkingUpdate || updatingServer}
+                <div class="device-row">
+                  <div class="hp-progress-box">
+                    <div class="hp-progress-meta">
+                      <span>{updatingServer ? 'Скачивание и обновление HomeProxy Server…' : 'Проверка обновлений на GitHub…'}</span>
+                    </div>
+                    <div class="hp-progress-track">
+                      <div class="hp-progress-fill indeterminate"></div>
+                    </div>
+                  </div>
+                </div>
+              {/if}
 
               <div class="device-row between">
                 <div class="card-head">
@@ -2559,6 +2649,25 @@
                 </div>
               </div>
 
+              {#if exportingBundle || restoringBundle || runningAutoBackup}
+                <div class="device-row">
+                  <div class="hp-progress-box">
+                    <div class="hp-progress-meta">
+                      <span>
+                        {restoringBundle
+                          ? 'Восстановление базы и настроек из бэкапа…'
+                          : exportingBundle
+                            ? 'Создание архива резервной копии…'
+                            : 'Выполнение автобэкапа…'}
+                      </span>
+                    </div>
+                    <div class="hp-progress-track">
+                      <div class="hp-progress-fill indeterminate"></div>
+                    </div>
+                  </div>
+                </div>
+              {/if}
+
               <div class="pad stack net-card-body">
                 <div class="between">
                   <div class="card-head">
@@ -2722,6 +2831,11 @@
 
   {#if embedded}
     <div class="embedded-admin stack">
+      {#if busy || pendingQuick > 0 || checkingUpdate || updatingServer || exportingBundle || restoringBundle || runningAutoBackup || diagnosingNetwork}
+        <div class="hp-top-progress" role="progressbar" aria-label="Выполнение операции">
+          <div class="hp-top-progress-bar indeterminate"></div>
+        </div>
+      {/if}
       {@render adminBody(data)}
     </div>
   {:else}
@@ -2753,6 +2867,9 @@
             <span>Администратор сервера</span>
           </div>
           <div class="flex">
+            {#if busy && busyLabel}
+              <span class="muted">{busyLabel}</span>
+            {/if}
             {#if systemHealth}
               <span class="signal-bars online">
                 <span class="signal-bars-graph"><span></span><span></span><span></span></span>
@@ -2764,11 +2881,16 @@
                 <span>Проверьте сервер</span>
               </span>
             {/if}
-            <button class="small ghost" aria-label="Обновить данные" title="Обновить данные" onclick={() => task(load)} disabled={busy}>
+            <button class="small ghost" aria-label="Обновить данные" title="Обновить данные" onclick={() => task(load, 'Обновление данных…')} disabled={busy}>
               <RefreshCw size={14} />
             </button>
           </div>
         </header>
+        {#if busy || pendingQuick > 0 || checkingUpdate || updatingServer || exportingBundle || restoringBundle || runningAutoBackup || diagnosingNetwork}
+          <div class="hp-top-progress" role="progressbar" aria-label="Выполнение операции">
+            <div class="hp-top-progress-bar indeterminate"></div>
+          </div>
+        {/if}
 
         <main class="content stack">
           {@render adminBody(data)}

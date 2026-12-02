@@ -952,7 +952,7 @@ func (s *server) state(w http.ResponseWriter, r *http.Request) {
 			CASE WHEN COALESCE(r.platform,'')<>'' THEN r.platform WHEN d.sub_active=1 AND d.token_hash IS NULL THEN 'ios' ELSE '' END AS platform,
 			COALESCE(r.version,'') AS installedVersion,COALESCE(r.reported_at,0) AS reportedAt,
 			CASE WHEN d.revoked=1 THEN 'revoked' WHEN d.token_hash IS NOT NULL OR d.sub_active=1 THEN 'connected' ELSE 'invited' END AS status
-			FROM devices d LEFT JOIN device_reports r ON r.device_id=d.id ORDER BY d.seen DESC,d.label`,
+			FROM devices d LEFT JOIN device_reports r ON r.device_id=d.id ORDER BY LOWER(d.label) ASC,d.id ASC`,
 		"audit": "SELECT revision,event,time FROM audit ORDER BY revision DESC LIMIT 100",
 	}
 	for k, q := range queries {

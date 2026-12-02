@@ -338,7 +338,7 @@ pub fn serve(options: Options) -> Result<(), String> {
     let mut next_probe = Instant::now() + Duration::from_secs(ctl.options.probe_seconds);
     loop {
         if let Some(mut request) = server
-            .recv_timeout(Duration::from_millis(250))
+            .recv_timeout(Duration::from_millis(120))
             .map_err(|_| "Ошибка локального контроллера")?
         {
             let allowed = request
@@ -368,6 +368,10 @@ pub fn serve(options: Options) -> Result<(), String> {
             }
             if ctl.stopping {
                 return Ok(());
+            }
+            if ctl.engine.needs_probe {
+                ctl.engine.needs_probe = false;
+                next_probe = Instant::now() + Duration::from_millis(400);
             }
         }
         if Instant::now() >= next_probe {

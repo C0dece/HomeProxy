@@ -313,30 +313,19 @@ tr:last-child td { border-bottom: 0; }
 .route-pill {
   display: inline-flex;
   align-items: center;
-  padding: 2px 8px;
-  border-radius: 6px;
-  font-size: .68rem;
+  width: fit-content;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  font-size: .72rem;
   font-weight: 500;
-  border: 1px solid rgba(255, 255, 255, 0.1);
-  background: rgba(255, 255, 255, 0.04);
-  color: #D4D4D8;
+  line-height: 1.25;
+  color: #A1A1AA;
   white-space: nowrap;
 }
-.route-pill.proxy {
-  color: #F4F4F5;
-  background: rgba(255, 255, 255, 0.1);
-  border-color: rgba(255, 255, 255, 0.2);
-}
-.route-pill.direct {
-  color: #D4D4D8;
-  background: rgba(255, 255, 255, 0.04);
-  border-color: rgba(255, 255, 255, 0.1);
-}
-.route-pill.block {
-  color: #FDA4AF;
-  background: rgba(244, 63, 94, 0.1);
-  border-color: rgba(244, 63, 94, 0.25);
-}
+.route-pill.proxy { color: #93C5FD; }
+.route-pill.direct { color: #A1A1AA; }
+.route-pill.block { color: #FDA4AF; }
 
 .signal-bars {
   display: inline-flex;
@@ -392,6 +381,56 @@ dialog::backdrop {
   .card, .hp-card { padding: 14px; }
   button { min-height: 38px; }
 }
+@keyframes hp-indeterminate {
+  0% { transform: translateX(-110%); }
+  100% { transform: translateX(310%); }
+}
+
+.hp-top-progress {
+  height: 2px;
+  width: 100%;
+  overflow: hidden;
+  background: rgba(255, 255, 255, 0.06);
+  position: relative;
+  flex: none;
+}
+.hp-top-progress-bar {
+  height: 100%;
+  background: #F4F4F5;
+  transition: width .16s ease;
+}
+.hp-top-progress-bar.indeterminate {
+  width: 34%;
+  animation: hp-indeterminate 1.15s ease-in-out infinite;
+}
+
+.hp-progress-box { display: grid; gap: 6px; width: 100%; }
+.hp-progress-meta {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  font-size: .74rem;
+  color: #A1A1AA;
+}
+.hp-progress-track {
+  height: 6px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.08);
+  overflow: hidden;
+  position: relative;
+}
+.hp-progress-fill {
+  height: 100%;
+  border-radius: inherit;
+  background: #F4F4F5;
+  transition: width .16s ease;
+}
+.hp-progress-fill.indeterminate {
+  width: 36%;
+  animation: hp-indeterminate 1.15s ease-in-out infinite;
+}
+
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { scroll-behavior: auto !important; animation-duration: 0.01ms !important; }
 }

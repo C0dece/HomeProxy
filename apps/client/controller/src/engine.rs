@@ -24,6 +24,7 @@ pub struct Engine {
     health: HashMap<String, u8>,
     latencies: HashMap<String, u32>,
     direct_available: bool,
+    pub needs_probe: bool,
     #[cfg(windows)]
     job: windows_sys::Win32::Foundation::HANDLE,
     #[cfg(windows)]
@@ -73,6 +74,7 @@ impl Engine {
             health: HashMap::new(),
             latencies: HashMap::new(),
             direct_available: false,
+            needs_probe: false,
             #[cfg(windows)]
             job: create_job().map_err(|_| "Не удалось подготовить Windows Job Object")?,
             #[cfg(windows)]
@@ -153,7 +155,7 @@ impl Engine {
                 let _ = child.wait();
                 return Err("Истекло время проверки sing-box".into());
             }
-            std::thread::sleep(Duration::from_millis(40));
+            std::thread::sleep(Duration::from_millis(10));
         }
     }
 
@@ -210,7 +212,7 @@ impl Engine {
                 }
                 return Ok(());
             }
-            std::thread::sleep(Duration::from_millis(60));
+            std::thread::sleep(Duration::from_millis(15));
         }
         self.stop();
         Err("Истекло время ожидания запуска sing-box".into())
@@ -261,11 +263,40 @@ impl Engine {
             return Ok(());
         }
         self.validate(&generated.config)?;
+        let old_candidates: Vec<String> = self
+            .installed
+            .as_ref()
+            .map(|g| g.candidates.iter().map(|c| c.tag.clone()).collect())
+            .unwrap_or_default();
+        let same_candidates = generated.candidates.len() == old_candidates.len()
+            && generated
+                .candidates
+                .iter()
+                .zip(old_candidates.iter())
+                .all(|(cand, old_tag)| cand.tag == *old_tag);
         let old = self.installed.take();
         let old_route = self.selected.clone();
+        let old_health = self.health.clone();
+        let old_latencies = self.latencies.clone();
+        let old_direct = self.direct_available;
         self.stop();
         let result = self.launch(&generated.config).and_then(|()| {
             self.installed = Some(generated);
+            let fast_reuse = !require_route
+                && same_candidates
+                && old_route
+                    .as_deref()
+                    .is_some_and(|tag| old_health.get(tag).copied().unwrap_or(0) > 0);
+            if fast_reuse {
+                if let Some(prev_tag) = old_route.as_deref() {
+                    self.health = old_health.clone();
+                    self.latencies = old_latencies.clone();
+                    self.direct_available = old_direct;
+                    self.select(prev_tag)?;
+                    self.needs_probe = true;
+                }
+                return Ok(());
+            }
             self.probe(probe_url)?;
             if require_route
                 && self.selected.is_none()
@@ -284,6 +315,9 @@ impl Engine {
             self.stop();
             if let Some(previous) = old {
                 if self.launch(&previous.config).is_ok() {
+                    self.health = old_health;
+                    self.latencies = old_latencies;
+                    self.direct_available = old_direct;
                     if let Some(tag) = old_route {
                         let _ = self.select(&tag);
                     }
@@ -319,9 +353,11 @@ impl Engine {
         self.stop();
         self.installed = None;
         self.manual_selected = None;
+        self.needs_probe = false;
     }
 
     pub fn probe(&mut self, url: &str) -> Result<(), String> {
+        self.needs_probe = false;
         let Some(generated) = &self.installed else {
             return Ok(());
         };

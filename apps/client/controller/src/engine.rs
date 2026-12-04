@@ -27,6 +27,7 @@ pub struct Engine {
     selected: Option<String>,
     manual_selected: Option<String>,
     health: HashMap<String, u8>,
+    failures: HashMap<String, u8>,
     latencies: HashMap<String, u32>,
     direct_available: bool,
     pub needs_probe: bool,
@@ -79,6 +80,7 @@ impl Engine {
             selected: None,
             manual_selected: None,
             health: HashMap::new(),
+            failures: HashMap::new(),
             latencies: HashMap::new(),
             direct_available: false,
             needs_probe: false,
@@ -177,7 +179,7 @@ impl Engine {
         } else {
             cfg.clone()
         };
-        runtime_config["log"] = json!({"level": "debug", "timestamp": false});
+        runtime_config["log"] = json!({"level": "info", "timestamp": false});
         let mut spawned = self.spawn(&runtime_config, "run", true)?;
         if let Some(stdout) = spawned.stdout.take() {
             Self::spawn_log_reader(stdout, self.log.clone());
@@ -274,6 +276,12 @@ impl Engine {
         self.alive() && self.selected.is_some()
     }
 
+    pub fn has_degraded_selected(&self) -> bool {
+        self.selected
+            .as_deref()
+            .is_some_and(|tag| matches!(self.failures.get(tag).copied().unwrap_or(0), 1 | 2))
+    }
+
     pub fn select_candidate(&mut self, tag: &str) -> Result<(), String> {
         let valid = self
             .installed
@@ -316,6 +324,7 @@ impl Engine {
         let old = self.installed.take();
         let old_route = self.selected.clone();
         let old_health = self.health.clone();
+        let old_failures = self.failures.clone();
         let old_latencies = self.latencies.clone();
         let old_direct = self.direct_available;
         self.stop();
@@ -329,6 +338,7 @@ impl Engine {
             if fast_reuse {
                 if let Some(prev_tag) = old_route.as_deref() {
                     self.health = old_health.clone();
+                    self.failures = old_failures.clone();
                     self.latencies = old_latencies.clone();
                     self.direct_available = old_direct;
                     self.select(prev_tag)?;
@@ -355,6 +365,7 @@ impl Engine {
             if let Some(previous) = old {
                 if self.launch(&previous.config).is_ok() {
                     self.health = old_health;
+                    self.failures = old_failures;
                     self.latencies = old_latencies;
                     self.direct_available = old_direct;
                     if let Some(tag) = old_route {
@@ -384,6 +395,7 @@ impl Engine {
         }
         self.selected = None;
         self.health.clear();
+        self.failures.clear();
         self.latencies.clear();
         self.direct_available = false;
     }
@@ -417,10 +429,10 @@ impl Engine {
             let ok = Client::builder()
                 .proxy(proxy.basic_auth(tag, &self.token))
                 .redirect(reqwest::redirect::Policy::none())
-                .timeout(Duration::from_millis(2500))
+                .timeout(Duration::from_millis(4500))
                 .build()
                 .and_then(|client| client.head(url).send())
-                .is_ok_and(|r| r.status().is_success());
+                .is_ok_and(|r| r.status().is_success() || r.status().is_redirection());
             let latency = ok.then(|| started.elapsed().as_millis().max(1) as u32);
             (ok, latency)
         };
@@ -435,40 +447,26 @@ impl Engine {
                 .collect::<Vec<_>>()
         });
         for (tag, (available, latency)) in results {
-            let count = self.health.entry(tag.to_string()).or_default();
-            *count = if available {
-                count.saturating_add(1)
-            } else {
-                0
-            };
-            if let Some(ms) = latency {
-                self.latencies.insert(tag.to_string(), ms);
-            } else {
-                self.latencies.remove(tag);
-            }
+            record_probe_outcome(
+                &mut self.health,
+                &mut self.failures,
+                &mut self.latencies,
+                tag,
+                available,
+                latency,
+            );
         }
         self.direct_available = self.health.get("server-direct").copied().unwrap_or(0) > 0;
         let selected = self.selected.as_deref();
-        let still_healthy =
-            selected.is_some_and(|tag| self.health.get(tag).copied().unwrap_or(0) > 0);
-        let minimum = if still_healthy { 2 } else { 1 };
-        let manual_best = self.manual_selected.as_deref().and_then(|manual| {
-            candidates
-                .iter()
-                .find(|c| c.tag == manual && self.health.get(&c.tag).copied().unwrap_or(0) > 0)
-                .map(|c| c.tag.as_str())
-        });
-        let best = manual_best.or_else(|| {
-            candidates
-                .iter()
-                .find(|c| {
-                    Some(c.tag.as_str()) == selected && still_healthy
-                        || self.health.get(&c.tag).copied().unwrap_or(0) >= minimum
-                })
-                .map(|c| c.tag.as_str())
-        });
-        if best != selected {
-            self.select(best.unwrap_or("unavailable"))?;
+        let best = select_probe_candidate(
+            &candidates,
+            selected,
+            self.manual_selected.as_deref(),
+            &self.health,
+            &self.failures,
+        );
+        if best.as_deref() != selected {
+            self.select(best.as_deref().unwrap_or("unavailable"))?;
         }
         Ok(())
     }
@@ -616,5 +614,166 @@ fn create_job() -> std::io::Result<windows_sys::Win32::Foundation::HANDLE> {
             return Err(error);
         }
         Ok(job)
+    }
+}
+
+fn record_probe_outcome(
+    health: &mut HashMap<String, u8>,
+    failures: &mut HashMap<String, u8>,
+    latencies: &mut HashMap<String, u32>,
+    tag: &str,
+    available: bool,
+    latency: Option<u32>,
+) {
+    if available {
+        failures.insert(tag.to_string(), 0);
+        let count = health.entry(tag.to_string()).or_default();
+        *count = count.saturating_add(1);
+        if let Some(ms) = latency {
+            latencies.insert(tag.to_string(), ms);
+        }
+    } else {
+        let fail = failures.entry(tag.to_string()).or_default();
+        *fail = fail.saturating_add(1);
+        let count = health.entry(tag.to_string()).or_default();
+        if *fail >= 3 || *count == 0 {
+            *count = 0;
+            latencies.remove(tag);
+        }
+    }
+}
+
+fn select_probe_candidate(
+    candidates: &[Candidate],
+    selected: Option<&str>,
+    manual_selected: Option<&str>,
+    health: &HashMap<String, u8>,
+    failures: &HashMap<String, u8>,
+) -> Option<String> {
+    let is_alive = |tag: &str| {
+        health.get(tag).copied().unwrap_or(0) > 0 && failures.get(tag).copied().unwrap_or(0) < 3
+    };
+    let still_healthy = selected.is_some_and(is_alive);
+    let minimum = if still_healthy { 2 } else { 1 };
+    let manual_best = manual_selected
+        .filter(|tag| is_alive(tag))
+        .filter(|tag| candidates.iter().any(|c| c.tag == *tag))
+        .map(str::to_string);
+    manual_best.or_else(|| {
+        candidates
+            .iter()
+            .find(|c| {
+                (Some(c.tag.as_str()) == selected && still_healthy)
+                    || (health.get(&c.tag).copied().unwrap_or(0) >= minimum
+                        && failures.get(&c.tag).copied().unwrap_or(0) == 0)
+            })
+            .map(|c| c.tag.clone())
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn probe_hysteresis_tolerates_transient_jitter_and_fails_over_on_third_failure() {
+        let candidates = vec![
+            Candidate {
+                tag: "p1".into(),
+                name: "Primary".into(),
+            },
+            Candidate {
+                tag: "p2".into(),
+                name: "Backup".into(),
+            },
+        ];
+        let mut health = HashMap::new();
+        let mut failures = HashMap::new();
+        let mut latencies = HashMap::new();
+
+        record_probe_outcome(
+            &mut health,
+            &mut failures,
+            &mut latencies,
+            "p1",
+            true,
+            Some(40),
+        );
+        record_probe_outcome(
+            &mut health,
+            &mut failures,
+            &mut latencies,
+            "p2",
+            true,
+            Some(90),
+        );
+        let mut selected = select_probe_candidate(&candidates, None, None, &health, &failures);
+        assert_eq!(selected.as_deref(), Some("p1"));
+
+        // Transient 1st and 2nd probe failures must keep active p1 instead of resetting connection.
+        record_probe_outcome(
+            &mut health,
+            &mut failures,
+            &mut latencies,
+            "p1",
+            false,
+            None,
+        );
+        selected =
+            select_probe_candidate(&candidates, selected.as_deref(), None, &health, &failures);
+        assert_eq!(selected.as_deref(), Some("p1"));
+        assert_eq!(failures.get("p1").copied(), Some(1));
+
+        record_probe_outcome(
+            &mut health,
+            &mut failures,
+            &mut latencies,
+            "p1",
+            false,
+            None,
+        );
+        selected =
+            select_probe_candidate(&candidates, selected.as_deref(), None, &health, &failures);
+        assert_eq!(selected.as_deref(), Some("p1"));
+
+        // Recovery resets failure counter without switching away.
+        record_probe_outcome(
+            &mut health,
+            &mut failures,
+            &mut latencies,
+            "p1",
+            true,
+            Some(45),
+        );
+        assert_eq!(failures.get("p1").copied(), Some(0));
+
+        // 3 consecutive failures trigger failover to healthy backup p2 (then unavailable if p2 also fails 3x).
+        for _ in 0..3 {
+            record_probe_outcome(
+                &mut health,
+                &mut failures,
+                &mut latencies,
+                "p1",
+                false,
+                None,
+            );
+        }
+        selected =
+            select_probe_candidate(&candidates, selected.as_deref(), None, &health, &failures);
+        assert_eq!(selected.as_deref(), Some("p2"));
+
+        for _ in 0..3 {
+            record_probe_outcome(
+                &mut health,
+                &mut failures,
+                &mut latencies,
+                "p2",
+                false,
+                None,
+            );
+        }
+        selected =
+            select_probe_candidate(&candidates, selected.as_deref(), None, &health, &failures);
+        assert_eq!(selected, None);
     }
 }

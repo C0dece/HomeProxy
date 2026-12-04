@@ -91,7 +91,7 @@ pub fn render(raw: &str) -> Result<Value, String> {
     let mut tun = json!({
         "type": "tun", "tag": "vpn",
         "address": ["172.19.0.1/30", "fdfe:dcba:9876::1/126"],
-        "mtu": 1500, "auto_route": true, "strict_route": true, "stack": "gvisor"
+        "mtu": 1400, "auto_route": true, "strict_route": true, "stack": "gvisor"
     });
     if !input.excluded_apps.is_empty() && !has_locked {
         tun["exclude_package"] = json!(input.excluded_apps);
@@ -113,7 +113,7 @@ pub fn render(raw: &str) -> Result<Value, String> {
     rules.splice(
         0..0,
         [
-            json!({"inbound": "vpn", "action": "sniff", "timeout": "300ms"}),
+            json!({"inbound": "vpn", "action": "sniff", "timeout": "150ms"}),
             json!({"inbound": "vpn", "protocol": "dns", "action": "hijack-dns"}),
         ],
     );

@@ -192,6 +192,7 @@
   let updatingServer = $state(false)
   let publicUpdateNote = $state('')
   let publicUpdateRemoteOnly = $state(false)
+  let dismissedServerUpdate = $state('')
 
   // Network & backup state
   let networkConfig = $state<NetworkConfig | null>(null)
@@ -1601,9 +1602,19 @@
   }
 
   onMount(() => {
+    try {
+      dismissedServerUpdate = localStorage.getItem('hp_dismissed_srv_update') || ''
+    } catch { /* ignore */ }
     const timer = setInterval(() => {
       if (document.visibilityState === 'visible') void silentLoad()
     }, 5000)
+    const updateTimer = setInterval(() => {
+      if (connected) {
+        void checkServerUpdate(true)
+      } else if (!desktopGui) {
+        void checkPreLoginUpdate(true)
+      }
+    }, 4 * 3600 * 1000)
 
     if (desktopGui) {
       connectDesktop()
@@ -1626,9 +1637,40 @@
       } catch { /* ignore */ }
     }
 
-    return () => clearInterval(timer)
+    return () => {
+      clearInterval(timer)
+      clearInterval(updateTimer)
+    }
   })
+
+  function dismissServerUpdateBanner() {
+    const version = serverUpdate?.latest
+    if (!version) return
+    dismissedServerUpdate = version
+    try { localStorage.setItem('hp_dismissed_srv_update', version) } catch { /* ignore */ }
+  }
 </script>
+
+{#snippet serverUpdateBanner()}
+  {#if !embedded && serverUpdate?.available && serverUpdate.latest && serverUpdate.latest !== dismissedServerUpdate}
+    <div class="hp-srv-update-banner between" role="status">
+      <div class="flex min-0">
+        <Download size={14} />
+        <span>Доступно обновление сервера <strong>v{serverUpdate.latest}</strong></span>
+      </div>
+      <div class="flex">
+        {#if serverUpdate.canApply}
+          <button type="button" class="primary small" disabled={busy || updatingServer} onclick={() => void (connected ? applyServerUpdate() : applyPreLoginUpdate())}>
+            {updatingServer ? 'Обновление…' : 'Обновить'}
+          </button>
+        {/if}
+        <button type="button" class="small ghost" aria-label="Скрыть уведомление" onclick={dismissServerUpdateBanner}>
+          <X size={14} />
+        </button>
+      </div>
+    </div>
+  {/if}
+{/snippet}
 
 {#snippet preLoginUpdatesCard()}
   <section class="hp-card stack prelogin-updates">
@@ -2954,6 +2996,7 @@
         {/if}
 
         <main class="content stack">
+          {@render serverUpdateBanner()}
           {@render adminBody(data)}
         </main>
       </div>
@@ -3573,6 +3616,15 @@
   .entry-row { padding: 4px 0; border-bottom: 1px solid rgba(255, 255, 255, 0.06); }
   .entry-row:last-child { border-bottom: 0; }
   .update-outcome { white-space: normal; }
+  .hp-srv-update-banner {
+    padding: 8px 12px;
+    border-radius: 12px;
+    border: 1px solid rgba(16, 185, 129, 0.3);
+    background: rgba(16, 185, 129, 0.1);
+    color: #D1FAE5;
+    font-size: .8rem;
+    gap: 12px;
+  }
   .field-row.single-col { grid-template-columns: 1fr; }
   dialog { width: min(94vw, 560px); max-height: 90vh; overflow: auto; }
   dialog.wide { width: min(94vw, 760px); }

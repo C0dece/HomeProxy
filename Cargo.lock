@@ -1413,12 +1413,15 @@ dependencies = [
  "getrandom 0.3.4",
  "hickory-proto",
  "reqwest 0.12.28",
+ "ring",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "tempfile",
  "tiny_http",
  "url",
  "windows-sys 0.61.2",
+ "zip",
 ]
 
 [[package]]

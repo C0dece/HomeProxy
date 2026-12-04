@@ -33,8 +33,11 @@
     <main class="ext-main stack">
       <p class="notice warning" role="status" id="notice" hidden></p>
       <div class="update-banner between" id="update-banner" hidden>
-        <span id="update-banner-text"></span>
-        <button type="button" class="primary small" id="banner-apply-update">Обновить</button>
+        <span id="update-banner-text" class="min-0 flex-1"></span>
+        <div class="flex">
+          <button type="button" class="primary small" id="banner-apply-update">Обновить</button>
+          <button type="button" class="banner-close" id="banner-dismiss-update" aria-label="Скрыть">×</button>
+        </div>
       </div>
 
       <!-- Экран 1: Главный экран -->
@@ -47,10 +50,11 @@
             <button type="button" id="rm-all">Весь трафик</button>
           </div>
           <div class="base-bar between" id="base-route-bar" hidden>
-            <span class="muted">Основной трафик:</span>
-            <div class="hp-segmented two-cols mini">
+            <span class="muted">Трафик:</span>
+            <div class="hp-segmented three-cols mini">
+              <button type="button" id="base-auto">Авто</button>
               <button type="button" id="base-direct">Прямой</button>
-              <button type="button" id="base-proxy">Через прокси</button>
+              <button type="button" id="base-proxy">Прокси</button>
             </div>
           </div>
         </div>
@@ -86,7 +90,7 @@
           </div>
 
           <div class="hp-segmented four-cols" role="group" aria-label="Маршрут для текущей страницы">
-            <button type="button" id="sr-auto">Авто</button>
+            <button type="button" id="sr-auto">По общим</button>
             <button type="button" id="sr-proxy">Прокси</button>
             <button type="button" id="sr-direct">Прямой</button>
             <button type="button" id="sr-block">Блок</button>
@@ -190,6 +194,10 @@
             <button type="button" class="small" id="check-update">Проверить</button>
           </div>
           <p class="muted card-desc" id="update-status-text">Проверка обновлений доступна без подключения.</p>
+          <div class="between ext-dir-row" id="ext-dir-row" hidden>
+            <span class="mono muted ext-dir-path" id="ext-dir-path"></span>
+            <button type="button" class="small" id="copy-ext-dir">Копировать</button>
+          </div>
           <div class="flex" id="update-actions" hidden>
             <button type="button" class="primary small flex-1" id="apply-update">Обновить</button>
             <a class="small-link" id="update-github-link" href="https://github.com/C0dece/HomeProxy/releases/latest" target="_blank" rel="noopener noreferrer">GitHub</a>

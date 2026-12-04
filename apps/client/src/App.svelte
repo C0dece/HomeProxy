@@ -64,6 +64,8 @@
     customProxy?: CustomProxy | null
     routingMode?: RoutingMode
     autoBaseRoute?: AutoBaseRoute
+    browserExtensionDir?: string
+    browserExtensionInstalled?: boolean
     error: string | null
     tunConflict?: string | null
     logPath?: string
@@ -207,6 +209,8 @@
   let logsData = $state<LogsPayload | null>(null)
   let logsFilter = $state<'all' | 'conn' | 'sync'>('all')
   let logsLoading = $state(false)
+  let dismissedUpdateVersion = $state('')
+  let browserUpdateBusy = $state(false)
   let lastSilentSyncAt = 0
 
   let filteredLogLines = $derived((logsData?.lines ?? []).filter(line => {
@@ -296,6 +300,42 @@
     if (result.progress && !updateBusy) {
       updateProgress = result.progress
     }
+  }
+
+  function dismissUpdateBanner() {
+    const version = update?.offer?.version
+    if (!version) return
+    dismissedUpdateVersion = version
+    try { localStorage.setItem('hp_dismissed_update', version) } catch { /* ignore */ }
+  }
+
+  async function installBrowserUpdate() {
+    if (browserUpdateBusy) return
+    browserUpdateBusy = true
+    error = ''
+    try {
+      const res = await talk<{ updated?: boolean; alreadyLatest?: boolean; version?: string; path?: string }>('install-browser-update', {})
+      const refreshed = await talk<Status>('status')
+      data = refreshed
+      syncForms(refreshed)
+      if (res.updated) {
+        notify(`Расширение v${res.version ?? ''} установлено в папку агента`, 'success')
+      } else if (res.alreadyLatest) {
+        notify(`В папке агента уже установлена актуальная версия v${res.version ?? ''}`, 'info')
+      }
+    } catch (failure) {
+      error = String(failure)
+    } finally {
+      browserUpdateBusy = false
+    }
+  }
+
+  function copyBrowserExtDir() {
+    const dir = data?.browserExtensionDir
+    if (!dir) return
+    void navigator.clipboard.writeText(dir).then(() => {
+      notify('Путь к папке расширения скопирован', 'success')
+    }).catch(() => {})
   }
 
   async function runUpdate(command: string, payload: unknown = null) {
@@ -534,11 +574,12 @@
   }
 
   async function setBaseRoute(base: AutoBaseRoute) {
+    const label = base === 'auto' ? 'Авто-обход' : base === 'direct' ? 'Прямой' : 'Через прокси'
     await enqueueQuickStatus(
       'quick-mode',
       { mode: 'auto', baseRoute: base },
       () => applyOptimisticMode('auto', base),
-      `Основной трафик: ${base === 'direct' ? 'Прямой' : 'Через прокси'}`
+      `Основной трафик: ${label}`
     )
   }
 
@@ -1017,8 +1058,23 @@
   }
 
   onMount(() => {
+    try {
+      dismissedUpdateVersion = localStorage.getItem('hp_dismissed_update') || ''
+    } catch { /* ignore */ }
     void bootstrapAgent()
     void talk<Update>('update-status').then(applyUpdateStatus).catch(() => {})
+    const androidInitialCheck = setTimeout(() => {
+      if (android) {
+        void talk<Update>('update-check', { channel }).then(applyUpdateStatus).catch(() => {})
+      }
+    }, 5000)
+    const periodicUpdateTimer = setInterval(() => {
+      if (android || !data?.windows) {
+        void talk<Update>('update-check', { channel }).then(applyUpdateStatus).catch(() => {})
+      } else {
+        void talk<Update>('update-status').then(applyUpdateStatus).catch(() => {})
+      }
+    }, 4 * 3600 * 1000)
     let stopListen: (() => void) | undefined
     let stopUpdateListen: (() => void) | undefined
     let stopUpdateStatusListen: (() => void) | undefined
@@ -1082,6 +1138,8 @@
     document.addEventListener('visibilitychange', resumed)
     window.addEventListener('focus', resumed)
     return () => {
+      clearTimeout(androidInitialCheck)
+      clearInterval(periodicUpdateTimer)
       clearInterval(timer)
       document.removeEventListener('visibilitychange', resumed)
       window.removeEventListener('focus', resumed)
@@ -1091,6 +1149,33 @@
     }
   })
 </script>
+
+{#snippet updateNoticeBanner()}
+  {#if update?.offer && !update.paused && update.offer.version !== dismissedUpdateVersion}
+    <div class="hp-update-banner between" role="status">
+      <div class="flex min-0">
+        <Download size={14} />
+        <span>Доступно обновление <strong>v{update.offer.version}</strong></span>
+      </div>
+      <div class="flex">
+        {#if update.confirm}
+          <button type="button" class="primary small" disabled={updateBusy || busy} onclick={() => runUpdate('update-confirm')}>
+            {updateBusy ? 'Установка…' : 'Перезапустить'}
+          </button>
+        {:else if update.allowed}
+          <button type="button" class="primary small" disabled={updateBusy || busy} onclick={() => runUpdate('update-install', { channel: update?.offer?.channel ?? channel, version: update?.offer?.version })}>
+            {updateBusy ? 'Загрузка…' : 'Обновить'}
+          </button>
+        {:else}
+          <button type="button" class="small" disabled={updateBusy || busy} onclick={() => runUpdate('update-permission')}>Разрешить</button>
+        {/if}
+        <button type="button" class="small ghost" aria-label="Скрыть уведомление" onclick={dismissUpdateBanner}>
+          <X size={14} />
+        </button>
+      </div>
+    </div>
+  {/if}
+{/snippet}
 
 {#snippet updatesCard()}
   <section class="hp-card stack">
@@ -1236,6 +1321,7 @@
             <p class="muted">Выберите способ подключения</p>
           </div>
 
+          {@render updateNoticeBanner()}
           {#if error}<p class="notice error" role="alert">{error}</p>{/if}
 
           {#if onboardingStep === 'choose'}
@@ -1352,6 +1438,7 @@
             </button>
             <button type="button" class:current={tab === 'settings'} aria-current={tab === 'settings' ? 'page' : undefined} onclick={() => { tab = 'settings'; void run('update-status') }}>
               <Settings size={15} /> Настройки
+              {#if update?.offer && !update.paused}<span class="nav-upd-dot" aria-label="Доступно обновление"></span>{/if}
             </button>
           {:else}
             <button type="button" class:current={tab === 'home'} aria-current={tab === 'home' ? 'page' : undefined} onclick={() => tab = 'home'}>
@@ -1365,6 +1452,7 @@
             </button>
             <button type="button" class:current={tab === 'settings'} aria-current={tab === 'settings' ? 'page' : undefined} onclick={() => { tab = 'settings'; void run('update-status') }}>
               <Settings size={15} /> Настройки
+              {#if update?.offer && !update.paused}<span class="nav-upd-dot" aria-label="Доступно обновление"></span>{/if}
             </button>
           {/if}
         </nav>
@@ -1465,6 +1553,7 @@
       {/if}
 
       <main class="stage-body stack" class:agent-content={!android}>
+        {@render updateNoticeBanner()}
         {#if !android && !isServerTab}
           <div class="between page-title">
             <h1>{tabLabel}</h1>
@@ -1564,9 +1653,10 @@
                   {#if routingMode === 'auto'}
                     <div class="base-route-bar between">
                       <span class="muted">Основной трафик:</span>
-                      <div class="hp-segmented two-cols mini">
+                      <div class="hp-segmented three-cols mini">
+                        <button type="button" class:active={autoBaseRoute === 'auto'} disabled={busy} onclick={() => setBaseRoute('auto')}>Авто-обход</button>
                         <button type="button" class:active-muted={autoBaseRoute === 'direct'} disabled={busy} onclick={() => setBaseRoute('direct')}>Прямой</button>
-                        <button type="button" class:active-soft={autoBaseRoute === 'proxy'} disabled={busy} onclick={() => setBaseRoute('proxy')}>Через прокси</button>
+                        <button type="button" class:active-soft={autoBaseRoute === 'proxy'} disabled={busy} onclick={() => setBaseRoute('proxy')}>Прокси</button>
                       </div>
                     </div>
                   {/if}
@@ -1686,9 +1776,10 @@
                 {#if routingMode === 'auto'}
                   <div class="base-route-bar between">
                     <span class="muted">Основной трафик:</span>
-                    <div class="hp-segmented two-cols mini">
+                    <div class="hp-segmented three-cols mini">
+                      <button type="button" class:active={autoBaseRoute === 'auto'} disabled={busy} onclick={() => setBaseRoute('auto')}>Авто-обход</button>
                       <button type="button" class:active-muted={autoBaseRoute === 'direct'} disabled={busy} onclick={() => setBaseRoute('direct')}>Прямой</button>
-                      <button type="button" class:active-soft={autoBaseRoute === 'proxy'} disabled={busy} onclick={() => setBaseRoute('proxy')}>Через прокси</button>
+                      <button type="button" class:active-soft={autoBaseRoute === 'proxy'} disabled={busy} onclick={() => setBaseRoute('proxy')}>Прокси</button>
                     </div>
                   </div>
                 {/if}
@@ -2599,6 +2690,27 @@
                         </form>
                       </details>
                     </section>
+                    {#if data.browserExtensionDir}
+                      <section class="hp-card stack">
+                        <div class="between">
+                          <div class="card-head min-0">
+                            <span class="section-title">Расширение браузера</span>
+                            <small class="muted">
+                              {data.browserExtensionInstalled ? 'Папка автообновления готова' : 'Распакуйте один раз в папку агента для обновления в 1 клик'}
+                            </small>
+                          </div>
+                          <button type="button" class="small" disabled={busy || browserUpdateBusy} onclick={() => void installBrowserUpdate()}>
+                            <Download size={13} /> {browserUpdateBusy ? 'Установка…' : (data.browserExtensionInstalled ? 'Обновить' : 'Установить')}
+                          </button>
+                        </div>
+                        <div class="ext-path-box between">
+                          <span class="mono muted log-path-text" title={data.browserExtensionDir}>{data.browserExtensionDir}</span>
+                          <button type="button" class="small ghost" onclick={copyBrowserExtDir}>
+                            <Copy size={13} /> Копировать
+                          </button>
+                        </div>
+                      </section>
+                    {/if}
                   {/if}
                   {@render updatesCard()}
                 </div>
@@ -2713,6 +2825,7 @@
         <button type="button" class:current={tab === 'settings'} onclick={() => { tab = 'settings'; void run('update-status') }}>
           <Settings size={16} />
           <span>Настройки</span>
+          {#if update?.offer && !update.paused}<span class="nav-upd-dot mobile" aria-label="Доступно обновление"></span>{/if}
         </button>
       </nav>
     {/if}
@@ -3286,6 +3399,37 @@
   .toast-dot { width: 6px; height: 6px; border-radius: 999px; background: #E4E4E7; }
   .toast-dot.success { background: #34D399; }
   .toast-dot.warn { background: #FBBF24; }
+  .hp-update-banner {
+    padding: 8px 12px;
+    border-radius: 12px;
+    border: 1px solid rgba(16, 185, 129, 0.3);
+    background: rgba(16, 185, 129, 0.1);
+    color: #D1FAE5;
+    font-size: .8rem;
+    gap: 12px;
+  }
+  .nav-upd-dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 999px;
+    background: #10B981;
+    margin-left: auto;
+    flex: none;
+  }
+  .nav-upd-dot.mobile {
+    position: absolute;
+    top: 6px;
+    right: 18px;
+    margin-left: 0;
+  }
+  .bottom-nav button { position: relative; }
+  .ext-path-box {
+    padding: 6px 10px;
+    border-radius: 8px;
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    background: #09090B;
+    gap: 8px;
+  }
 
   @media (max-width: 960px) {
     .settings-grid { grid-template-columns: 1fr; }

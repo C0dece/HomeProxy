@@ -27,7 +27,7 @@ fn run() -> Result<(), String> {
     let mut tun = false;
     let mut strict = false;
     let mut handoff = false;
-    let mut seconds = 10;
+    let mut seconds = 20;
     let mut command = "status".to_string();
     let mut data = Value::Null;
     let mut target_dir: Option<PathBuf> = None;

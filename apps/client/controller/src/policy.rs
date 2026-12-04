@@ -350,7 +350,8 @@ pub(crate) fn tun_dns(profile: Profile, custom: Action) -> Value {
             https
         ],
         "rules": [{"query_type": ["A", "AAAA"], "action": "route", "server": "fake", "rewrite_ttl": 60}],
-        "final": "routed-dns"
+        "final": "routed-dns",
+        "cache_capacity": 4096
     })
 }
 
@@ -533,6 +534,16 @@ pub struct Ports {
     pub listen: ProxyListen,
 }
 
+fn apply_dialer_tuning(outbound: &mut Value) {
+    if matches!(outbound["type"].as_str(), Some("block" | "selector")) {
+        return;
+    }
+    outbound["tcp_keep_alive"] = json!("20s");
+    outbound["tcp_keep_alive_interval"] = json!("10s");
+    outbound["connect_timeout"] = json!("5s");
+    outbound["tcp_fast_open"] = json!(true);
+}
+
 #[allow(clippy::too_many_arguments)]
 fn assemble_config(
     mut outbounds: Vec<Value>,
@@ -544,11 +555,14 @@ fn assemble_config(
     ports: &Ports,
     secret: &str,
 ) -> Generated {
+    for outbound in &mut outbounds {
+        apply_dialer_tuning(outbound);
+    }
     let mut tags: Vec<_> = candidates.iter().map(|c| c.tag.as_str()).collect();
     tags.push("unavailable");
     outbounds.push(
         json!({"type": "selector", "tag": "selected-proxy", "outbounds": tags,
-        "default": "unavailable", "interrupt_exist_connections": true}),
+        "default": "unavailable", "interrupt_exist_connections": false}),
     );
     let mut users: Vec<_> = candidates
         .iter()
@@ -584,7 +598,7 @@ fn assemble_config(
         rules.push(json!({"inbound": "probe", "auth_user": "server-direct", "action": "route", "outbound": "server-direct"}));
     }
     rules.push(json!({"inbound": "probe", "action": "reject"}));
-    rules.push(json!({"action": "sniff", "timeout": "300ms"}));
+    rules.push(json!({"action": "sniff", "timeout": "150ms"}));
     let default = match profile {
         Profile::DirectInternet => Action::LocalDirect,
         Profile::Custom => custom,
@@ -625,7 +639,7 @@ fn assemble_config(
         "log": {"disabled": true},
         "inbounds": inbounds,
         "outbounds": outbounds,
-        "dns": {"servers": [{"type": "local", "tag": "system"}]},
+        "dns": {"servers": [{"type": "local", "tag": "system"}], "cache_capacity": 4096},
         "route": {"rules": rules, "default_domain_resolver": "system"},
         "experimental": {"clash_api": {"external_controller": format!("127.0.0.1:{}", ports.control), "secret": secret}}
     });

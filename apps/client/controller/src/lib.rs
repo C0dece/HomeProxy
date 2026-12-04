@@ -6,6 +6,8 @@ mod engine;
 pub mod policy;
 pub mod portable_update;
 mod processes;
+#[cfg(windows)]
+pub mod release_verify;
 pub mod secure;
 pub mod traffic_log;
 #[cfg(windows)]

@@ -329,7 +329,6 @@ impl Inner {
         if let Some(file) = self.file.as_mut() {
             let line_bytes = line.as_bytes();
             if file.write_all(line_bytes).is_ok() && file.write_all(b"\n").is_ok() {
-                let _ = file.flush();
                 self.file_bytes = self.file_bytes.saturating_add(line_bytes.len() as u64 + 1);
             }
         }

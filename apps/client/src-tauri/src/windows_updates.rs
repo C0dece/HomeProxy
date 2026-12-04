@@ -1,6 +1,12 @@
-use base64::{engine::general_purpose::STANDARD, Engine as _};
-use homeproxy_agent::{control, default_dir, portable_update::PORTABLE_UPDATE_FILES, CONTROL_PORT};
-use serde::Deserialize;
+use homeproxy_agent::{
+    control, default_dir,
+    portable_update::PORTABLE_UPDATE_FILES,
+    release_verify::{
+        verify_and_select_artifact, ArtifactQuery, ReleaseArtifact, MAX_AGENT_PACKAGE_BYTES,
+        MAX_MANIFEST_BYTES, MAX_SIGNATURE_BYTES,
+    },
+    CONTROL_PORT,
+};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
@@ -19,35 +25,10 @@ use zip::ZipArchive;
 const ENDPOINT: Option<&str> = option_env!("HOMEPROXY_WINDOWS_UPDATE_ENDPOINT");
 const PUBLIC_KEY: Option<&str> = option_env!("HOMEPROXY_RELEASE_PUBLIC_KEY");
 const PAUSED: &str = "Администратор приостановил обновления";
-const MAX_MANIFEST_BYTES: usize = 1 << 20;
-const MAX_SIGNATURE_BYTES: usize = 4096;
-const MAX_PACKAGE_BYTES: u64 = 256 << 20;
+const MAX_PACKAGE_BYTES: u64 = MAX_AGENT_PACKAGE_BYTES;
 const DETACHED_PROCESS: u32 = 0x0000_0008;
 const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-
-#[derive(Clone, Deserialize)]
-struct ReleaseManifest {
-    format: u64,
-    artifacts: Vec<ReleaseArtifact>,
-}
-
-#[derive(Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct ReleaseArtifact {
-    component: String,
-    channel: String,
-    version: String,
-    platform: String,
-    arch: String,
-    url: String,
-    size: u64,
-    sha256: String,
-    api_min: u64,
-    api_max: u64,
-    #[serde(default)]
-    notes: String,
-}
 
 struct Offer {
     channel: String,
@@ -73,13 +54,29 @@ pub(crate) fn on_startup(app: AppHandle) {
         if ENDPOINT.is_none() || PUBLIC_KEY.is_none() {
             return;
         }
-        let _ = tauri::async_runtime::spawn_blocking(|| {
-            std::thread::sleep(Duration::from_secs(4));
-        })
-        .await;
-        if let Ok(result) = command(&app, "update-check", &json!({"channel":"stable"})).await {
-            if result["offer"].is_object() {
-                let _ = app.emit("update-status-changed", &result);
+        let mut first = true;
+        loop {
+            let delay = if first {
+                first = false;
+                Duration::from_secs(4)
+            } else {
+                Duration::from_secs(4 * 3600)
+            };
+            let _ = tauri::async_runtime::spawn_blocking(move || std::thread::sleep(delay)).await;
+            let already_staged = app
+                .state::<WindowsUpdates>()
+                .offer
+                .lock()
+                .await
+                .as_ref()
+                .is_some_and(|entry| entry.staged.is_some());
+            if already_staged {
+                continue;
+            }
+            if let Ok(result) = command(&app, "update-check", &json!({"channel":"stable"})).await {
+                if result["offer"].is_object() {
+                    let _ = app.emit("update-status-changed", &result);
+                }
             }
         }
     });
@@ -128,109 +125,6 @@ fn classify_check_error(err: &str) -> Option<&'static str> {
     } else {
         None
     }
-}
-
-fn parse_semver3(raw: &str) -> Option<(u64, u64, u64)> {
-    let trimmed = raw.trim().strip_prefix('v').unwrap_or(raw.trim());
-    let mut parts = trimmed.split('.');
-    let major = parts.next()?.parse::<u64>().ok()?;
-    let minor = parts.next()?.parse::<u64>().ok()?;
-    let patch = parts.next()?.parse::<u64>().ok()?;
-    if parts.next().is_some() {
-        return None;
-    }
-    Some((major, minor, patch))
-}
-
-fn decode_ed25519_pem(pem_text: &str) -> Result<[u8; 32], String> {
-    let begin = "-----BEGIN PUBLIC KEY-----";
-    let end = "-----END PUBLIC KEY-----";
-    let start = pem_text
-        .find(begin)
-        .ok_or("Ключ обновления должен быть в формате PEM")?
-        + begin.len();
-    let stop = pem_text[start..]
-        .find(end)
-        .ok_or("Ключ обновления повреждён")?;
-    let body: String = pem_text[start..start + stop]
-        .chars()
-        .filter(|c| !c.is_whitespace())
-        .collect();
-    let spki = STANDARD
-        .decode(body)
-        .map_err(|_| "Не удалось декодировать ключ обновления")?;
-    let prefix = [
-        0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00,
-    ];
-    let key = spki
-        .strip_prefix(&prefix)
-        .filter(|slice| slice.len() == 32)
-        .ok_or("Неподдерживаемый формат ключа Ed25519")?;
-    let mut out = [0u8; 32];
-    out.copy_from_slice(key);
-    Ok(out)
-}
-
-fn verify_and_select_artifact(
-    manifest_bytes: &[u8],
-    sig_text: &str,
-    pub_key_pem: &str,
-    installed_version: &str,
-    channel: &str,
-) -> Result<Option<ReleaseArtifact>, String> {
-    let pub_key = decode_ed25519_pem(pub_key_pem)?;
-    let sig_clean: String = sig_text.chars().filter(|c| !c.is_whitespace()).collect();
-    let sig_bytes = STANDARD
-        .decode(sig_clean)
-        .map_err(|_| "Подпись манифеста обновлений повреждена")?;
-    ring::signature::UnparsedPublicKey::new(&ring::signature::ED25519, &pub_key)
-        .verify(manifest_bytes, &sig_bytes)
-        .map_err(|_| "Подпись манифеста обновлений недействительна")?;
-
-    let manifest: ReleaseManifest = serde_json::from_slice(manifest_bytes)
-        .map_err(|_| "Некорректный формат манифеста обновлений")?;
-    if manifest.format != 1 {
-        return Err("Неподдерживаемая версия манифеста обновлений".into());
-    }
-    let current =
-        parse_semver3(installed_version).ok_or("Некорректная версия установленного агента")?;
-
-    let mut best: Option<(ReleaseArtifact, (u64, u64, u64))> = None;
-    for entry in manifest.artifacts {
-        if entry.component != "agent"
-            || entry.channel != channel
-            || entry.platform != "windows"
-            || entry.arch != "amd64"
-        {
-            continue;
-        }
-        let Some(candidate_ver) = parse_semver3(&entry.version) else {
-            continue;
-        };
-        if candidate_ver <= current {
-            continue;
-        }
-        if entry.api_min == 0 || entry.api_min > 1 || entry.api_max < 1 {
-            continue;
-        }
-        if entry.size == 0 || entry.size > MAX_PACKAGE_BYTES {
-            continue;
-        }
-        let Ok(url) = Url::parse(&entry.url) else {
-            continue;
-        };
-        if url.scheme() != "https" || !url.username().is_empty() || url.password().is_some() {
-            continue;
-        }
-        if best
-            .as_ref()
-            .is_none_or(|(_, best_ver)| candidate_ver > *best_ver)
-        {
-            best = Some((entry, candidate_ver));
-        }
-    }
-
-    Ok(best.map(|(entry, _)| entry))
 }
 
 fn build_http_client(timeout: Duration) -> Result<reqwest::Client, String> {
@@ -496,8 +390,14 @@ pub(crate) async fn command<R: tauri::Runtime>(
                 &manifest_bytes,
                 &sig_text,
                 key,
-                &installed_version,
-                channel,
+                &ArtifactQuery {
+                    installed_version: &installed_version,
+                    component: "agent",
+                    channel,
+                    platform: "windows",
+                    arch: "amd64",
+                    max_package_bytes: MAX_PACKAGE_BYTES,
+                },
             )? {
                 let mut offer = state.offer.lock().await;
                 *offer = Some(Offer {
@@ -799,7 +699,9 @@ fn stop_controller() -> Result<bool, String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{extract_portable_zip, verify_and_select_artifact};
+    use super::{
+        extract_portable_zip, verify_and_select_artifact, ArtifactQuery, MAX_PACKAGE_BYTES,
+    };
     use base64::{engine::general_purpose::STANDARD, Engine as _};
     use ring::signature::{Ed25519KeyPair, KeyPair};
     use std::io::Write;
@@ -851,21 +753,58 @@ mod tests {
         let raw_manifest = serde_json::to_vec(&manifest).unwrap();
         let sig = STANDARD.encode(pair.sign(&raw_manifest).as_ref());
 
-        let picked =
-            verify_and_select_artifact(&raw_manifest, &sig, &pem, "0.3.2", "stable").unwrap();
+        let picked = verify_and_select_artifact(
+            &raw_manifest,
+            &sig,
+            &pem,
+            &ArtifactQuery {
+                installed_version: "0.3.2",
+                component: "agent",
+                channel: "stable",
+                platform: "windows",
+                arch: "amd64",
+                max_package_bytes: MAX_PACKAGE_BYTES,
+            },
+        )
+        .unwrap();
         assert_eq!(picked.as_ref().unwrap().version, "0.4.0");
         assert_eq!(
             picked.as_ref().unwrap().url,
             "https://example.com/agent-0.4.0.zip"
         );
 
-        let same_ver =
-            verify_and_select_artifact(&raw_manifest, &sig, &pem, "0.4.0", "stable").unwrap();
+        let same_ver = verify_and_select_artifact(
+            &raw_manifest,
+            &sig,
+            &pem,
+            &ArtifactQuery {
+                installed_version: "0.4.0",
+                component: "agent",
+                channel: "stable",
+                platform: "windows",
+                arch: "amd64",
+                max_package_bytes: MAX_PACKAGE_BYTES,
+            },
+        )
+        .unwrap();
         assert!(same_ver.is_none());
 
         let mut tampered = raw_manifest.clone();
         tampered.push(b' ');
-        assert!(verify_and_select_artifact(&tampered, &sig, &pem, "0.3.2", "stable").is_err());
+        assert!(verify_and_select_artifact(
+            &tampered,
+            &sig,
+            &pem,
+            &ArtifactQuery {
+                installed_version: "0.3.2",
+                component: "agent",
+                channel: "stable",
+                platform: "windows",
+                arch: "amd64",
+                max_package_bytes: MAX_PACKAGE_BYTES,
+            },
+        )
+        .is_err());
     }
 
     #[test]

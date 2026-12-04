@@ -2,7 +2,7 @@ export type Action = 'PROXY' | 'AUTO' | 'LOCAL_DIRECT' | 'SERVER_DIRECT' | 'BLOC
 export type Profile = 'AUTO' | 'HOME_SERVER' | 'DIRECT_HTTP' | 'DIRECT_INTERNET' | 'CUSTOM'
 export type RuleKind = 'domain' | 'suffix' | 'ip_cidr' | 'process' | 'package'
 export type RoutingMode = 'off' | 'auto' | 'all'
-export type AutoBaseRoute = 'direct' | 'proxy'
+export type AutoBaseRoute = 'auto' | 'direct' | 'proxy'
 export type ConfigMode = 'subscription' | 'custom'
 export type CustomProxyProtocol = 'HTTP' | 'SOCKS5' | 'VLESS'
 

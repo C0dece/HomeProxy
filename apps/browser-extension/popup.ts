@@ -14,12 +14,14 @@ const elements = {
   updateBanner: get('update-banner'),
   updateBannerText: get('update-banner-text'),
   bannerApplyUpdate: get<HTMLButtonElement>('banner-apply-update'),
+  bannerDismissUpdate: get<HTMLButtonElement>('banner-dismiss-update'),
   viewHome: get('view-home'),
   viewSettings: get('view-settings'),
   rmOff: get<HTMLButtonElement>('rm-off'),
   rmAuto: get<HTMLButtonElement>('rm-auto'),
   rmAll: get<HTMLButtonElement>('rm-all'),
   baseRouteBar: get('base-route-bar'),
+  baseAuto: get<HTMLButtonElement>('base-auto'),
   baseDirect: get<HTMLButtonElement>('base-direct'),
   baseProxy: get<HTMLButtonElement>('base-proxy'),
   agentMissingCard: get('agent-missing-card'),
@@ -76,6 +78,9 @@ const elements = {
   extVersion: get('ext-version'),
   checkUpdate: get<HTMLButtonElement>('check-update'),
   updateStatusText: get('update-status-text'),
+  extDirRow: get('ext-dir-row'),
+  extDirPath: get('ext-dir-path'),
+  copyExtDir: get<HTMLButtonElement>('copy-ext-dir'),
   updateActions: get('update-actions'),
   applyUpdate: get<HTMLButtonElement>('apply-update'),
   updateGithubLink: get<HTMLAnchorElement>('update-github-link')
@@ -91,6 +96,10 @@ type Status = {
   agentControlPort: number
   agentPort: number
   agentTun: boolean
+  browserExtensionDir?: string
+  dismissedUpdateVersion?: string
+  autoCaptureActive?: boolean
+  siteAutoProxied?: boolean
   standaloneProxy: {
     scheme: StandaloneScheme
     host: string
@@ -118,7 +127,7 @@ type Status = {
   managedRules: ManagedRuleItem[]
   resources: Observed[]
   update: ExtensionUpdateInfo
-  updateActionResult?: { action: 'reloading' | 'download'; message: string }
+  updateActionResult?: { action: 'reloading' | 'download' | 'current'; message: string; path?: string }
 }
 
 let current: Status | undefined
@@ -240,8 +249,10 @@ function render(state: Status) {
   elements.rmAuto.disabled = controlsDisabled
   elements.rmAll.disabled = controlsDisabled
   elements.baseRouteBar.hidden = state.routingMode !== 'auto'
+  elements.baseAuto.className = state.autoBaseRoute === 'auto' ? 'active' : ''
   elements.baseDirect.className = state.autoBaseRoute === 'direct' ? 'active-muted' : ''
   elements.baseProxy.className = state.autoBaseRoute === 'proxy' ? 'active-soft' : ''
+  elements.baseAuto.disabled = controlsDisabled
   elements.baseDirect.disabled = controlsDisabled
   elements.baseProxy.disabled = controlsDisabled
 
@@ -263,11 +274,17 @@ function render(state: Status) {
   elements.route.hidden = !host || !modeReady
 
   if (host) elements.domain.textContent = host
-  elements.modePill.textContent = isAgent
-    ? sourceLabel(state.siteRuleSource)
-    : isSub
+  if (state.siteAutoProxied) {
+    elements.modePill.textContent = 'Авто → Прокси'
+    elements.modePill.className = 'mode-pill auto-proxy'
+  } else {
+    elements.modePill.className = 'mode-pill'
+    elements.modePill.textContent = isAgent
       ? sourceLabel(state.siteRuleSource)
-      : 'Локально'
+      : isSub
+        ? sourceLabel(state.siteRuleSource)
+        : 'Локально'
+  }
 
   elements.srAuto.className = state.siteRoute === 'auto' ? 'active' : ''
   elements.srProxy.className = state.siteRoute === 'proxy' ? 'active' : ''
@@ -282,7 +299,10 @@ function render(state: Status) {
   elements.scopeServer.textContent = state.canEditGlobal ? 'Общее' : 'На сервер'
 
   const subResources = state.resources.filter(item => item.domain !== host)
-  elements.quickSite.textContent = `Весь сайт + внешние (${subResources.length})`
+  elements.quickSite.className = 'site-all-btn' + (state.autoCaptureActive ? ' capturing' : '')
+  elements.quickSite.textContent = state.autoCaptureActive
+    ? `Автозахват внешних (${subResources.length}) · Выкл`
+    : `Весь сайт + внешние (${subResources.length})`
 
   // Settings screen
   elements.modeAgent.className = isAgent ? 'active' : ''
@@ -430,11 +450,19 @@ function render(state: Status) {
   elements.homeVersion.textContent = `v${upd.installed}`
   elements.extVersion.textContent = `v${upd.installed}`
   elements.updateGithubLink.href = upd.releaseUrl
+  const dir = state.browserExtensionDir || state.updateActionResult?.path || ''
+  if (isAgent && dir) {
+    elements.extDirPath.textContent = dir
+    elements.extDirPath.title = `Папка расширения: ${dir}`
+    elements.extDirRow.hidden = false
+  } else {
+    elements.extDirRow.hidden = true
+  }
   if (upd.available) {
     elements.updateBannerText.textContent = `Доступно обновление v${upd.latest}`
-    elements.updateBanner.hidden = false
+    elements.updateBanner.hidden = upd.latest === state.dismissedUpdateVersion
     elements.updateStatusText.textContent = `Доступна новая версия v${upd.latest} (установлена v${upd.installed}).`
-    elements.applyUpdate.textContent = `Обновить до v${upd.latest}`
+    elements.applyUpdate.textContent = isAgent && state.agentConnected ? `Обновить до v${upd.latest}` : `Скачать v${upd.latest}`
     elements.updateActions.hidden = false
   } else {
     elements.updateBanner.hidden = true
@@ -477,6 +505,7 @@ async function send(command: string, values: Record<string, unknown> = {}) {
       elements.rmOff.disabled = ctrlDisabled
       elements.rmAuto.disabled = ctrlDisabled
       elements.rmAll.disabled = ctrlDisabled
+      elements.baseAuto.disabled = ctrlDisabled
       elements.baseDirect.disabled = ctrlDisabled
       elements.baseProxy.disabled = ctrlDisabled
     }
@@ -491,6 +520,7 @@ elements.viewToggle.addEventListener('click', () => {
 elements.rmOff.addEventListener('click', () => void send('set-routing-mode', { routingMode: 'off' }))
 elements.rmAuto.addEventListener('click', () => void send('set-routing-mode', { routingMode: 'auto' }))
 elements.rmAll.addEventListener('click', () => void send('set-routing-mode', { routingMode: 'all' }))
+elements.baseAuto.addEventListener('click', () => void send('set-routing-mode', { routingMode: 'auto', autoBaseRoute: 'auto' }))
 elements.baseDirect.addEventListener('click', () => void send('set-routing-mode', { routingMode: 'auto', autoBaseRoute: 'direct' }))
 elements.baseProxy.addEventListener('click', () => void send('set-routing-mode', { routingMode: 'auto', autoBaseRoute: 'proxy' }))
 
@@ -515,8 +545,12 @@ elements.scopeServer.addEventListener('click', () => void send('set-preferred-sc
 
 elements.quickSite.addEventListener('click', () => {
   if (!host) return
+  if (current?.autoCaptureActive) {
+    void send('toggle-auto-capture')
+    return
+  }
   const all = [host, ...(current?.resources.map(r => r.domain).filter(d => d !== host) ?? [])].slice(0, 60)
-  void send('rule', { action: 'PROXY', ruleScope: current?.preferredScope ?? 'local', domains: all, includeSubdomains: true })
+  void send('rule', { action: 'PROXY', ruleScope: current?.preferredScope ?? 'local', domains: all, includeSubdomains: true, autoCapture: true })
 })
 
 elements.connect.addEventListener('submit', e => {
@@ -569,6 +603,14 @@ elements.homeCheckUpdate.addEventListener('click', () => {
 elements.checkUpdate.addEventListener('click', () => void send('check-update'))
 elements.applyUpdate.addEventListener('click', () => void send('apply-update'))
 elements.bannerApplyUpdate.addEventListener('click', () => void send('apply-update'))
+elements.bannerDismissUpdate.addEventListener('click', () => void send('dismiss-update'))
+elements.copyExtDir.addEventListener('click', () => {
+  const path = elements.extDirPath.textContent?.trim()
+  if (!path) return
+  void navigator.clipboard.writeText(path).then(() => {
+    alertMsg('Путь к папке расширения скопирован. В chrome://extensions выберите «Загрузить распакованное расширение» и укажите эту папку для автообновлений.')
+  }).catch(() => {})
+})
 
 async function initPopup() {
   try {

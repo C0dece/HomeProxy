@@ -5,6 +5,12 @@ import type { ExtensionMode, StandaloneProxy, StandaloneScheme, SubscriptionProx
 export type Observed = { domain: string; failed: boolean; types: string[] }
 export type SiteRoute = 'auto' | 'proxy' | 'direct' | 'block'
 export type RuleScope = 'local' | 'server'
+export type AutoCaptureSite = {
+  action: Action
+  scope: RuleScope
+  groupName: string
+  includeSubdomains: boolean
+}
 
 export type ManagedRuleItem = {
   key: string
@@ -42,6 +48,7 @@ type AgentStatus = {
   proxyPort: number
   routingMode: RoutingMode
   autoBaseRoute: AutoBaseRoute
+  browserExtensionDir?: string
   error?: string | null
   rules?: Rule[]
   localGroups?: ServiceGroup[]
@@ -70,6 +77,10 @@ type BrowserState = {
   remote: Rule[]
   groups: ServiceGroup[]
   pending: Rule[]
+  autoProxied: string[]
+  autoCaptureSites: Record<string, AutoCaptureSite>
+  dismissedUpdateVersion: string
+  browserExtensionDir: string
   error: string
 }
 
@@ -92,6 +103,7 @@ type Incoming = {
   scope?: 'LOCAL' | 'PERSONAL'
   domains?: string[]
   includeSubdomains?: boolean
+  autoCapture?: boolean
   kind?: 'domain' | 'suffix'
   pattern?: string
   itemScope?: ManagedRuleItem['scope']
@@ -116,7 +128,7 @@ const defaultStandalone: StandaloneProxy = {
 const initial: BrowserState = {
   mode: 'agent',
   routingMode: 'off',
-  autoBaseRoute: 'direct',
+  autoBaseRoute: 'auto',
   preferredScope: 'local',
   agentControlPort: 17771,
   agentPort: 17770,
@@ -133,17 +145,78 @@ const initial: BrowserState = {
   remote: [],
   groups: [],
   pending: [],
+  autoProxied: [],
+  autoCaptureSites: {},
+  dismissedUpdateVersion: '',
+  browserExtensionDir: '',
   error: ''
 }
 const storage = chrome.storage.local
 const dnr = chrome.declarativeNetRequest
 let queue = Promise.resolve()
 const observed = new Map<number, Map<string, Observed>>()
+const tabMainDomain = new Map<number, string>()
 const retriedAuth = new Set<string>()
+const stallTimers = new Map<string, ReturnType<typeof setTimeout>>()
+const pendingAutoCapture = new Map<string, Set<string>>()
+let autoCaptureFlushTimer: ReturnType<typeof setTimeout> | null = null
+const pendingAutoProxy = new Map<string, { tabId: number; isMainFrame: boolean }>()
+let autoProxyFlushTimer: ReturnType<typeof setTimeout> | null = null
+const autoReloadCooldown = new Map<string, number>()
+let lastAppliedPac: string | null = null
+let lastAppliedDnr: string | null = null
+let runtimeSnapshot: { state: BrowserState; agent: AgentStatus | null } | null = null
+let hydratePromise: Promise<{ state: BrowserState; agent: AgentStatus | null }> | null = null
+
+async function persistSnapshot(state: BrowserState, agent: AgentStatus | null) {
+  runtimeSnapshot = { state, agent }
+  await storage.set({ cachedAgent: state.mode === 'agent' ? agent : null })
+}
+
+async function ensureRuntimeSnapshot(): Promise<{ state: BrowserState; agent: AgentStatus | null }> {
+  if (runtimeSnapshot) return runtimeSnapshot
+  if (!hydratePromise) {
+    hydratePromise = (async () => {
+      const [state, rawCached] = await Promise.all([load(), storage.get('cachedAgent')])
+      const cachedAgent = state.mode === 'agent' ? ((rawCached.cachedAgent as AgentStatus | null | undefined) ?? null) : null
+      runtimeSnapshot = { state, agent: cachedAgent }
+      if (state.mode === 'agent') {
+        void probeAgentBridge(state.agentControlPort).then(probe => {
+          if (probe.agent && runtimeSnapshot?.state.mode === 'agent') {
+            runtimeSnapshot = { state: runtimeSnapshot.state, agent: probe.agent }
+            void storage.set({ cachedAgent: probe.agent })
+          }
+        }).catch(() => {})
+      }
+      return runtimeSnapshot
+    })().finally(() => {
+      hydratePromise = null
+    })
+  }
+  return hydratePromise
+}
+
+const AUTO_PROXY_GROUP_NAME = 'Авто-прокси'
+const MULTI_TENANT_SUFFIXES = [
+  'cloudfront.net', 'amazonaws.com', 'googleapis.com', 'gstatic.com', 'cloudflare.com',
+  'akamaized.net', 'fastly.net', 'azureedge.net', 'vercel.app', 'netlify.app',
+  'github.io', 'workers.dev', 'pages.dev'
+]
+const BROWSER_SYSTEM_HOSTS = new Set([
+  'safebrowsing.googleapis.com', 'update.googleapis.com', 'mtalk.google.com',
+  'optimizationguide-pa.googleapis.com', 'gvt1.com', 'gvt2.com',
+  'clients1.google.com', 'clients2.google.com', 'clients3.google.com', 'clients4.google.com'
+])
+const AUTO_FALLBACK_ERRORS = new Set([
+  'ERR_CONNECTION_RESET', 'ERR_CONNECTION_TIMED_OUT', 'ERR_TIMED_OUT',
+  'ERR_CONNECTION_CLOSED', 'ERR_CONNECTION_REFUSED', 'ERR_SSL_PROTOCOL_ERROR',
+  'ERR_SSL_VERSION_OR_CIPHER_ERROR', 'ERR_EMPTY_RESPONSE',
+  'ERR_HTTP2_PROTOCOL_ERROR', 'ERR_QUIC_PROTOCOL_ERROR'
+])
 const RELEASE_MANIFEST_URL = 'https://github.com/C0dece/HomeProxy/releases/latest/download/release.json'
 const BROWSER_ZIP_URL = 'https://github.com/C0dece/HomeProxy/releases/latest/download/homeproxy-browser.zip'
 const RELEASE_PAGE_URL = 'https://github.com/C0dece/HomeProxy/releases/latest'
-const UPDATE_CHECK_INTERVAL_MS = 12 * 3600 * 1000
+const UPDATE_CHECK_INTERVAL_MS = 4 * 3600 * 1000
 type UpdateCache = {
   checkedAt: number
   latestVersion: string
@@ -226,6 +299,8 @@ async function checkExtensionUpdate(force = false): Promise<UpdateCache | undefi
       notes
     }
     await storage.set({ updateCheck: next })
+    const dismissed = runtimeSnapshot?.state.dismissedUpdateVersion ?? (await load()).dismissedUpdateVersion
+    syncActionBadge(buildUpdateInfo(next), dismissed)
     return next
   } catch (err) {
     const next: UpdateCache = {
@@ -237,7 +312,18 @@ async function checkExtensionUpdate(force = false): Promise<UpdateCache | undefi
       error: force ? (err instanceof Error ? err.message : 'Не удалось проверить обновления') : undefined
     }
     await storage.set({ updateCheck: next })
+    const dismissed = runtimeSnapshot?.state.dismissedUpdateVersion ?? (await load()).dismissedUpdateVersion
+    syncActionBadge(buildUpdateInfo(next), dismissed)
     return next
+  }
+}
+
+function syncActionBadge(info: ExtensionUpdateInfo, dismissedVersion: string) {
+  if (info.available && info.latest && info.latest !== dismissedVersion) {
+    void chrome.action.setBadgeText({ text: '↑' })
+    void chrome.action.setBadgeBackgroundColor({ color: '#10B981' })
+  } else {
+    void chrome.action.setBadgeText({ text: '' })
   }
 }
 
@@ -257,7 +343,19 @@ function buildUpdateInfo(cached?: UpdateCache): ExtensionUpdateInfo {
   }
 }
 
-async function applyExtensionUpdate(cached?: UpdateCache): Promise<{ action: 'reloading' | 'download'; message: string }> {
+type AgentBrowserUpdateResponse = {
+  updated: boolean
+  alreadyLatest?: boolean
+  version?: string
+  path?: string
+}
+
+async function applyExtensionUpdate(
+  cached: UpdateCache | undefined,
+  state: BrowserState,
+  controlPort: number,
+  agentConnected: boolean
+): Promise<{ action: 'reloading' | 'download' | 'current'; message: string; path?: string }> {
   const info = buildUpdateInfo(cached)
   if (typeof chrome.runtime.requestUpdateCheck === 'function') {
     try {
@@ -269,7 +367,42 @@ async function applyExtensionUpdate(cached?: UpdateCache): Promise<{ action: 're
         return { action: 'reloading', message: 'Обновление загружено, перезапуск расширения…' }
       }
     } catch {
-      // Unpacked / non-CRX installs fall back to ZIP download.
+      // Unpacked / non-CRX installs fall back to agent installer or ZIP download.
+    }
+  }
+  if (state.mode === 'agent' && agentConnected) {
+    try {
+      const res = await postAgentBridge<AgentBrowserUpdateResponse>(
+        controlPort,
+        'install-browser-update',
+        { currentVersion: info.installed }
+      )
+      if (res.path) {
+        state.browserExtensionDir = res.path
+        await save(state)
+      }
+      if (res.updated || (res.version && compareVersions(res.version, info.installed) > 0)) {
+        setTimeout(() => chrome.runtime.reload(), 350)
+        return {
+          action: 'reloading',
+          path: res.path,
+          message: `Обновление v${res.version ?? info.latest} установлено в ${res.path ?? 'папку агента'}. Перезапуск расширения…`
+        }
+      }
+      if (res.alreadyLatest) {
+        return {
+          action: 'current',
+          path: res.path,
+          message: `В папке ${res.path ?? 'агента'} уже установлена актуальная версия v${res.version ?? info.installed}.`
+        }
+      }
+    } catch (err) {
+      await chrome.tabs.create({ url: info.downloadUrl })
+      const reason = err instanceof Error ? err.message : 'ошибка автоустановки'
+      return {
+        action: 'download',
+        message: `Не удалось установить через агент (${reason}). Архив открыт для ручного скачивания.`
+      }
     }
   }
   await chrome.tabs.create({ url: info.downloadUrl })
@@ -291,10 +424,11 @@ class BridgeHttpError extends Error {
   }
 }
 
-async function callAgentBridge(port: number, command: string, data: unknown = null): Promise<AgentStatus> {
+async function postAgentBridge<T>(port: number, command: string, data: unknown = null): Promise<T> {
   if (!Number.isInteger(port) || port < 1024 || port > 65531) {
     throw new Error('Порт контроллера агента должен быть от 1024 до 65531')
   }
+  const timeoutMs = command === 'install-browser-update' ? 30000 : 2500
   const res = await fetch(`http://127.0.0.1:${port}/browser`, {
     method: 'POST',
     headers: {
@@ -304,13 +438,17 @@ async function callAgentBridge(port: number, command: string, data: unknown = nu
     body: JSON.stringify({ command, data }),
     redirect: 'error',
     cache: 'no-store',
-    signal: AbortSignal.timeout(2500)
+    signal: AbortSignal.timeout(timeoutMs)
   })
   const payload = await res.json().catch(() => ({}))
   if (!res.ok) {
     throw new BridgeHttpError(res.status, typeof payload?.error === 'string' ? payload.error : 'Локальный агент вернул ошибку')
   }
-  return payload as AgentStatus
+  return payload as T
+}
+
+async function callAgentBridge(port: number, command: string, data: unknown = null): Promise<AgentStatus> {
+  return postAgentBridge<AgentStatus>(port, command, data)
 }
 
 async function probeAgentBridge(configuredPort: number): Promise<AgentProbeResult> {
@@ -350,14 +488,20 @@ async function load(): Promise<BrowserState> {
   const standaloneProxy = { ...defaultStandalone, ...stored?.standaloneProxy }
   const enabled = Boolean(stored?.enabled)
   const routingMode: RoutingMode = stored?.routingMode ?? (enabled ? 'auto' : 'off')
-  const autoBaseRoute: AutoBaseRoute = stored?.autoBaseRoute ?? (standaloneProxy.defaultDirect ? 'direct' : 'proxy')
+  const autoBaseRoute: AutoBaseRoute = stored?.autoBaseRoute === 'proxy'
+    ? 'proxy'
+    : stored?.autoBaseRoute === 'direct'
+      ? 'direct'
+      : stored?.autoBaseRoute === 'auto'
+        ? 'auto'
+        : (standaloneProxy.defaultDirect ? 'auto' : 'proxy')
   // Migrate legacy agent-mode subscription links into the dedicated 'subscription' mode.
   const mode: ExtensionMode = stored?.mode === 'agent' && stored?.key
     ? 'subscription'
     : (stored?.mode === 'subscription' || stored?.mode === 'standalone' || stored?.mode === 'agent'
       ? stored.mode
       : 'agent')
-  return {
+  const loaded: BrowserState = {
     ...initial,
     ...stored,
     mode,
@@ -366,12 +510,27 @@ async function load(): Promise<BrowserState> {
     preferredScope: stored?.preferredScope === 'server' ? 'server' : 'local',
     agentControlPort: Number.isInteger(stored?.agentControlPort) ? Number(stored?.agentControlPort) : 17771,
     subscriptionProxies: Array.isArray(stored?.subscriptionProxies) ? stored.subscriptionProxies : [],
+    autoProxied: Array.isArray(stored?.autoProxied) ? stored.autoProxied.filter(d => validDomain(d)).slice(-200) : [],
+    autoCaptureSites: stored?.autoCaptureSites && typeof stored.autoCaptureSites === 'object' ? stored.autoCaptureSites : {},
+    dismissedUpdateVersion: typeof stored?.dismissedUpdateVersion === 'string' ? stored.dismissedUpdateVersion : '',
+    browserExtensionDir: typeof stored?.browserExtensionDir === 'string' ? stored.browserExtensionDir : '',
     standaloneProxy
   }
+  if (!runtimeSnapshot) {
+    runtimeSnapshot = { state: loaded, agent: null }
+  } else {
+    runtimeSnapshot.state = loaded
+  }
+  return loaded
 }
 
 async function save(state: BrowserState) {
   await storage.set({ state })
+  if (runtimeSnapshot) {
+    runtimeSnapshot.state = state
+  } else {
+    runtimeSnapshot = { state, agent: null }
+  }
 }
 
 async function api(state: BrowserState, path: string, options: RequestInit = {}) {
@@ -399,14 +558,19 @@ function orderedForState(state: BrowserState, agent: AgentStatus | null): Rule[]
 }
 
 async function clearBrowserProxy() {
-  await chrome.proxy.settings.clear({ scope: 'regular' })
-  const existing = await dnr.getDynamicRules()
-  if (existing.length) {
-    await dnr.updateDynamicRules({ removeRuleIds: existing.map(r => r.id), addRules: [] })
+  if (lastAppliedPac !== null || lastAppliedDnr !== null) {
+    await chrome.proxy.settings.clear({ scope: 'regular' })
+    const existing = await dnr.getDynamicRules()
+    if (existing.length) {
+      await dnr.updateDynamicRules({ removeRuleIds: existing.map(r => r.id), addRules: [] })
+    }
+    lastAppliedPac = null
+    lastAppliedDnr = null
   }
 }
 
 async function apply(state: BrowserState, agent: AgentStatus | null) {
+  await persistSnapshot(state, agent)
   const policy = orderedForState(state, agent)
   const effectiveEnabled = state.mode === 'agent'
     ? Boolean(agent?.enabled && agent.routingMode !== 'off')
@@ -445,6 +609,7 @@ async function apply(state: BrowserState, agent: AgentStatus | null) {
       routingMode: state.routingMode,
       autoBaseRoute: state.autoBaseRoute,
       rules: policy,
+      autoProxied: state.autoBaseRoute === 'auto' ? state.autoProxied : [],
       agentPort: state.agentPort,
       originHost,
       subscriptionProxy: state.subscriptionProxies[0]
@@ -455,14 +620,17 @@ async function apply(state: BrowserState, agent: AgentStatus | null) {
       routingMode: state.routingMode,
       autoBaseRoute: state.autoBaseRoute,
       rules: policy,
+      autoProxied: state.autoBaseRoute === 'auto' ? state.autoProxied : [],
       agentPort: state.agentPort,
       standaloneProxy: state.standaloneProxy
     })
   }
 
-  await chrome.proxy.settings.set({ value: { mode: 'pac_script', pacScript: { data: script, mandatory: true } }, scope: 'regular' })
+  if (script !== lastAppliedPac) {
+    await chrome.proxy.settings.set({ value: { mode: 'pac_script', pacScript: { data: script, mandatory: true } }, scope: 'regular' })
+    lastAppliedPac = script
+  }
 
-  const existing = await dnr.getDynamicRules()
   const active = policy.some(r => r.action === 'BLOCK') ? policy : []
   const addRules = active.map((rule, i): chrome.declarativeNetRequest.Rule => {
     const pattern = rule.pattern.replaceAll('.', '\\.')
@@ -474,7 +642,12 @@ async function apply(state: BrowserState, agent: AgentStatus | null) {
       condition: { regexFilter: '^(https?|wss?)://' + domain + '(?::[0-9]+)?(?:[/\\?#]|$)', resourceTypes }
     }
   })
-  await dnr.updateDynamicRules({ removeRuleIds: existing.map(r => r.id), addRules })
+  const dnrKey = JSON.stringify(addRules)
+  if (dnrKey !== lastAppliedDnr) {
+    const existing = await dnr.getDynamicRules()
+    await dnr.updateDynamicRules({ removeRuleIds: existing.map(r => r.id), addRules })
+    lastAppliedDnr = dnrKey
+  }
 }
 
 async function mutate(state: BrowserState, previous: BrowserState, agent: AgentStatus | null = null) {
@@ -711,16 +884,28 @@ async function handle(input: Incoming) {
     state.agentControlPort = resolvedControlPort
     await save(state)
   }
+  if (agent?.browserExtensionDir && agent.browserExtensionDir !== state.browserExtensionDir) {
+    state.browserExtensionDir = agent.browserExtensionDir
+    await save(state)
+  }
   const missingAgentMessage = () => agentOutdated
     ? 'ПК-агент запущен, но его версия устарела — обновите HomeProxy на ПК'
     : 'Локальный ПК-агент не запущен'
-  let updateActionResult: { action: 'reloading' | 'download'; message: string } | undefined
+  let updateActionResult: { action: 'reloading' | 'download' | 'current'; message: string; path?: string } | undefined
 
   if (input.command === 'check-update') {
     await checkExtensionUpdate(true)
+  } else if (input.command === 'dismiss-update') {
+    const cached = await readUpdateCache()
+    const info = buildUpdateInfo(cached)
+    if (info.latest) {
+      state.dismissedUpdateVersion = info.latest
+      await save(state)
+    }
+    syncActionBadge(info, state.dismissedUpdateVersion)
   } else if (input.command === 'apply-update') {
     const cached = await checkExtensionUpdate(false)
-    updateActionResult = await applyExtensionUpdate(cached)
+    updateActionResult = await applyExtensionUpdate(cached, state, resolvedControlPort, Boolean(agent))
   } else if (input.command === 'connect') {
     const parsed = parseConnectLink(input.link ?? '')
     const candidate: BrowserState = {
@@ -786,7 +971,7 @@ async function handle(input: Incoming) {
     const nextRouting = input.routingMode ?? (state.mode === 'agent' ? (agent?.routingMode ?? 'off') : state.routingMode)
     if (!['off', 'auto', 'all'].includes(nextRouting)) throw new Error('Неверный режим маршрутизации')
     const nextBase = input.autoBaseRoute ?? (state.mode === 'agent' ? (agent?.autoBaseRoute ?? 'direct') : state.autoBaseRoute)
-    if (nextBase !== 'direct' && nextBase !== 'proxy') throw new Error('Неверный базовый маршрут')
+    if (nextBase !== 'auto' && nextBase !== 'direct' && nextBase !== 'proxy') throw new Error('Неверный базовый маршрут')
 
     if (state.mode === 'agent') {
       if (!agent) throw new Error(missingAgentMessage())
@@ -808,7 +993,7 @@ async function handle(input: Incoming) {
       state.autoBaseRoute = nextBase
       state.enabled = enabling
       if (state.mode === 'standalone') {
-        state.standaloneProxy.defaultDirect = nextBase === 'direct'
+        state.standaloneProxy.defaultDirect = nextBase !== 'proxy'
       }
       await mutate(state, previous)
     }
@@ -885,8 +1070,26 @@ async function handle(input: Incoming) {
       : (input.ruleScope ?? state.preferredScope)
     state.preferredScope = scope
 
+    if (mappedAction === 'LOCAL_DIRECT' || mappedAction === 'BLOCK' || mappedAction === 'INHERIT') {
+      if (state.autoProxied.includes(host)) {
+        state.autoProxied = state.autoProxied.filter(d => d !== host)
+      }
+      if (mappedAction === 'INHERIT' && state.autoCaptureSites[host]) {
+        delete state.autoCaptureSites[host]
+      }
+    }
+
     if (state.mode === 'agent') {
       if (!agent) throw new Error(missingAgentMessage())
+      if (mappedAction === 'LOCAL_DIRECT' || mappedAction === 'BLOCK' || mappedAction === 'INHERIT') {
+        const autoGrp = (agent.localGroups ?? []).find(g => g.name.toLowerCase() === AUTO_PROXY_GROUP_NAME.toLowerCase())
+        if (autoGrp && autoGrp.entries.some(e => e.pattern === host)) {
+          const remaining = autoGrp.entries.filter(e => e.pattern !== host)
+          agent = remaining.length
+            ? await callAgentBridge(resolvedControlPort, 'save-local-group', { ...autoGrp, entries: remaining })
+            : await callAgentBridge(resolvedControlPort, 'delete-local-group', { id: autoGrp.id })
+        }
+      }
       if (scope === 'server') {
         if (!agent.linked) throw new Error('Локальный агент не подключён к серверу')
         if (agent.canEditGlobal) {
@@ -1050,11 +1253,19 @@ async function handle(input: Incoming) {
       if (scope === 'server') {
         if (!agent.linked) throw new Error('Локальный агент не подключён к серверу')
         if (agent.canEditGlobal) {
+          const existing = (agent.remoteGroups ?? []).find(g => !g.locked && !g.userId && g.name.toLowerCase() === groupName.toLowerCase())
+          const mergedEntries = existing
+            ? [
+                ...existing.entries,
+                ...entries.filter(ne => !existing.entries.some(e => e.kind === ne.kind && e.pattern === ne.pattern))
+              ].slice(0, 150)
+            : entries
           agent = await callAgentBridge(resolvedControlPort, 'save-shared-group', {
+            ...(existing ?? {}),
             name: groupName,
             action,
             enabled: true,
-            entries
+            entries: mergedEntries
           })
         } else {
           for (const pattern of domains) {
@@ -1069,25 +1280,50 @@ async function handle(input: Incoming) {
           }
         }
       } else {
+        const existing = (agent.localGroups ?? []).find(g => g.name.toLowerCase() === groupName.toLowerCase())
+        const mergedEntries = existing
+          ? [
+              ...existing.entries,
+              ...entries.filter(ne => !existing.entries.some(e => e.kind === ne.kind && e.pattern === ne.pattern))
+            ].slice(0, 150)
+          : entries
         agent = await callAgentBridge(resolvedControlPort, 'save-local-group', {
+          ...(existing ?? {}),
           name: groupName,
           action,
           enabled: true,
-          entries
+          entries: mergedEntries
         })
+      }
+      if (input.autoCapture && action !== 'INHERIT') {
+        state.autoCaptureSites[groupName] = {
+          action,
+          scope,
+          groupName,
+          includeSubdomains: Boolean(includeSubdomains)
+        }
       }
       await save(state)
       await apply(state, agent)
     } else if (state.mode === 'subscription' && scope === 'server') {
       if (!state.key) throw new Error('Сначала подключите подписку в настройках')
       if (state.canEditGlobal) {
+        const existing = state.groups.find(g => !g.locked && !g.userId && g.name.toLowerCase() === domains[0].toLowerCase())
+        const newEntries = domains.map(pattern => ({ kind, pattern, enabled: true }))
+        const mergedEntries = existing
+          ? [
+              ...existing.entries,
+              ...newEntries.filter(ne => !existing.entries.some(e => e.kind === ne.kind && e.pattern === ne.pattern))
+            ].slice(0, 150)
+          : newEntries
         const res = await api(state, 'shared-groups', {
           method: 'PUT',
           body: JSON.stringify({
+            ...(existing ?? {}),
             name: domains[0],
             action,
             enabled: true,
-            entries: domains.map(pattern => ({ kind, pattern, enabled: true }))
+            entries: mergedEntries
           })
         })
         if (!res.ok) throw new Error('Сервер отклонил сохранение общего ресурса')
@@ -1099,6 +1335,14 @@ async function handle(input: Incoming) {
         }
         if (state.pending.length > 100) throw new Error('Достигнут предел очереди отправки')
       }
+      if (input.autoCapture && action !== 'INHERIT') {
+        state.autoCaptureSites[domains[0]] = {
+          action,
+          scope,
+          groupName: domains[0],
+          includeSubdomains: Boolean(includeSubdomains)
+        }
+      }
       await save(state)
       await syncSubscription(state)
     } else {
@@ -1109,7 +1353,21 @@ async function handle(input: Incoming) {
         if (action !== 'INHERIT') state.local.push(rule)
       }
       if (state.local.length > 300) throw new Error('Достигнут предел локальных правил')
+      if (input.autoCapture && action !== 'INHERIT') {
+        state.autoCaptureSites[domains[0]] = {
+          action,
+          scope: 'local',
+          groupName: domains[0],
+          includeSubdomains: Boolean(includeSubdomains)
+        }
+      }
       await mutate(state, previous)
+    }
+  } else if (input.command === 'toggle-auto-capture') {
+    const host = (input.host ?? '').toLowerCase().replace(/\.$/, '')
+    if (host && state.autoCaptureSites[host]) {
+      delete state.autoCaptureSites[host]
+      await save(state)
     }
   } else if (input.command === 'cycle-rule' || input.command === 'toggle-rule' || input.command === 'delete-rule') {
     const order: Action[] = ['PROXY', 'LOCAL_DIRECT', 'BLOCK']
@@ -1226,10 +1484,13 @@ async function handle(input: Incoming) {
     }
   }
 
+  const reqHost = (input.host ?? '').toLowerCase().replace(/\.$/, '')
   const effectivePolicy = orderedForState(state, agent)
-  const current = effectivePolicy.find(rule => matchesRule(rule, input.host ?? ''))
+  const current = effectivePolicy.find(rule => matchesRule(rule, reqHost))
   const cachedUpdate = await readUpdateCache()
   const update = buildUpdateInfo(cachedUpdate)
+  syncActionBadge(update, state.dismissedUpdateVersion)
+  await persistSnapshot(state, agent)
 
   const routingMode = state.mode === 'agent' ? (agent?.routingMode ?? 'off') : state.routingMode
   const autoBaseRoute = state.mode === 'agent' ? (agent?.autoBaseRoute ?? 'direct') : state.autoBaseRoute
@@ -1240,6 +1501,14 @@ async function handle(input: Incoming) {
   const revision = state.mode === 'agent' ? Number(agent?.revision ?? 0) : state.revision
   const pending = state.mode === 'agent' ? (agent?.pending?.length ?? 0) : state.pending.length
   const error = state.mode === 'agent' ? (agent?.error ?? '') : state.error
+  const autoProxyGroup = (agent?.localGroups ?? []).find(g => g.name.toLowerCase() === AUTO_PROXY_GROUP_NAME.toLowerCase())
+  const siteAutoProxied = Boolean(
+    reqHost && (
+      (state.mode === 'agent'
+        ? autoProxyGroup?.entries.some(e => e.enabled !== false && (reqHost === e.pattern || reqHost.endsWith('.' + e.pattern)))
+        : state.autoProxied.some(d => reqHost === d || reqHost.endsWith('.' + d)))
+    )
+  )
 
   return {
     mode: state.mode,
@@ -1251,6 +1520,10 @@ async function handle(input: Incoming) {
     agentControlPort: state.agentControlPort,
     agentPort: agent?.proxyPort ?? state.agentPort,
     agentTun: Boolean(agent?.tun),
+    browserExtensionDir: agent?.browserExtensionDir || state.browserExtensionDir,
+    dismissedUpdateVersion: state.dismissedUpdateVersion,
+    autoCaptureActive: Boolean(reqHost && state.autoCaptureSites[reqHost]),
+    siteAutoProxied,
     standaloneProxy: {
       scheme: state.standaloneProxy.scheme,
       host: state.standaloneProxy.host,
@@ -1330,11 +1603,266 @@ chrome.alarms.onAlarm.addListener(alarm => {
   }
 })
 
-function observe(info: { tabId: number; url: string; type: string }, failed: boolean) {
+const SECOND_LEVEL_TLDS = new Set(['co.uk', 'org.uk', 'gov.uk', 'ac.uk', 'com.au', 'net.au', 'org.au', 'com.ru', 'org.ru', 'net.ru', 'pp.ru', 'com.br', 'co.jp', 'co.kr'])
+
+function isIpOrLocalHost(host: string): boolean {
+  if (!host || host === 'localhost' || host.endsWith('.local')) return true
+  if (/^\d{1,3}(?:\.\d{1,3}){3}$/.test(host) || host.includes(':')) return true
+  return !validDomain(host)
+}
+
+function originHostFromSnapshot(snap: { state: BrowserState; agent: AgentStatus | null }): string {
+  try {
+    if (snap.state.mode === 'agent' && snap.agent?.serverUrl) {
+      return new URL(snap.agent.serverUrl).hostname.toLowerCase()
+    }
+    if (snap.state.mode === 'subscription' && snap.state.origin) {
+      return new URL(snap.state.origin).hostname.toLowerCase()
+    }
+  } catch { /* ignore */ }
+  return ''
+}
+
+function normalizeSubresourcePattern(rawHost: string, mainHost: string): string | null {
+  const host = rawHost.toLowerCase().replace(/\.$/, '')
+  if (isIpOrLocalHost(host)) return null
+  if (BROWSER_SYSTEM_HOSTS.has(host)) return null
+  if (host === mainHost || host.endsWith('.' + mainHost)) return null
+  for (const multi of MULTI_TENANT_SUFFIXES) {
+    if (host === multi || host.endsWith('.' + multi)) return host
+  }
+  const parts = host.split('.')
+  if (parts.length <= 2) return host
+  const tail2 = parts.slice(-2).join('.')
+  if (SECOND_LEVEL_TLDS.has(tail2) && parts.length >= 3) {
+    return parts.slice(-3).join('.')
+  }
+  return tail2
+}
+
+function isAutoBypassActive(snap: { state: BrowserState; agent: AgentStatus | null } | null): boolean {
+  if (!snap) return false
+  if (snap.state.mode === 'agent') {
+    return Boolean(snap.agent?.enabled && snap.agent.routingMode === 'auto' && snap.agent.autoBaseRoute === 'auto')
+  }
+  return Boolean(snap.state.enabled && snap.state.routingMode === 'auto' && snap.state.autoBaseRoute === 'auto')
+}
+
+function isCoveredByAutoProxy(snap: { state: BrowserState; agent: AgentStatus | null }, domain: string): boolean {
+  if (snap.state.mode === 'agent') {
+    const grp = (snap.agent?.localGroups ?? []).find(g => g.name.toLowerCase() === AUTO_PROXY_GROUP_NAME.toLowerCase())
+    return Boolean(grp?.entries.some(e => e.enabled !== false && (domain === e.pattern || domain.endsWith('.' + e.pattern))))
+  }
+  return snap.state.autoProxied.some(d => domain === d || domain.endsWith('.' + d))
+}
+
+function scheduleAutoCapture(mainDomain: string, pattern: string) {
+  let set = pendingAutoCapture.get(mainDomain)
+  if (!set) {
+    set = new Set()
+    pendingAutoCapture.set(mainDomain, set)
+  }
+  set.add(pattern)
+  if (!autoCaptureFlushTimer) {
+    autoCaptureFlushTimer = setTimeout(() => {
+      autoCaptureFlushTimer = null
+      void serialize(flushAutoCapture)
+    }, 1200)
+  }
+}
+
+async function flushAutoCapture() {
+  if (!pendingAutoCapture.size) return
+  const batch = new Map(pendingAutoCapture)
+  pendingAutoCapture.clear()
+
+  const state = await load()
+  let agent = state.mode === 'agent' ? (await probeAgentBridge(state.agentControlPort)).agent : null
+  let dirty = false
+
+  for (const [mainDomain, patterns] of batch) {
+    const cfg = state.autoCaptureSites[mainDomain]
+    if (!cfg || !patterns.size) continue
+    const list = [...patterns]
+    const kind: 'domain' | 'suffix' = cfg.includeSubdomains ? 'suffix' : 'domain'
+
+    if (state.mode === 'agent') {
+      if (!agent) continue
+      const port = state.agentControlPort
+      if (cfg.scope === 'server' && agent.linked) {
+        if (agent.canEditGlobal) {
+          const existing = (agent.remoteGroups ?? []).find(g => !g.locked && !g.userId && g.name.toLowerCase() === cfg.groupName.toLowerCase())
+          const prevEntries = existing?.entries ?? []
+          const added = list.filter(p => !prevEntries.some(e => e.kind === kind && e.pattern === p))
+          if (added.length) {
+            agent = await callAgentBridge(port, 'save-shared-group', {
+              ...(existing ?? {}),
+              name: cfg.groupName,
+              action: cfg.action,
+              enabled: true,
+              entries: [...prevEntries, ...added.map(p => ({ kind, pattern: p, enabled: true }))].slice(0, 150)
+            })
+            dirty = true
+          }
+        } else {
+          for (const p of list) {
+            const exists = (agent.remoteRules ?? []).some(r => r.userId && r.kind === kind && r.pattern === p && r.action === cfg.action)
+            if (!exists) {
+              const rev = (agent.remoteRules ?? []).find(r => r.userId && r.pattern === p && r.kind === kind)?.revision ?? 0
+              agent = await callAgentBridge(port, 'personal-rule', { kind, pattern: p, action: cfg.action, enabled: true, revision: rev })
+              dirty = true
+            }
+          }
+        }
+      } else {
+        const existing = (agent.localGroups ?? []).find(g => g.name.toLowerCase() === cfg.groupName.toLowerCase())
+        const prevEntries = existing?.entries ?? []
+        const added = list.filter(p => !prevEntries.some(e => e.kind === kind && e.pattern === p))
+        if (added.length) {
+          agent = await callAgentBridge(port, 'save-local-group', {
+            ...(existing ?? {}),
+            name: cfg.groupName,
+            action: cfg.action,
+            enabled: true,
+            entries: [...prevEntries, ...added.map(p => ({ kind, pattern: p, enabled: true }))].slice(0, 150)
+          })
+          dirty = true
+        }
+      }
+    } else if (state.mode === 'subscription' && cfg.scope === 'server' && state.key) {
+      if (state.canEditGlobal) {
+        const existing = state.groups.find(g => !g.locked && !g.userId && g.name.toLowerCase() === cfg.groupName.toLowerCase())
+        const prevEntries = existing?.entries ?? []
+        const added = list.filter(p => !prevEntries.some(e => e.kind === kind && e.pattern === p))
+        if (added.length) {
+          const res = await api(state, 'shared-groups', {
+            method: 'PUT',
+            body: JSON.stringify({
+              ...(existing ?? {}),
+              name: cfg.groupName,
+              action: cfg.action,
+              enabled: true,
+              entries: [...prevEntries, ...added.map(p => ({ kind, pattern: p, enabled: true }))].slice(0, 150)
+            })
+          })
+          if (res.ok) dirty = true
+        }
+      } else {
+        for (const p of list) {
+          if (!state.remote.some(r => r.userId && r.kind === kind && r.pattern === p && r.action === cfg.action)) {
+            const rev = state.remote.find(r => r.userId && r.pattern === p && r.kind === kind)?.revision ?? 0
+            state.pending = state.pending.filter(r => r.pattern !== p || r.kind !== kind)
+            state.pending.push({ kind, pattern: p, action: cfg.action, enabled: true, revision: rev })
+            dirty = true
+          }
+        }
+      }
+    } else {
+      for (const p of list) {
+        if (!state.local.some(r => r.kind === kind && r.pattern === p) && state.local.length < 300) {
+          state.local.push({ kind, pattern: p, action: cfg.action, enabled: true })
+          dirty = true
+        }
+      }
+    }
+  }
+
+  if (dirty) {
+    await save(state)
+    if (state.mode === 'subscription' && state.key) {
+      await syncSubscription(state)
+    } else {
+      await apply(state, agent)
+    }
+  }
+}
+
+function scheduleAutoProxyFallback(domain: string, tabId: number, isMainFrame: boolean) {
+  const prev = pendingAutoProxy.get(domain)
+  pendingAutoProxy.set(domain, {
+    tabId: tabId >= 0 ? tabId : (prev?.tabId ?? -1),
+    isMainFrame: Boolean(prev?.isMainFrame || isMainFrame)
+  })
+  if (!autoProxyFlushTimer) {
+    autoProxyFlushTimer = setTimeout(() => {
+      autoProxyFlushTimer = null
+      void serialize(flushAutoProxy)
+    }, 250)
+  }
+}
+
+async function flushAutoProxy() {
+  if (!pendingAutoProxy.size) return
+  const entries = new Map(pendingAutoProxy)
+  pendingAutoProxy.clear()
+  const domains = [...entries.keys()].filter(d => validDomain(d))
+  if (!domains.length) return
+
+  const state = await load()
+  let agent: AgentStatus | null = null
+  if (state.mode === 'agent') {
+    const probe = await probeAgentBridge(state.agentControlPort)
+    agent = probe.agent
+    if (!agent || !agent.enabled || agent.routingMode !== 'auto' || agent.autoBaseRoute !== 'auto') return
+    agent = await callAgentBridge(probe.controlPort, 'auto-proxy-domains', { domains })
+    await apply(state, agent)
+  } else {
+    if (!state.enabled || state.routingMode !== 'auto' || state.autoBaseRoute !== 'auto') return
+    let changed = false
+    for (const d of domains) {
+      if (!state.autoProxied.includes(d)) {
+        state.autoProxied.push(d)
+        changed = true
+      }
+    }
+    if (state.autoProxied.length > 200) {
+      state.autoProxied = state.autoProxied.slice(-200)
+    }
+    if (changed) {
+      await save(state)
+      await apply(state, null)
+    }
+  }
+
+  const now = Date.now()
+  for (const [domain, info] of entries) {
+    if (!info.isMainFrame || info.tabId < 0) continue
+    const cdKey = `${info.tabId}:${domain}`
+    if (now - (autoReloadCooldown.get(cdKey) ?? 0) < 60_000) continue
+    try {
+      const tab = await chrome.tabs.get(info.tabId)
+      if (!tab?.url) continue
+      const tabHost = new URL(tab.url).hostname.toLowerCase().replace(/\.$/, '')
+      if (tabHost === domain || tabHost.endsWith('.' + domain)) {
+        autoReloadCooldown.set(cdKey, now)
+        if (autoReloadCooldown.size > 100) {
+          autoReloadCooldown.delete(autoReloadCooldown.keys().next().value!)
+        }
+        await chrome.tabs.reload(info.tabId)
+      }
+    } catch { /* tab may be closed */ }
+  }
+}
+
+function clearStallTimer(requestId: string) {
+  const timer = stallTimers.get(requestId)
+  if (timer) {
+    clearTimeout(timer)
+    stallTimers.delete(requestId)
+  }
+}
+
+function observe(info: { tabId: number; url: string; type: string; initiator?: string }, failed: boolean) {
   if (info.tabId < 0) return
-  const domain = new URL(info.url).hostname.toLowerCase().replace(/\.$/, '')
+  let domain = ''
+  try {
+    domain = new URL(info.url).hostname.toLowerCase().replace(/\.$/, '')
+  } catch {
+    return
+  }
+  if (!domain) return
   let forTab = observed.get(info.tabId)
-  if (!forTab || info.type === 'main_frame' && !failed) {
+  if (!forTab || (info.type === 'main_frame' && !failed)) {
     if (observed.size >= 64) observed.delete(observed.keys().next().value!)
     forTab = new Map()
     observed.set(info.tabId, forTab)
@@ -1346,12 +1874,112 @@ function observe(info: { tabId: number; url: string; type: string }, failed: boo
   } else if (forTab.size < 80) {
     forTab.set(domain, { domain, failed, types: [info.type] })
   }
+
+  if (info.type === 'main_frame' && !failed) {
+    tabMainDomain.set(info.tabId, domain)
+    return
+  }
+
+  if (!tabMainDomain.has(info.tabId) && info.initiator && (info.initiator.startsWith('http://') || info.initiator.startsWith('https://'))) {
+    try {
+      const initHost = new URL(info.initiator).hostname.toLowerCase().replace(/\.$/, '')
+      if (validDomain(initHost)) tabMainDomain.set(info.tabId, initHost)
+    } catch { /* ignore invalid initiator */ }
+  }
+
+  const checkAutoCapture = (snap: { state: BrowserState; agent: AgentStatus | null }) => {
+    const mainDomain = tabMainDomain.get(info.tabId)
+    if (!mainDomain || !snap.state.autoCaptureSites[mainDomain]) return
+    const pattern = normalizeSubresourcePattern(domain, mainDomain)
+    if (pattern && pattern !== originHostFromSnapshot(snap)) {
+      const policy = orderedForState(snap.state, snap.agent)
+      const covered = policy.some(r => matchesRule(r, domain) || matchesRule(r, pattern))
+      if (!covered) {
+        scheduleAutoCapture(mainDomain, pattern)
+      }
+    }
+  }
+
+  if (runtimeSnapshot) {
+    checkAutoCapture(runtimeSnapshot)
+  } else {
+    void ensureRuntimeSnapshot().then(checkAutoCapture)
+  }
+}
+
+function maybeScheduleAutoBypass(
+  snap: { state: BrowserState; agent: AgentStatus | null },
+  domain: string,
+  tabId: number,
+  isMainFrame: boolean
+): boolean {
+  if (!isAutoBypassActive(snap) || isIpOrLocalHost(domain) || domain === originHostFromSnapshot(snap)) {
+    return false
+  }
+  const policy = orderedForState(snap.state, snap.agent)
+  return !(policy.some(r => matchesRule(r, domain)) || isCoveredByAutoProxy(snap, domain))
 }
 
 const filter = { urls: ['http://*/*', 'https://*/*'] }
-chrome.webRequest.onBeforeRequest.addListener(info => { observe(info, false); return undefined }, filter)
-chrome.webRequest.onErrorOccurred.addListener(info => observe(info, true), filter)
-chrome.webRequest.onCompleted.addListener(info => { retriedAuth.delete(info.requestId) }, filter)
+chrome.webRequest.onBeforeRequest.addListener(info => {
+  observe(info, false)
+  if ((info.type === 'main_frame' || info.type === 'sub_frame') && info.tabId >= 0) {
+    let domain = ''
+    try {
+      domain = new URL(info.url).hostname.toLowerCase().replace(/\.$/, '')
+    } catch { /* ignore invalid url */ }
+    if (domain) {
+      const armTimer = (snap: { state: BrowserState; agent: AgentStatus | null }) => {
+        if (!maybeScheduleAutoBypass(snap, domain, info.tabId, info.type === 'main_frame')) return
+        clearStallTimer(info.requestId)
+        stallTimers.set(info.requestId, setTimeout(() => {
+          stallTimers.delete(info.requestId)
+          scheduleAutoProxyFallback(domain, info.tabId, info.type === 'main_frame')
+        }, 3500))
+      }
+      if (runtimeSnapshot) {
+        armTimer(runtimeSnapshot)
+      } else {
+        void ensureRuntimeSnapshot().then(armTimer)
+      }
+    }
+  }
+  return undefined
+}, filter)
+
+chrome.webRequest.onBeforeRedirect.addListener(info => { clearStallTimer(info.requestId) }, filter)
+chrome.webRequest.onHeadersReceived.addListener(info => { clearStallTimer(info.requestId); return undefined }, filter)
+chrome.webRequest.onResponseStarted.addListener(info => { clearStallTimer(info.requestId) }, filter)
+
+chrome.webRequest.onErrorOccurred.addListener(info => {
+  clearStallTimer(info.requestId)
+  observe(info, true)
+  const cleanErr = info.error.replace(/^net::/, '')
+  if (AUTO_FALLBACK_ERRORS.has(cleanErr) &&
+      (info.type === 'main_frame' || info.type === 'sub_frame' || info.type === 'xmlhttprequest')) {
+    let domain = ''
+    try {
+      domain = new URL(info.url).hostname.toLowerCase().replace(/\.$/, '')
+    } catch { /* ignore */ }
+    if (domain) {
+      const handleError = (snap: { state: BrowserState; agent: AgentStatus | null }) => {
+        if (maybeScheduleAutoBypass(snap, domain, info.tabId, info.type === 'main_frame')) {
+          scheduleAutoProxyFallback(domain, info.tabId, info.type === 'main_frame')
+        }
+      }
+      if (runtimeSnapshot) {
+        handleError(runtimeSnapshot)
+      } else {
+        void ensureRuntimeSnapshot().then(handleError)
+      }
+    }
+  }
+}, filter)
+
+chrome.webRequest.onCompleted.addListener(info => {
+  clearStallTimer(info.requestId)
+  retriedAuth.delete(info.requestId)
+}, filter)
 chrome.webRequest.onAuthRequired.addListener(
   (details, callback) => {
     if (!details.isProxy) {
@@ -1389,4 +2017,9 @@ chrome.webRequest.onAuthRequired.addListener(
   filter,
   ['asyncBlocking']
 )
-chrome.tabs.onRemoved.addListener(id => observed.delete(id))
+chrome.tabs.onRemoved.addListener(id => {
+  observed.delete(id)
+  tabMainDomain.delete(id)
+})
+
+void ensureRuntimeSnapshot()

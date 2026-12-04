@@ -135,6 +135,7 @@ fn build_regular_tun_dns(
         "servers": servers,
         "rules": dns_rules,
         "final": final_server,
+        "cache_capacity": 4096,
         "strategy": "ipv4_only",
         "reverse_mapping": true
     })
@@ -151,7 +152,7 @@ pub(crate) fn configure(
     let mut tun_inbound = json!({
         "type": "tun", "tag": "windows-tun", "interface_name": "HomeProxy",
         "address": ["172.22.133.1/30", "fdfe:dcba:9877::1/126"],
-        "mtu": 1500, "auto_route": true, "strict_route": strict,
+        "mtu": 1400, "auto_route": true, "strict_route": strict,
         "stack": if strict { "gvisor" } else { "mixed" }
     });
     if !strict {
@@ -527,6 +528,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(config["inbounds"][1]["strict_route"], true);
+        assert_eq!(config["inbounds"][1]["mtu"], 1400);
         assert_eq!(config["inbounds"][1]["stack"], "gvisor");
         assert_eq!(config["route"]["rules"][0]["action"], "hijack-dns");
         assert_eq!(config["route"]["rules"][1]["port"], 853);
@@ -677,6 +679,7 @@ mod tests {
             .iter()
             .any(|s| s["type"] == "fakeip"));
         assert_eq!(domain_config["dns"]["final"], "bootstrap-dns");
+        assert_eq!(domain_config["dns"]["cache_capacity"], 4096);
         assert_eq!(domain_config["dns"]["strategy"], "ipv4_only");
         assert_eq!(domain_config["dns"]["reverse_mapping"], true);
         assert_eq!(domain_config["dns"]["servers"][1]["type"], "udp");

@@ -17,4 +17,7 @@ url = { version = "2", features = ["serde"] }
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 hickory-proto = { version = "0.25.2", default-features = false, features = ["std"] }
 reqwest = { version = "0.12", default-features = false, features = ["http2"] }
+ring = "0.17.14"
+sha2 = "0.10"
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis", "Win32_NetworkManagement_WindowsFilteringPlatform", "Win32_Security", "Win32_Security_Cryptography", "Win32_System_Diagnostics_ToolHelp", "Win32_System_JobObjects", "Win32_System_Rpc", "Win32_System_SystemInformation", "Win32_System_Threading"] }
+zip = { version = "9.8.2", default-features = false, features = ["deflate"] }

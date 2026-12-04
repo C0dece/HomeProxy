@@ -110,6 +110,9 @@ func (e *engine) launch(data []byte) error {
 }
 
 func (e *engine) replace(data []byte) error {
+	if e.process != nil && bytes.Equal(e.current, data) {
+		return nil
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, e.binary, "check", "-c", "stdin")
@@ -285,7 +288,14 @@ func (s *server) coreConfig(q queryer) ([]byte, error) {
 	users := make([]obj, 0, len(accounts)*2)
 	rules := []obj{{"network": "udp", "action": "reject"}}
 	dnsServers := []obj{{"type": "local", "tag": "system"}}
-	outbounds := []obj{{"type": "direct", "tag": "server-direct"}}
+	outbounds := []obj{{
+		"type":                    "direct",
+		"tag":                     "server-direct",
+		"tcp_keep_alive":          "20s",
+		"tcp_keep_alive_interval": "10s",
+		"connect_timeout":         "5s",
+		"tcp_fast_open":           true,
+	}}
 	if !s.cfg.LoopbackDev {
 		resolve := obj{"action": "resolve"}
 		if dns := s.cfg.DestinationDNS; dns != nil {
@@ -311,8 +321,18 @@ func (s *server) coreConfig(q queryer) ([]byte, error) {
 			if len(proxies) > 0 {
 				p := proxies[0]
 				proxyTag = "user-" + a.uid
-				out := obj{"type": "http", "tag": proxyTag, "server": p.Host, "server_port": p.Port,
-					"username": p.Username, "password": p.Password}
+				out := obj{
+					"type":                    "http",
+					"tag":                     proxyTag,
+					"server":                  p.Host,
+					"server_port":             p.Port,
+					"username":                p.Username,
+					"password":                p.Password,
+					"tcp_keep_alive":          "20s",
+					"tcp_keep_alive_interval": "10s",
+					"connect_timeout":         "5s",
+					"tcp_fast_open":           true,
+				}
 				if p.TLS {
 					out["tls"] = obj{"enabled": true, "server_name": p.Host}
 				}
@@ -345,7 +365,7 @@ func (s *server) coreConfig(q queryer) ([]byte, error) {
 	return json.Marshal(obj{
 		"log":      obj{"disabled": true},
 		"route":    obj{"rules": rules, "default_domain_resolver": "system"},
-		"dns":      obj{"servers": dnsServers, "final": "system"},
+		"dns":      obj{"servers": dnsServers, "final": "system", "cache_capacity": 4096},
 		"inbounds": inbounds, "outbounds": outbounds,
 		"experimental": obj{"clash_api": obj{"external_controller": s.core.control, "secret": s.core.token}},
 	})

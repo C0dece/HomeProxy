@@ -19,12 +19,14 @@ use crate::{
     engine::Engine,
     policy::{
         effective_rules, generate, generate_custom, parse_web, Action, Configuration, CustomProxy,
-        Ports, Profile, ProxyListen, Rule, ServiceGroup,
+        Ports, Profile, ProxyListen, Rule, ServiceGroup, ServiceGroupEntry,
     },
     random_token, secure,
     traffic_log::TrafficLog,
     windows_tun,
 };
+
+const AUTO_PROXY_GROUP_NAME: &str = "Авто-прокси";
 
 pub struct Options {
     pub directory: PathBuf,
@@ -488,7 +490,12 @@ pub fn serve(options: Options) -> Result<(), String> {
                     None
                 };
             }
-            next_probe = Instant::now() + Duration::from_secs(ctl.options.probe_seconds);
+            let interval = if ctl.engine.has_degraded_selected() {
+                Duration::from_secs(3)
+            } else {
+                Duration::from_secs(ctl.options.probe_seconds)
+            };
+            next_probe = Instant::now() + interval;
         }
         if ctl.state.enrollment.is_some() && Instant::now() >= ctl.next_sync {
             ctl.sync_now();
@@ -576,7 +583,58 @@ fn is_allowed_browser_command(command: &str) -> bool {
             | "delete-local-group"
             | "save-shared-group"
             | "delete-shared-group"
+            | "install-browser-update"
+            | "auto-proxy-domains"
     )
+}
+
+#[cfg(windows)]
+fn resolve_release_pubkey(directory: &Path) -> Option<String> {
+    if let Some(embedded) = option_env!("HOMEPROXY_RELEASE_PUBLIC_KEY") {
+        let trimmed = embedded.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_string());
+        }
+    }
+    let mut candidates = vec![directory.join("release-public.pem")];
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            candidates.push(dir.join("release-public.pem"));
+        }
+    }
+    for path in candidates {
+        if let Ok(text) = std::fs::read_to_string(&path) {
+            if !text.trim().is_empty() {
+                return Some(text);
+            }
+        }
+    }
+    None
+}
+
+#[cfg(windows)]
+fn install_browser_update(
+    directory: &Path,
+    current_version: Option<&str>,
+) -> Result<Value, String> {
+    let endpoint = option_env!("HOMEPROXY_WINDOWS_UPDATE_ENDPOINT")
+        .unwrap_or("https://github.com/C0dece/HomeProxy/releases/latest/download");
+    let pub_key = resolve_release_pubkey(directory)
+        .ok_or("Публичный ключ проверки обновлений не найден".to_string())?;
+    crate::release_verify::install_browser_extension_update(
+        directory,
+        endpoint,
+        &pub_key,
+        current_version,
+    )
+}
+
+#[cfg(not(windows))]
+fn install_browser_update(
+    _directory: &Path,
+    _current_version: Option<&str>,
+) -> Result<Value, String> {
+    Err("Обновление расширения через агент доступно только на Windows".into())
 }
 
 fn reply(request: Request, status: u16, value: Value) {
@@ -1063,16 +1121,17 @@ impl Controller {
         } else {
             "all"
         };
-        let auto_base_route = if self.state.auto_base_route == "proxy" {
-            "proxy"
-        } else {
-            "direct"
+        let auto_base_route = match self.state.auto_base_route.as_str() {
+            "proxy" => "proxy",
+            "auto" => "auto",
+            _ => "direct",
         };
         let config_mode = if self.state.config_mode == "custom" {
             "custom"
         } else {
             "subscription"
         };
+        let browser_dir = self.options.directory.join("browser-extension");
         json!({
             "linked": self.state.enrollment.is_some(),
             "serverUrl": self.state.enrollment.as_ref().map(|e| e.url.as_str()),
@@ -1098,6 +1157,8 @@ impl Controller {
             })),
             "routingMode": routing_mode,
             "autoBaseRoute": auto_base_route,
+            "browserExtensionDir": browser_dir.to_string_lossy(),
+            "browserExtensionInstalled": browser_dir.join("manifest.json").is_file(),
             "ack": self.state.previous_ack,
             "proxyPort": self.ports.proxy,
             "proxyListen": {
@@ -1159,7 +1220,7 @@ impl Controller {
             }
             "quick-mode" => {
                 if let Some(base) = data["baseRoute"].as_str() {
-                    if base != "direct" && base != "proxy" {
+                    if !matches!(base, "auto" | "direct" | "proxy") {
                         return Err("Неверный базовый маршрут".into());
                     }
                     next.auto_base_route = base.into();
@@ -1189,6 +1250,97 @@ impl Controller {
                     self.next_sync = Instant::now();
                 }
                 self.commit(next, false)?;
+            }
+            "install-browser-update" => {
+                let current_version = data["currentVersion"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                return install_browser_update(&self.options.directory, current_version);
+            }
+            "auto-proxy-domains" => {
+                if data["clear"].as_bool().unwrap_or(false) {
+                    let before = next.local_groups.len();
+                    next.local_groups
+                        .retain(|g| !g.name.eq_ignore_ascii_case(AUTO_PROXY_GROUP_NAME));
+                    if next.local_groups.len() != before {
+                        self.commit(next, false)?;
+                    }
+                } else {
+                    let raw_domains = data["domains"].as_array().ok_or("Укажите список доменов")?;
+                    let mut incoming = Vec::new();
+                    for item in raw_domains.iter().take(256) {
+                        let Some(raw) = item.as_str() else {
+                            continue;
+                        };
+                        let mut entry = ServiceGroupEntry {
+                            id: String::new(),
+                            kind: "suffix".into(),
+                            pattern: raw.trim().to_ascii_lowercase(),
+                            enabled: true,
+                        };
+                        if entry.normalize().is_ok() {
+                            incoming.push(entry);
+                        }
+                    }
+                    if !incoming.is_empty() {
+                        let pos = next
+                            .local_groups
+                            .iter()
+                            .position(|g| g.name.eq_ignore_ascii_case(AUTO_PROXY_GROUP_NAME));
+                        let mut changed = false;
+                        if let Some(idx) = pos {
+                            let group = &mut next.local_groups[idx];
+                            if group.action != Action::Proxy || !group.enabled {
+                                group.action = Action::Proxy;
+                                group.enabled = true;
+                                changed = true;
+                            }
+                            for entry in incoming {
+                                if group.entries.len() >= 256 {
+                                    break;
+                                }
+                                let duplicate = group
+                                    .entries
+                                    .iter()
+                                    .any(|e| e.kind == entry.kind && e.pattern == entry.pattern);
+                                if !duplicate {
+                                    group.entries.push(entry);
+                                    changed = true;
+                                }
+                            }
+                        } else {
+                            let mut entries = Vec::new();
+                            for entry in incoming {
+                                if entries.len() >= 256 {
+                                    break;
+                                }
+                                let duplicate = entries.iter().any(|e: &ServiceGroupEntry| {
+                                    e.kind == entry.kind && e.pattern == entry.pattern
+                                });
+                                if !duplicate {
+                                    entries.push(entry);
+                                }
+                            }
+                            if !entries.is_empty() {
+                                next.local_groups.push(ServiceGroup {
+                                    id: random_token()?,
+                                    name: AUTO_PROXY_GROUP_NAME.into(),
+                                    user_id: String::new(),
+                                    action: Action::Proxy,
+                                    enabled: true,
+                                    locked: false,
+                                    revision: 0,
+                                    entries,
+                                });
+                                changed = true;
+                            }
+                        }
+                        if changed {
+                            self.commit(next, false)?;
+                        }
+                    }
+                }
             }
             "set-config-mode" => {
                 let mode = data["mode"].as_str().unwrap_or_default();
@@ -1836,6 +1988,8 @@ mod link_tests {
             "delete-local-group",
             "save-shared-group",
             "delete-shared-group",
+            "install-browser-update",
+            "auto-proxy-domains",
         ] {
             assert!(super::is_allowed_browser_command(allowed), "{allowed}");
         }

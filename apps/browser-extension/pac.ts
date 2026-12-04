@@ -115,6 +115,7 @@ export function buildPacScript(params: {
   autoBaseRoute?: AutoBaseRoute
   linked?: boolean
   rules: Rule[]
+  autoProxied?: string[]
   agentPort: number
   originHost?: string
   standaloneProxy?: StandaloneProxy
@@ -122,6 +123,10 @@ export function buildPacScript(params: {
 }): string {
   const routingMode: RoutingMode = params.routingMode ?? 'auto'
   const values = params.rules.map(r => [r.pattern, r.kind === 'suffix', r.action] as [string, boolean, Action])
+  const extraAuto: [string, boolean, Action][] = (params.autoProxied ?? [])
+    .filter(domain => validDomain(domain) && !values.some(v => v[0] === domain && v[1]))
+    .map(domain => [domain, true, 'PROXY'])
+  const allValues = [...values, ...extraAuto]
 
   if (params.mode === 'standalone') {
     const proxy = params.standaloneProxy
@@ -135,7 +140,7 @@ export function buildPacScript(params: {
       routingMode,
       autoBaseRoute: baseRoute,
       target,
-      rules: values
+      rules: allValues
     })
   }
 
@@ -150,7 +155,7 @@ export function buildPacScript(params: {
       routingMode,
       autoBaseRoute: params.autoBaseRoute ?? 'direct',
       target,
-      rules: values,
+      rules: allValues,
       originHost: params.originHost
     })
   }
@@ -166,7 +171,7 @@ function FindProxyForURL(url, host) {
   host = host.toLowerCase().replace(/\\.$/, '');
   if (host === 'localhost' || host === '127.0.0.1' || host === '::1') return 'DIRECT';
   if (${JSON.stringify(authority)} && url.split('/')[2] === ${JSON.stringify(authority)}) return 'DIRECT';
-  var rules = ${JSON.stringify(values)};
+  var rules = ${JSON.stringify(allValues)};
   var ports = {PROXY:${base + 2}, LOCAL_DIRECT:${base + 3}, SERVER_DIRECT:${base + 4}, AUTO:${base}, BLOCK:1};
   var allTraffic = ${JSON.stringify(routingMode === 'all')};
   for (var i = 0; i < rules.length; i++) {

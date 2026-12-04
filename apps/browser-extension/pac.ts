@@ -1,6 +1,6 @@
 import type { Action, AutoBaseRoute, RoutingMode, Rule, ServiceGroup } from '../../packages/shared/models'
 
-export type ExtensionMode = 'agent' | 'standalone'
+export type ExtensionMode = 'agent' | 'subscription' | 'standalone'
 export type StandaloneScheme = 'http' | 'https' | 'socks5'
 export type StandaloneProxy = {
   scheme: StandaloneScheme
@@ -9,6 +9,15 @@ export type StandaloneProxy = {
   username: string
   password: string
   defaultDirect: boolean
+}
+export type SubscriptionProxy = {
+  id: string
+  name: string
+  host: string
+  port: number
+  tls: boolean
+  username?: string
+  password?: string
 }
 
 export function validDomain(value: string): boolean {
@@ -20,7 +29,7 @@ function scopeOrder(rule: Rule): number {
   return rule.locked ? 0 : !rule.id ? 1 : rule.userId ? 2 : 3
 }
 
-export function effectiveBrowserRules(remote: Rule[], groups: ServiceGroup[], local: Rule[]): Rule[] {
+function expandGroups(groups: ServiceGroup[], localScope: boolean): Rule[] {
   const expanded: Rule[] = []
   for (const group of groups) {
     if (group.enabled === false || group.action === 'INHERIT') continue
@@ -28,18 +37,32 @@ export function effectiveBrowserRules(remote: Rule[], groups: ServiceGroup[], lo
       if (entry.enabled === false) continue
       if (entry.kind !== 'domain' && entry.kind !== 'suffix') continue
       expanded.push({
-        id: group.id,
-        userId: group.userId,
+        id: localScope ? undefined : group.id,
+        userId: localScope ? undefined : group.userId,
         kind: entry.kind,
         pattern: entry.pattern,
         action: group.action,
         enabled: true,
-        locked: group.locked,
-        revision: group.revision
+        locked: localScope ? false : group.locked,
+        revision: localScope ? 0 : group.revision
       })
     }
   }
-  return [...remote, ...expanded, ...local]
+  return expanded
+}
+
+export function effectiveBrowserRules(
+  remote: Rule[],
+  groups: ServiceGroup[],
+  local: Rule[],
+  localGroups: ServiceGroup[] = []
+): Rule[] {
+  return [
+    ...remote,
+    ...expandGroups(groups, false),
+    ...expandGroups(localGroups, true),
+    ...local
+  ]
     .filter(r => r.enabled !== false && r.action !== 'INHERIT' && validDomain(r.pattern) && (r.kind === 'domain' || r.kind === 'suffix'))
     .sort((a, b) => scopeOrder(a) - scopeOrder(b) || Number(a.kind === 'suffix') - Number(b.kind === 'suffix') || b.pattern.length - a.pattern.length)
 }
@@ -54,34 +77,24 @@ function formatPacHost(host: string): string {
   return trimmed
 }
 
-export function buildPacScript(params: {
-  mode: ExtensionMode
-  routingMode?: RoutingMode
-  autoBaseRoute?: AutoBaseRoute
-  linked?: boolean
-  rules: Rule[]
-  agentPort: number
+function buildDirectProxyPac(params: {
+  routingMode: RoutingMode
+  autoBaseRoute: AutoBaseRoute
+  target: string
+  rules: [string, boolean, Action][]
   originHost?: string
-  standaloneProxy?: StandaloneProxy
 }): string {
-  const routingMode: RoutingMode = params.routingMode ?? 'auto'
-  const values = params.rules.map(r => [r.pattern, r.kind === 'suffix', r.action] as [string, boolean, Action])
-  if (params.mode === 'standalone') {
-    const proxy = params.standaloneProxy
-    if (!proxy || !proxy.host.trim() || !Number.isInteger(proxy.port) || proxy.port < 1 || proxy.port > 65535) {
-      throw new Error('Укажите адрес и порт прокси для автономного режима')
-    }
-    const keyword = proxy.scheme === 'https' ? 'HTTPS' : proxy.scheme === 'socks5' ? 'SOCKS5' : 'PROXY'
-    const target = `${keyword} ${formatPacHost(proxy.host)}:${proxy.port}`
-    const baseRoute = params.autoBaseRoute ?? (proxy.defaultDirect ? 'direct' : 'proxy')
-    const fallback = routingMode === 'all' || baseRoute === 'proxy' ? target : 'DIRECT'
-    return `
+  const allTraffic = params.routingMode === 'all'
+  const fallback = allTraffic || params.autoBaseRoute === 'proxy' ? params.target : 'DIRECT'
+  const authority = params.originHost ?? ''
+  return `
 function FindProxyForURL(url, host) {
   host = host.toLowerCase().replace(/\\.$/, '');
   if (host === 'localhost' || host === '127.0.0.1' || host === '::1') return 'DIRECT';
-  var rules = ${JSON.stringify(values)};
-  var proxyTarget = ${JSON.stringify(target)};
-  var allTraffic = ${JSON.stringify(routingMode === 'all')};
+  if (${JSON.stringify(authority)} && url.split('/')[2] === ${JSON.stringify(authority)}) return 'DIRECT';
+  var rules = ${JSON.stringify(params.rules)};
+  var proxyTarget = ${JSON.stringify(params.target)};
+  var allTraffic = ${JSON.stringify(allTraffic)};
   for (var i = 0; i < rules.length; i++) {
     var rule = rules[i], suffix = '.' + rule[0];
     if (host === rule[0] || (rule[1] && host.slice(-suffix.length) === suffix)) {
@@ -94,6 +107,52 @@ function FindProxyForURL(url, host) {
   }
   return ${JSON.stringify(fallback)};
 }`
+}
+
+export function buildPacScript(params: {
+  mode: ExtensionMode
+  routingMode?: RoutingMode
+  autoBaseRoute?: AutoBaseRoute
+  linked?: boolean
+  rules: Rule[]
+  agentPort: number
+  originHost?: string
+  standaloneProxy?: StandaloneProxy
+  subscriptionProxy?: SubscriptionProxy
+}): string {
+  const routingMode: RoutingMode = params.routingMode ?? 'auto'
+  const values = params.rules.map(r => [r.pattern, r.kind === 'suffix', r.action] as [string, boolean, Action])
+
+  if (params.mode === 'standalone') {
+    const proxy = params.standaloneProxy
+    if (!proxy || !proxy.host.trim() || !Number.isInteger(proxy.port) || proxy.port < 1 || proxy.port > 65535) {
+      throw new Error('Укажите адрес и порт прокси для режима «Свой прокси»')
+    }
+    const keyword = proxy.scheme === 'https' ? 'HTTPS' : proxy.scheme === 'socks5' ? 'SOCKS5' : 'PROXY'
+    const target = `${keyword} ${formatPacHost(proxy.host)}:${proxy.port}`
+    const baseRoute = params.autoBaseRoute ?? (proxy.defaultDirect ? 'direct' : 'proxy')
+    return buildDirectProxyPac({
+      routingMode,
+      autoBaseRoute: baseRoute,
+      target,
+      rules: values
+    })
+  }
+
+  if (params.mode === 'subscription') {
+    const proxy = params.subscriptionProxy
+    if (!proxy || !proxy.host.trim() || !Number.isInteger(proxy.port) || proxy.port < 1 || proxy.port > 65535) {
+      throw new Error('В подписке не назначен HTTP/HTTPS прокси для работы без агента')
+    }
+    const keyword = proxy.tls ? 'HTTPS' : 'PROXY'
+    const target = `${keyword} ${formatPacHost(proxy.host)}:${proxy.port}`
+    return buildDirectProxyPac({
+      routingMode,
+      autoBaseRoute: params.autoBaseRoute ?? 'direct',
+      target,
+      rules: values,
+      originHost: params.originHost
+    })
   }
 
   const base = params.agentPort
@@ -105,6 +164,7 @@ function FindProxyForURL(url, host) {
   return `
 function FindProxyForURL(url, host) {
   host = host.toLowerCase().replace(/\\.$/, '');
+  if (host === 'localhost' || host === '127.0.0.1' || host === '::1') return 'DIRECT';
   if (${JSON.stringify(authority)} && url.split('/')[2] === ${JSON.stringify(authority)}) return 'DIRECT';
   var rules = ${JSON.stringify(values)};
   var ports = {PROXY:${base + 2}, LOCAL_DIRECT:${base + 3}, SERVER_DIRECT:${base + 4}, AUTO:${base}, BLOCK:1};

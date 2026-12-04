@@ -563,11 +563,18 @@ pub async fn server_api(
     let client = build_client(&info, Duration::from_secs(25))?;
 
     let clean_path = path.trim_start_matches('/');
-    let url = format!("{}/api/v1/admin/{clean_path}", info.base_url);
+    let url = if let Some(public_path) = clean_path.strip_prefix("public/") {
+        format!("{}/api/v1/{public_path}", info.base_url)
+    } else {
+        format!("{}/api/v1/admin/{clean_path}", info.base_url)
+    };
     let http_method = Method::from_bytes(method.trim().to_ascii_uppercase().as_bytes())
         .map_err(|_| "Некорректный HTTP-метод".to_string())?;
 
-    let mut req = client.request(http_method, url).bearer_auth(token);
+    let mut req = client.request(http_method, url);
+    if !token.is_empty() {
+        req = req.bearer_auth(token);
+    }
     if let Some(payload) = body {
         req = req.json(&payload);
     }

@@ -374,6 +374,8 @@ func (s *server) localAdminHandler() http.Handler {
 
 func (s *server) adminRoutes(r *http.ServeMux) {
 	r.HandleFunc("GET /healthz", s.health)
+	r.HandleFunc("GET /api/v1/updates/check", s.loopbackOrAdmin(s.checkServerUpdate))
+	r.HandleFunc("POST /api/v1/updates/apply", s.loopbackOrAdmin(s.applyServerUpdate))
 	r.HandleFunc("GET /api/v1/admin/state", s.admin(s.state))
 	r.HandleFunc("GET /api/v1/admin/updates/check", s.admin(s.checkServerUpdate))
 	r.HandleFunc("POST /api/v1/admin/updates/apply", s.admin(s.applyServerUpdate))
@@ -438,6 +440,49 @@ func (s *server) admin(next http.HandlerFunc) http.HandlerFunc {
 			return
 		}
 		next(w, req)
+	}
+}
+
+func isLoopbackRemote(remoteAddr string) bool {
+	host := strings.TrimSpace(remoteAddr)
+	if h, _, err := net.SplitHostPort(host); err == nil {
+		host = h
+	}
+	host = strings.Trim(host, "[]")
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
+
+func isLoopbackOrigin(origin string) bool {
+	u, err := url.Parse(strings.TrimSpace(origin))
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") {
+		return false
+	}
+	h := strings.ToLower(strings.Trim(u.Hostname(), "[]"))
+	if h == "localhost" {
+		return true
+	}
+	ip := net.ParseIP(h)
+	return ip != nil && ip.IsLoopback()
+}
+
+func (s *server) loopbackOrAdmin(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, req *http.Request) {
+		if subtle.ConstantTimeCompare(s.adminHash[:], digest(bearer(req))) == 1 {
+			next(w, req)
+			return
+		}
+		if isLoopbackRemote(req.RemoteAddr) {
+			if req.Method != http.MethodGet {
+				if origin := req.Header.Get("Origin"); origin != "" && !isLoopbackOrigin(origin) {
+					fail(w, http.StatusForbidden, "forbidden")
+					return
+				}
+			}
+			next(w, req)
+			return
+		}
+		fail(w, http.StatusUnauthorized, "unauthorized")
 	}
 }
 

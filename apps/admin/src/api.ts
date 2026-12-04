@@ -222,6 +222,43 @@ export async function fetchHealth(): Promise<{ ok: boolean; status: number; body
   return { ok: res.ok, status: res.status, body }
 }
 
+export async function checkPublicServerUpdate(): Promise<ServerUpdateCheck> {
+  if (isDesktopGui()) {
+    return admin<ServerUpdateCheck>('', 'public/updates/check')
+  }
+  const res = await fetch('/api/v1/updates/check', {
+    redirect: 'error',
+    signal: AbortSignal.timeout(15_000)
+  })
+  const data = await res.json().catch(() => ({}))
+  if (!res.ok) {
+    throw Object.assign(
+      new Error(errors[data?.error] ?? 'Войдите с ключом доступа, чтобы проверить обновления'),
+      { code: data?.error ?? 'http_error', status: res.status }
+    )
+  }
+  return data as ServerUpdateCheck
+}
+
+export async function applyPublicServerUpdate(): Promise<{ started: boolean; target?: string }> {
+  if (isDesktopGui()) {
+    return admin<{ started: boolean; target?: string }>('', 'public/updates/apply', 'POST')
+  }
+  const res = await fetch('/api/v1/updates/apply', {
+    method: 'POST',
+    redirect: 'error',
+    signal: AbortSignal.timeout(25_000)
+  })
+  const data = await res.json().catch(() => ({}))
+  if (!res.ok) {
+    throw Object.assign(
+      new Error(errors[data?.error] ?? 'Операция не завершилась. Проверьте сервер.'),
+      { code: data?.error ?? 'http_error', status: res.status }
+    )
+  }
+  return data as { started: boolean; target?: string }
+}
+
 export async function admin<T>(token: string, path: string, method = 'GET', body?: object): Promise<T> {
   if (isDesktopGui()) {
     const res = await invoke<{ status: number; body: { error?: string } & T }>('server_api', {

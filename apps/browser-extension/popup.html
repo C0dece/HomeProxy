@@ -26,13 +26,16 @@
           <span class="signal-dot"></span>
           <span id="status-text">Загрузка</span>
         </span>
-        <button type="button" class="icon-btn" id="view-toggle" title="Настройки" aria-label="Настройки">⚙</button>
+        <button type="button" class="icon-btn" id="view-toggle" title="Настройки" aria-label="Настройки"></button>
       </div>
     </header>
 
     <main class="ext-main stack">
       <p class="notice warning" role="status" id="notice" hidden></p>
-      <p class="notice" id="update-banner" hidden></p>
+      <div class="update-banner between" id="update-banner" hidden>
+        <span id="update-banner-text"></span>
+        <button type="button" class="primary small" id="banner-apply-update">Обновить</button>
+      </div>
 
       <!-- Экран 1: Главный экран -->
       <section id="view-home" class="stack">
@@ -52,11 +55,26 @@
           </div>
         </div>
 
+        <section class="hp-card stack" id="agent-missing-card" hidden>
+          <span class="card-subtitle" id="agent-missing-title">ПК-агент не запущен</span>
+          <p class="muted card-desc" id="agent-missing-desc">Запустите приложение HomeProxy на компьютере — расширение подключится автоматически без ввода ссылок.</p>
+          <div class="flex">
+            <button type="button" class="primary small flex-1" id="retry-agent">Проверить снова</button>
+            <button type="button" class="small" id="open-settings-agent">Настройки</button>
+          </div>
+        </section>
+
         <form class="hp-card stack" id="connect" hidden>
-          <span class="card-subtitle">Подключение к серверу</span>
+          <span class="card-subtitle">Подключение по подписке</span>
           <input id="link" type="password" class="mono" placeholder="Ссылка HomeProxy или sing-box" required autocomplete="off">
           <button class="primary" type="submit">Подключить</button>
         </form>
+
+        <section class="hp-card stack" id="standalone-missing-card" hidden>
+          <span class="card-subtitle">Свой прокси не настроен</span>
+          <p class="muted card-desc">Укажите адрес, порт и при необходимости логин/пароль прокси в настройках.</p>
+          <button type="button" class="primary small" id="open-settings-standalone">Настроить прокси</button>
+        </section>
 
         <section class="hp-card stack site-card" id="route" hidden>
           <div class="between">
@@ -74,36 +92,62 @@
             <button type="button" id="sr-block">Блок</button>
           </div>
 
+          <div class="base-bar between" id="scope-bar" hidden>
+            <span class="muted">Куда сохранить:</span>
+            <div class="hp-segmented two-cols mini">
+              <button type="button" id="scope-local">Локально</button>
+              <button type="button" id="scope-server">Общее</button>
+            </div>
+          </div>
+
           <button type="button" class="site-all-btn" id="quick-site">Весь сайт + внешние (0)</button>
         </section>
+
+        <div class="home-footer between">
+          <span class="mono muted" id="home-version">v0.0.0</span>
+          <button type="button" class="link-btn" id="home-check-update">Проверить обновления</button>
+        </div>
       </section>
 
       <!-- Экран 2: Настройки -->
       <section id="view-settings" class="stack" hidden>
-        <div class="hp-segmented two-cols">
+        <div class="hp-segmented three-cols">
           <button type="button" id="mode-agent">С агентом</button>
-          <button type="button" id="mode-standalone">Автономный</button>
+          <button type="button" id="mode-subscription">По подписке</button>
+          <button type="button" id="mode-standalone">Свой прокси</button>
         </div>
 
         <div class="hp-card stack" id="agent-panel">
-          <div class="agent-state" id="agent-state-line">
-            <span class="dot"></span>
-            <span id="agent-state-text">Ожидание локального ПК-агента</span>
+          <div class="between agent-head-row">
+            <div class="agent-state" id="agent-state-line">
+              <span class="dot"></span>
+              <span id="agent-state-text">Ожидание локального ПК-агента</span>
+            </div>
+            <button type="button" class="small" id="agent-refresh">Обновить</button>
           </div>
+          <p class="muted card-desc" id="agent-meta-text" hidden></p>
           <form class="between port-row" id="port-form">
-            <span class="row-label">Локальный порт</span>
+            <span class="row-label">Порт контроллера (17771)</span>
             <div class="flex">
-              <input id="agent-port" type="number" min="1024" max="65531" value="17770" class="mono port-field" required>
+              <input id="agent-control-port" type="number" min="1024" max="65531" value="17771" placeholder="17771" class="mono port-field" required>
               <button type="submit" class="small" id="save-port">ОК</button>
             </div>
           </form>
-          <div class="flex">
-            <button type="button" class="small flex-1" id="sync" hidden>Синхронизировать</button>
-            <button type="button" class="small ghost danger" id="forget" hidden>Отвязать</button>
+        </div>
+
+        <div class="hp-card stack" id="subscription-panel" hidden>
+          <div class="agent-state" id="sub-state-line">
+            <span class="dot"></span>
+            <span id="sub-state-text">Подписка не подключена</span>
           </div>
-          <form class="stack" id="settings-connect" hidden>
+          <p class="muted card-desc" id="sub-proxy-text" hidden></p>
+          <div class="flex" id="sub-actions" hidden>
+            <button type="button" class="small flex-1" id="sync">Синхронизировать</button>
+            <button type="button" class="small ghost danger" id="forget">Отвязать</button>
+          </div>
+          <form class="stack" id="settings-connect">
             <input id="settings-link" type="password" class="mono" placeholder="Ссылка HomeProxy или sing-box" required autocomplete="off">
-            <button type="submit" class="small">Подключить по ссылке</button>
+            <button type="submit" class="primary small">Подключить по ссылке</button>
           </form>
         </div>
 
@@ -123,17 +167,32 @@
             </div>
             <div class="pass-box">
               <input id="sa-pass" type="password" class="mono" autocomplete="new-password" placeholder="Пароль прокси">
-              <button type="button" class="eye-toggle" id="sa-pass-toggle" aria-label="Показать пароль">👁</button>
+              <button type="button" class="eye-toggle" id="sa-pass-toggle" aria-label="Показать пароль"></button>
             </div>
             <button type="submit" class="primary" id="sa-save">Сохранить</button>
           </form>
+        </div>
 
-          <div class="hp-card flush" id="sa-rules-box">
-            <div class="card-head-bar between">
-              <span>Список сайтов</span>
-              <span class="mono muted" id="local-count">0</span>
+        <div class="hp-card flush" id="rules-box">
+          <div class="card-head-bar between">
+            <span id="rules-title">Правила</span>
+            <span class="mono muted" id="rules-count">0</span>
+          </div>
+          <div class="rules-list" id="rules-list"></div>
+        </div>
+
+        <div class="hp-card stack" id="updates-card">
+          <div class="between">
+            <div class="card-head">
+              <span class="card-subtitle">Обновления</span>
+              <small class="mono muted" id="ext-version">v0.0.0</small>
             </div>
-            <div class="rules-list" id="local-rules"></div>
+            <button type="button" class="small" id="check-update">Проверить</button>
+          </div>
+          <p class="muted card-desc" id="update-status-text">Проверка обновлений доступна без подключения.</p>
+          <div class="flex" id="update-actions" hidden>
+            <button type="button" class="primary small flex-1" id="apply-update">Обновить</button>
+            <a class="small-link" id="update-github-link" href="https://github.com/C0dece/HomeProxy/releases/latest" target="_blank" rel="noopener noreferrer">GitHub</a>
           </div>
         </div>
       </section>

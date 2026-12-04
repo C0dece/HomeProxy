@@ -1,20 +1,69 @@
 import type { Action, AutoBaseRoute, RoutingMode, Rule, ServiceGroup } from '../../packages/shared/models'
 import { buildPacScript, effectiveBrowserRules, matchesRule, validDomain } from './pac'
-import type { ExtensionMode, StandaloneProxy, StandaloneScheme } from './pac'
+import type { ExtensionMode, StandaloneProxy, StandaloneScheme, SubscriptionProxy } from './pac'
 
 export type Observed = { domain: string; failed: boolean; types: string[] }
 export type SiteRoute = 'auto' | 'proxy' | 'direct' | 'block'
+export type RuleScope = 'local' | 'server'
+
+export type ManagedRuleItem = {
+  key: string
+  scope: 'local' | 'local-group' | 'personal' | 'shared-group' | 'server'
+  kind: 'domain' | 'suffix'
+  pattern: string
+  action: Action
+  enabled: boolean
+  editable: boolean
+  id?: string
+  groupId?: string
+  groupName?: string
+  revision?: number
+}
+
+export type ExtensionUpdateInfo = {
+  installed: string
+  latest: string
+  available: boolean
+  downloadUrl: string
+  releaseUrl: string
+  checkedAt: number | null
+  notes?: string
+  error?: string
+}
+
+type AgentStatus = {
+  linked: boolean
+  serverUrl?: string | null
+  online: boolean
+  enabled: boolean
+  tun?: boolean
+  revision?: number | null
+  canEditGlobal?: boolean
+  proxyPort: number
+  routingMode: RoutingMode
+  autoBaseRoute: AutoBaseRoute
+  error?: string | null
+  rules?: Rule[]
+  localGroups?: ServiceGroup[]
+  remoteRules?: Rule[]
+  remoteGroups?: ServiceGroup[]
+  pending?: Rule[]
+}
 
 type BrowserState = {
   mode: ExtensionMode
   routingMode: RoutingMode
   autoBaseRoute: AutoBaseRoute
+  preferredScope: RuleScope
+  agentControlPort: number
   agentPort: number
   standaloneProxy: StandaloneProxy
   origin: string
   key: string
   deviceId: string
   revision: number
+  canEditGlobal: boolean
+  subscriptionProxies: SubscriptionProxy[]
   enabled: boolean
   online: boolean
   local: Rule[]
@@ -33,8 +82,11 @@ type Incoming = {
   mode?: ExtensionMode
   routingMode?: RoutingMode
   autoBaseRoute?: AutoBaseRoute
+  preferredScope?: RuleScope
+  ruleScope?: RuleScope
   siteRoute?: SiteRoute
   agentPort?: number
+  agentControlPort?: number
   standaloneProxy?: Partial<StandaloneProxy> & { keepPassword?: boolean }
   action?: Action
   scope?: 'LOCAL' | 'PERSONAL'
@@ -42,6 +94,9 @@ type Incoming = {
   includeSubdomains?: boolean
   kind?: 'domain' | 'suffix'
   pattern?: string
+  itemScope?: ManagedRuleItem['scope']
+  id?: string
+  groupId?: string
 }
 
 const actions = new Set<Action>(['PROXY', 'AUTO', 'LOCAL_DIRECT', 'SERVER_DIRECT', 'BLOCK', 'INHERIT'])
@@ -62,12 +117,16 @@ const initial: BrowserState = {
   mode: 'agent',
   routingMode: 'off',
   autoBaseRoute: 'direct',
+  preferredScope: 'local',
+  agentControlPort: 17771,
   agentPort: 17770,
   standaloneProxy: { ...defaultStandalone },
   origin: '',
   key: '',
   deviceId: '',
   revision: 0,
+  canEditGlobal: false,
+  subscriptionProxies: [],
   enabled: false,
   online: false,
   local: [],
@@ -82,9 +141,17 @@ let queue = Promise.resolve()
 const observed = new Map<number, Map<string, Observed>>()
 const retriedAuth = new Set<string>()
 const RELEASE_MANIFEST_URL = 'https://github.com/C0dece/HomeProxy/releases/latest/download/release.json'
+const BROWSER_ZIP_URL = 'https://github.com/C0dece/HomeProxy/releases/latest/download/homeproxy-browser.zip'
 const RELEASE_PAGE_URL = 'https://github.com/C0dece/HomeProxy/releases/latest'
 const UPDATE_CHECK_INTERVAL_MS = 12 * 3600 * 1000
-type UpdateCache = { checkedAt: number; latestVersion: string; releaseUrl: string }
+type UpdateCache = {
+  checkedAt: number
+  latestVersion: string
+  downloadUrl: string
+  releaseUrl: string
+  notes?: string
+  error?: string
+}
 
 function compareVersions(a: string, b: string): number {
   const pa = a.replace(/^v/i, '').split('.').map(n => parseInt(n, 10) || 0)
@@ -99,58 +166,178 @@ async function readUpdateCache(): Promise<UpdateCache | undefined> {
   return (await storage.get('updateCheck')).updateCheck as UpdateCache | undefined
 }
 
-async function checkExtensionUpdate(): Promise<void> {
+async function checkExtensionUpdate(force = false): Promise<UpdateCache | undefined> {
+  const cached = await readUpdateCache()
+  if (!force && cached && !cached.error && Date.now() - cached.checkedAt < UPDATE_CHECK_INTERVAL_MS) {
+    return cached
+  }
   try {
-    const cached = await readUpdateCache()
-    if (cached && Date.now() - cached.checkedAt < UPDATE_CHECK_INTERVAL_MS) return
     const res = await fetch(RELEASE_MANIFEST_URL, {
       redirect: 'follow',
       cache: 'no-store',
-      signal: AbortSignal.timeout(6000)
+      signal: AbortSignal.timeout(7000)
     })
     if (!res.ok) {
-      await storage.set({
-        updateCheck: {
-          checkedAt: Date.now(),
-          latestVersion: cached?.latestVersion ?? '',
-          releaseUrl: RELEASE_PAGE_URL
-        }
-      })
-      return
+      throw new Error(`HTTP ${res.status}`)
     }
-    const manifest = await res.json() as { format?: number; artifacts?: Array<{ component?: string; channel?: string; version?: string }> }
-    if (manifest.format !== 1 || !Array.isArray(manifest.artifacts)) return
+    const manifest = await res.json() as {
+      format?: number
+      artifacts?: Array<{
+        component?: string
+        channel?: string
+        version?: string
+        url?: string
+        notes?: string
+      }>
+    }
+    if (manifest.format !== 1 || !Array.isArray(manifest.artifacts)) {
+      throw new Error('Некорректный формат манифеста обновлений')
+    }
     let newest = ''
+    let downloadUrl = BROWSER_ZIP_URL
+    let notes = ''
     for (const item of manifest.artifacts) {
       if (item.component === 'browser' && item.channel === 'stable' && typeof item.version === 'string') {
         const clean = item.version.replace(/^v/i, '')
-        if (!newest || compareVersions(clean, newest) > 0) newest = clean
+        if (!newest || compareVersions(clean, newest) > 0) {
+          newest = clean
+          downloadUrl = item.url?.startsWith('https://') ? item.url : BROWSER_ZIP_URL
+          notes = item.notes ?? ''
+        }
       }
     }
-    await storage.set({
-      updateCheck: {
-        checkedAt: Date.now(),
-        latestVersion: newest,
-        releaseUrl: RELEASE_PAGE_URL
+    if (!newest) {
+      for (const item of manifest.artifacts) {
+        if (item.channel === 'stable' && typeof item.version === 'string') {
+          const clean = item.version.replace(/^v/i, '')
+          if (!newest || compareVersions(clean, newest) > 0) {
+            newest = clean
+            downloadUrl = BROWSER_ZIP_URL
+            notes = item.notes ?? ''
+          }
+        }
       }
-    })
-  } catch {
-    // Silent failure on offline / timeout / rate limit.
+    }
+    const next: UpdateCache = {
+      checkedAt: Date.now(),
+      latestVersion: newest,
+      downloadUrl,
+      releaseUrl: newest ? `https://github.com/C0dece/HomeProxy/releases/tag/v${newest}` : RELEASE_PAGE_URL,
+      notes
+    }
+    await storage.set({ updateCheck: next })
+    return next
+  } catch (err) {
+    const next: UpdateCache = {
+      checkedAt: Date.now(),
+      latestVersion: cached?.latestVersion ?? '',
+      downloadUrl: cached?.downloadUrl ?? BROWSER_ZIP_URL,
+      releaseUrl: cached?.releaseUrl ?? RELEASE_PAGE_URL,
+      notes: cached?.notes,
+      error: force ? (err instanceof Error ? err.message : 'Не удалось проверить обновления') : undefined
+    }
+    await storage.set({ updateCheck: next })
+    return next
   }
 }
 
-async function detectLocalAgent(port: number): Promise<boolean> {
-  if (!Number.isInteger(port) || port < 1024 || port > 65531) return false
-  try {
-    await fetch(`http://127.0.0.1:${port}/`, {
-      method: 'GET',
-      cache: 'no-store',
-      signal: AbortSignal.timeout(350)
-    })
-    return true
-  } catch {
-    return false
+function buildUpdateInfo(cached?: UpdateCache): ExtensionUpdateInfo {
+  const installed = chrome.runtime.getManifest().version
+  const latest = cached?.latestVersion ?? ''
+  const available = Boolean(latest && compareVersions(latest, installed) > 0)
+  return {
+    installed,
+    latest,
+    available,
+    downloadUrl: cached?.downloadUrl || BROWSER_ZIP_URL,
+    releaseUrl: cached?.releaseUrl || RELEASE_PAGE_URL,
+    checkedAt: cached?.checkedAt ?? null,
+    notes: cached?.notes,
+    error: cached?.error
   }
+}
+
+async function applyExtensionUpdate(cached?: UpdateCache): Promise<{ action: 'reloading' | 'download'; message: string }> {
+  const info = buildUpdateInfo(cached)
+  if (typeof chrome.runtime.requestUpdateCheck === 'function') {
+    try {
+      const check = await new Promise<{ status: string }>((resolve) => {
+        chrome.runtime.requestUpdateCheck((status) => resolve({ status }))
+      })
+      if (check.status === 'update_available') {
+        setTimeout(() => chrome.runtime.reload(), 200)
+        return { action: 'reloading', message: 'Обновление загружено, перезапуск расширения…' }
+      }
+    } catch {
+      // Unpacked / non-CRX installs fall back to ZIP download.
+    }
+  }
+  await chrome.tabs.create({ url: info.downloadUrl })
+  return {
+    action: 'download',
+    message: 'Архив обновления открыт для скачивания. Распакуйте его поверх папки расширения и нажмите «Обновить» на странице chrome://extensions.'
+  }
+}
+
+type AgentProbeResult = {
+  agent: AgentStatus | null
+  controlPort: number
+  outdated: boolean
+}
+
+class BridgeHttpError extends Error {
+  constructor(readonly status: number, message: string) {
+    super(message)
+  }
+}
+
+async function callAgentBridge(port: number, command: string, data: unknown = null): Promise<AgentStatus> {
+  if (!Number.isInteger(port) || port < 1024 || port > 65531) {
+    throw new Error('Порт контроллера агента должен быть от 1024 до 65531')
+  }
+  const res = await fetch(`http://127.0.0.1:${port}/browser`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'X-HomeProxy-Browser': '1'
+    },
+    body: JSON.stringify({ command, data }),
+    redirect: 'error',
+    cache: 'no-store',
+    signal: AbortSignal.timeout(2500)
+  })
+  const payload = await res.json().catch(() => ({}))
+  if (!res.ok) {
+    throw new BridgeHttpError(res.status, typeof payload?.error === 'string' ? payload.error : 'Локальный агент вернул ошибку')
+  }
+  return payload as AgentStatus
+}
+
+async function probeAgentBridge(configuredPort: number): Promise<AgentProbeResult> {
+  const candidates: number[] = []
+  const add = (p: number) => {
+    if (Number.isInteger(p) && p >= 1024 && p <= 65531 && !candidates.includes(p)) {
+      candidates.push(p)
+    }
+  }
+  add(configuredPort)
+  add(17771)
+  add(configuredPort + 1)
+
+  let outdated = false
+  let outdatedPort: number | null = null
+  for (const candidate of candidates) {
+    try {
+      const agent = await callAgentBridge(candidate, 'status')
+      return { agent, controlPort: candidate, outdated: false }
+    } catch (err) {
+      if (err instanceof BridgeHttpError && (err.status === 401 || err.status === 404)) {
+        outdated = true
+        if (outdatedPort === null) outdatedPort = candidate
+      }
+    }
+  }
+  return { agent: null, controlPort: outdatedPort ?? configuredPort, outdated }
 }
 
 function token() {
@@ -164,11 +351,21 @@ async function load(): Promise<BrowserState> {
   const enabled = Boolean(stored?.enabled)
   const routingMode: RoutingMode = stored?.routingMode ?? (enabled ? 'auto' : 'off')
   const autoBaseRoute: AutoBaseRoute = stored?.autoBaseRoute ?? (standaloneProxy.defaultDirect ? 'direct' : 'proxy')
+  // Migrate legacy agent-mode subscription links into the dedicated 'subscription' mode.
+  const mode: ExtensionMode = stored?.mode === 'agent' && stored?.key
+    ? 'subscription'
+    : (stored?.mode === 'subscription' || stored?.mode === 'standalone' || stored?.mode === 'agent'
+      ? stored.mode
+      : 'agent')
   return {
     ...initial,
     ...stored,
+    mode,
     routingMode,
     autoBaseRoute,
+    preferredScope: stored?.preferredScope === 'server' ? 'server' : 'local',
+    agentControlPort: Number.isInteger(stored?.agentControlPort) ? Number(stored?.agentControlPort) : 17771,
+    subscriptionProxies: Array.isArray(stored?.subscriptionProxies) ? stored.subscriptionProxies : [],
     standaloneProxy
   }
 }
@@ -185,36 +382,88 @@ async function api(state: BrowserState, path: string, options: RequestInit = {})
   })
 }
 
-function orderedForState(state: BrowserState): Rule[] {
-  const remote = state.mode === 'agent' ? state.remote : []
-  const groups = state.mode === 'agent' ? state.groups : []
-  return effectiveBrowserRules(remote, groups, state.local)
+function orderedForState(state: BrowserState, agent: AgentStatus | null): Rule[] {
+  if (state.mode === 'agent') {
+    if (!agent) return []
+    return effectiveBrowserRules(
+      agent.remoteRules ?? [],
+      agent.remoteGroups ?? [],
+      agent.rules ?? [],
+      agent.localGroups ?? []
+    )
+  }
+  if (state.mode === 'subscription') {
+    return effectiveBrowserRules(state.remote, state.groups, state.local)
+  }
+  return effectiveBrowserRules([], [], state.local)
 }
 
-async function apply(state: BrowserState) {
-  const policy = orderedForState(state)
-  if (!state.enabled || state.routingMode === 'off') {
-    await chrome.proxy.settings.clear({ scope: 'regular' })
-  } else {
-    const settings = await chrome.proxy.settings.get({ incognito: false })
-    if (!['controllable_by_this_extension', 'controlled_by_this_extension'].includes(settings.levelOfControl)) {
-      throw new Error('Другой профиль или расширение управляет настройками прокси')
+async function clearBrowserProxy() {
+  await chrome.proxy.settings.clear({ scope: 'regular' })
+  const existing = await dnr.getDynamicRules()
+  if (existing.length) {
+    await dnr.updateDynamicRules({ removeRuleIds: existing.map(r => r.id), addRules: [] })
+  }
+}
+
+async function apply(state: BrowserState, agent: AgentStatus | null) {
+  const policy = orderedForState(state, agent)
+  const effectiveEnabled = state.mode === 'agent'
+    ? Boolean(agent?.enabled && agent.routingMode !== 'off')
+    : (state.enabled && state.routingMode !== 'off')
+
+  if (!effectiveEnabled) {
+    await clearBrowserProxy()
+    return
+  }
+
+  const settings = await chrome.proxy.settings.get({ incognito: false })
+  if (!['controllable_by_this_extension', 'controlled_by_this_extension'].includes(settings.levelOfControl)) {
+    throw new Error('Другой профиль или расширение управляет настройками прокси')
+  }
+
+  let script: string
+  if (state.mode === 'agent') {
+    if (!agent) {
+      await clearBrowserProxy()
+      return
     }
+    const originHost = agent.serverUrl ? new URL(agent.serverUrl).host : ''
+    script = buildPacScript({
+      mode: 'agent',
+      routingMode: agent.routingMode,
+      autoBaseRoute: agent.autoBaseRoute,
+      linked: Boolean(agent.linked && agent.revision),
+      rules: policy,
+      agentPort: agent.proxyPort || state.agentPort,
+      originHost
+    })
+  } else if (state.mode === 'subscription') {
     const originHost = state.origin ? new URL(state.origin).host : ''
-    const script = buildPacScript({
-      mode: state.mode,
+    script = buildPacScript({
+      mode: 'subscription',
       routingMode: state.routingMode,
       autoBaseRoute: state.autoBaseRoute,
-      linked: Boolean(state.key && state.revision),
       rules: policy,
       agentPort: state.agentPort,
       originHost,
+      subscriptionProxy: state.subscriptionProxies[0]
+    })
+  } else {
+    script = buildPacScript({
+      mode: 'standalone',
+      routingMode: state.routingMode,
+      autoBaseRoute: state.autoBaseRoute,
+      rules: policy,
+      agentPort: state.agentPort,
       standaloneProxy: state.standaloneProxy
     })
-    await chrome.proxy.settings.set({ value: { mode: 'pac_script', pacScript: { data: script, mandatory: true } }, scope: 'regular' })
   }
+
+  await chrome.proxy.settings.set({ value: { mode: 'pac_script', pacScript: { data: script, mandatory: true } }, scope: 'regular' })
+
   const existing = await dnr.getDynamicRules()
-  const active = state.enabled && state.routingMode !== 'off' && policy.some(r => r.action === 'BLOCK') ? policy : []
+  const active = policy.some(r => r.action === 'BLOCK') ? policy : []
   const addRules = active.map((rule, i): chrome.declarativeNetRequest.Rule => {
     const pattern = rule.pattern.replaceAll('.', '\\.')
     const domain = (rule.kind === 'suffix' ? '(?:[^./:]+\\.)*' : '') + pattern
@@ -228,13 +477,18 @@ async function apply(state: BrowserState) {
   await dnr.updateDynamicRules({ removeRuleIds: existing.map(r => r.id), addRules })
 }
 
-async function mutate(state: BrowserState, previous: BrowserState) {
-  try { await apply(state); await save(state) }
-  catch (e) { await apply(previous).catch(() => {}); throw e }
+async function mutate(state: BrowserState, previous: BrowserState, agent: AgentStatus | null = null) {
+  try {
+    await apply(state, agent)
+    await save(state)
+  } catch (e) {
+    await apply(previous, agent).catch(() => {})
+    throw e
+  }
 }
 
-async function sync(state: BrowserState) {
-  if (state.mode !== 'agent' || !state.origin) return
+async function syncSubscription(state: BrowserState) {
+  if (state.mode !== 'subscription' || !state.origin || !state.key) return
   const before = structuredClone(state)
   try {
     const headers: Record<string, string> = { 'X-HomeProxy-Version': chrome.runtime.getManifest().version }
@@ -246,6 +500,8 @@ async function sync(state: BrowserState) {
         mode: state.mode,
         routingMode: state.routingMode,
         autoBaseRoute: state.autoBaseRoute,
+        preferredScope: state.preferredScope,
+        agentControlPort: state.agentControlPort,
         agentPort: state.agentPort,
         standaloneProxy: state.standaloneProxy,
         origin: state.origin,
@@ -253,8 +509,15 @@ async function sync(state: BrowserState) {
         local: state.local,
         error: 'Доступ отозван. Отключите маршрут в расширении для обычного браузинга.'
       }
-      if (state.enabled) await chrome.proxy.settings.set({ value: { mode: 'fixed_servers',
-        rules: { singleProxy: { scheme: 'http', host: '127.0.0.1', port: 1 }, bypassList: ['<-loopback>'] } }, scope: 'regular' })
+      if (state.enabled) {
+        await chrome.proxy.settings.set({
+          value: {
+            mode: 'fixed_servers',
+            rules: { singleProxy: { scheme: 'http', host: '127.0.0.1', port: 1 }, bypassList: ['<-loopback>'] }
+          },
+          scope: 'regular'
+        })
+      }
       await save(next)
       Object.assign(state, next)
       return
@@ -263,11 +526,21 @@ async function sync(state: BrowserState) {
       if (!response.ok) throw new Error('Настройки сервера недоступны')
       const info = await response.json()
       if (info.api !== 1 || typeof info.deviceId !== 'string' || !Number.isSafeInteger(info.revision) ||
-          info.revision <= state.revision || !Array.isArray(info.rules) || info.rules.length > 300 ||
+          !Array.isArray(info.rules) || info.rules.length > 300 ||
           info.rules.some((r: Rule) => !r.id || !actions.has(r.action)) ||
-          (state.deviceId && state.deviceId !== info.deviceId)) throw new Error('Несовместимые настройки сервера')
+          (state.deviceId && state.deviceId !== info.deviceId)) {
+        throw new Error('Несовместимые настройки сервера')
+      }
       const groups = Array.isArray(info.groups) ? info.groups as ServiceGroup[] : []
-      Object.assign(state, { remote: info.rules, groups, revision: info.revision, deviceId: info.deviceId })
+      const proxies = Array.isArray(info.proxies) ? info.proxies as SubscriptionProxy[] : []
+      Object.assign(state, {
+        remote: info.rules,
+        groups,
+        revision: info.revision,
+        deviceId: info.deviceId,
+        canEditGlobal: Boolean(info.canEditGlobal),
+        subscriptionProxies: proxies
+      })
       await mutate(state, before)
     }
     state.online = true
@@ -275,9 +548,9 @@ async function sync(state: BrowserState) {
     const ack = await api(state, 'ack', { method: 'POST', body: JSON.stringify({ revision: state.revision }) })
     if (!ack.ok) throw new Error('Сервер не подтвердил версию')
     while (state.pending.length) {
-      const response = await api(state, 'personal-rules', { method: 'PUT', body: JSON.stringify(state.pending[0]) })
-      if (response.status === 409) throw new Error('Конфликт персонального правила. Синхронизируйте и выберите маршрут заново.')
-      if (!response.ok) throw new Error('Сервер отклонил персональное правило.')
+      const putRes = await api(state, 'personal-rules', { method: 'PUT', body: JSON.stringify(state.pending[0]) })
+      if (putRes.status === 409) throw new Error('Конфликт персонального правила. Синхронизируйте и выберите маршрут заново.')
+      if (!putRes.ok) throw new Error('Сервер отклонил персональное правило.')
       state.pending.shift()
       await save(state)
     }
@@ -307,6 +580,14 @@ function resolveSiteRoute(rule?: Rule): SiteRoute {
   if (rule.action === 'BLOCK') return 'block'
   if (rule.action === 'LOCAL_DIRECT' || rule.action === 'SERVER_DIRECT') return 'direct'
   return 'auto'
+}
+
+function resolveRuleSource(rule?: Rule): 'auto' | 'local' | 'personal' | 'shared' | 'locked' {
+  if (!rule) return 'auto'
+  if (rule.locked) return 'locked'
+  if (!rule.id) return 'local'
+  if (rule.userId) return 'personal'
+  return 'shared'
 }
 
 function parseConnectLink(raw: string, nested = false): { origin: string; token: string } {
@@ -339,76 +620,216 @@ function parseConnectLink(raw: string, nested = false): { origin: string; token:
   return { origin: url.origin, token: inviteToken }
 }
 
+function collectManagedRules(state: BrowserState, agent: AgentStatus | null): ManagedRuleItem[] {
+  const items: ManagedRuleItem[] = []
+  const remoteRules = state.mode === 'agent' ? (agent?.remoteRules ?? []) : state.mode === 'subscription' ? state.remote : []
+  const remoteGroups = state.mode === 'agent' ? (agent?.remoteGroups ?? []) : state.mode === 'subscription' ? state.groups : []
+  const localRules = state.mode === 'agent' ? (agent?.rules ?? []) : state.local
+  const localGroups = state.mode === 'agent' ? (agent?.localGroups ?? []) : []
+  const canEditGlobal = state.mode === 'agent' ? Boolean(agent?.canEditGlobal) : state.canEditGlobal
+
+  for (const r of localRules) {
+    if (r.kind !== 'domain' && r.kind !== 'suffix') continue
+    items.push({
+      key: `local:${r.kind}:${r.pattern}`,
+      scope: 'local',
+      kind: r.kind,
+      pattern: r.pattern,
+      action: r.action,
+      enabled: r.enabled !== false,
+      editable: true
+    })
+  }
+  for (const g of localGroups) {
+    for (const e of g.entries) {
+      if (e.kind !== 'domain' && e.kind !== 'suffix') continue
+      items.push({
+        key: `lgrp:${g.id ?? g.name}:${e.kind}:${e.pattern}`,
+        scope: 'local-group',
+        kind: e.kind,
+        pattern: e.pattern,
+        action: g.action,
+        enabled: g.enabled !== false && e.enabled !== false,
+        editable: true,
+        groupId: g.id,
+        groupName: g.name
+      })
+    }
+  }
+  for (const r of remoteRules) {
+    if (r.kind !== 'domain' && r.kind !== 'suffix') continue
+    const isPersonal = Boolean(r.userId && !r.locked)
+    items.push({
+      key: `rem:${r.id ?? r.pattern}:${r.kind}`,
+      scope: isPersonal ? 'personal' : 'server',
+      kind: r.kind,
+      pattern: r.pattern,
+      action: r.action,
+      enabled: r.enabled !== false,
+      editable: isPersonal,
+      id: r.id,
+      revision: r.revision
+    })
+  }
+  for (const g of remoteGroups) {
+    const isSharedEditable = Boolean(!g.locked && !g.userId && canEditGlobal)
+    for (const e of g.entries) {
+      if (e.kind !== 'domain' && e.kind !== 'suffix') continue
+      items.push({
+        key: `rgrp:${g.id ?? g.name}:${e.kind}:${e.pattern}`,
+        scope: isSharedEditable ? 'shared-group' : 'server',
+        kind: e.kind,
+        pattern: e.pattern,
+        action: g.action,
+        enabled: g.enabled !== false && e.enabled !== false,
+        editable: isSharedEditable,
+        groupId: g.id,
+        groupName: g.name,
+        revision: g.revision
+      })
+    }
+  }
+  return items
+}
+
+function findSharedGroupForHost(groups: ServiceGroup[], host: string): ServiceGroup | undefined {
+  return groups.find(g => !g.locked && !g.userId && (
+    g.name.toLowerCase() === host ||
+    g.entries.some(e => e.pattern === host && (e.kind === 'domain' || e.kind === 'suffix'))
+  ))
+}
+
 async function handle(input: Incoming) {
   let state = await load()
-  let agentDetected = state.mode === 'agent' ? await detectLocalAgent(state.agentPort) : false
+  const initialProbe = state.mode === 'agent'
+    ? await probeAgentBridge(state.agentControlPort)
+    : { agent: null, controlPort: state.agentControlPort, outdated: false }
+  let agent: AgentStatus | null = initialProbe.agent
+  let resolvedControlPort = initialProbe.controlPort
+  let agentOutdated = initialProbe.outdated
+  if (agent && resolvedControlPort !== state.agentControlPort) {
+    state.agentControlPort = resolvedControlPort
+    await save(state)
+  }
+  const missingAgentMessage = () => agentOutdated
+    ? 'ПК-агент запущен, но его версия устарела — обновите HomeProxy на ПК'
+    : 'Локальный ПК-агент не запущен'
+  let updateActionResult: { action: 'reloading' | 'download'; message: string } | undefined
 
-  if (input.command === 'connect') {
+  if (input.command === 'check-update') {
+    await checkExtensionUpdate(true)
+  } else if (input.command === 'apply-update') {
+    const cached = await checkExtensionUpdate(false)
+    updateActionResult = await applyExtensionUpdate(cached)
+  } else if (input.command === 'connect') {
     const parsed = parseConnectLink(input.link ?? '')
     const candidate: BrowserState = {
       ...initial,
-      mode: 'agent',
+      mode: 'subscription',
       routingMode: state.routingMode,
       autoBaseRoute: state.autoBaseRoute,
+      preferredScope: state.preferredScope,
+      agentControlPort: state.agentControlPort,
       agentPort: state.agentPort,
       standaloneProxy: state.standaloneProxy,
       origin: parsed.origin,
       key: token(),
       local: state.local
     }
-    const response = await api(candidate, 'connect', { method: 'POST',
-      body: JSON.stringify({ token: parsed.token, deviceKey: candidate.key, transport: 'browser' }) })
+    const response = await api(candidate, 'connect', {
+      method: 'POST',
+      body: JSON.stringify({ token: parsed.token, deviceKey: candidate.key, transport: 'browser' })
+    })
     if (!response.ok) throw new Error('Ссылка просрочена, уже использована или выдана для другого клиента')
     state = candidate
     await save(state)
-    await sync(state)
+    await syncSubscription(state)
+    agent = null
   } else if (input.command === 'set-mode') {
-    if (input.mode !== 'agent' && input.mode !== 'standalone') throw new Error('Неверный режим')
+    if (input.mode !== 'agent' && input.mode !== 'subscription' && input.mode !== 'standalone') {
+      throw new Error('Неверный режим')
+    }
     if (input.mode !== state.mode) {
       const previous = structuredClone(state)
       state.mode = input.mode
       state.error = ''
-      agentDetected = state.mode === 'agent' ? await detectLocalAgent(state.agentPort) : false
-      const ready = input.mode === 'agent'
-        ? Boolean((state.key && state.revision) || agentDetected)
-        : Boolean(state.standaloneProxy.host.trim() && state.standaloneProxy.port > 0)
-      if (!ready) {
-        state.enabled = false
-        state.routingMode = 'off'
+      if (state.mode === 'agent') {
+        const probe = await probeAgentBridge(state.agentControlPort)
+        agent = probe.agent
+        resolvedControlPort = probe.controlPort
+        agentOutdated = probe.outdated
+        if (agent) state.agentControlPort = resolvedControlPort
+      } else {
+        agent = null
+        agentOutdated = false
+      }
+      if (state.mode === 'subscription') {
+        const ready = Boolean(state.key && state.revision && state.subscriptionProxies.length > 0)
+        if (!ready) {
+          state.enabled = false
+          state.routingMode = 'off'
+        }
+      } else if (state.mode === 'standalone') {
+        const ready = Boolean(state.standaloneProxy.host.trim() && state.standaloneProxy.port > 0)
+        if (!ready) {
+          state.enabled = false
+          state.routingMode = 'off'
+        }
+      }
+      await mutate(state, previous, agent)
+    }
+  } else if (input.command === 'set-preferred-scope') {
+    const nextScope = input.preferredScope === 'server' ? 'server' : 'local'
+    state.preferredScope = nextScope
+    await save(state)
+  } else if (input.command === 'set-routing-mode') {
+    const nextRouting = input.routingMode ?? (state.mode === 'agent' ? (agent?.routingMode ?? 'off') : state.routingMode)
+    if (!['off', 'auto', 'all'].includes(nextRouting)) throw new Error('Неверный режим маршрутизации')
+    const nextBase = input.autoBaseRoute ?? (state.mode === 'agent' ? (agent?.autoBaseRoute ?? 'direct') : state.autoBaseRoute)
+    if (nextBase !== 'direct' && nextBase !== 'proxy') throw new Error('Неверный базовый маршрут')
+
+    if (state.mode === 'agent') {
+      if (!agent) throw new Error(missingAgentMessage())
+      agent = await callAgentBridge(resolvedControlPort, 'quick-mode', { mode: nextRouting, baseRoute: nextBase })
+      await apply(state, agent)
+    } else {
+      const enabling = nextRouting !== 'off'
+      if (enabling) {
+        if (state.mode === 'subscription') {
+          if (!(state.key && state.revision)) throw new Error('Сначала подключите подписку по ссылке')
+          if (!state.subscriptionProxies.length) throw new Error('В подписке не назначен прокси для работы без агента')
+        }
+        if (state.mode === 'standalone') {
+          validStandalone(state.standaloneProxy)
+        }
+      }
+      const previous = structuredClone(state)
+      state.routingMode = nextRouting
+      state.autoBaseRoute = nextBase
+      state.enabled = enabling
+      if (state.mode === 'standalone') {
+        state.standaloneProxy.defaultDirect = nextBase === 'direct'
       }
       await mutate(state, previous)
     }
-  } else if (input.command === 'set-routing-mode') {
-    const nextRouting = input.routingMode ?? state.routingMode
-    if (!['off', 'auto', 'all'].includes(nextRouting)) throw new Error('Неверный режим маршрутизации')
-    const nextBase = input.autoBaseRoute ?? state.autoBaseRoute
-    if (nextBase !== 'direct' && nextBase !== 'proxy') throw new Error('Неверный базовый маршрут')
-    const enabling = nextRouting !== 'off'
-    if (enabling) {
-      if (state.mode === 'agent' && !(state.key && state.revision) && !agentDetected) {
-        throw new Error('Запустите локальный ПК-агент или подключите подписку')
-      }
-      if (state.mode === 'standalone') {
-        validStandalone(state.standaloneProxy)
-      }
-    }
-    const previous = structuredClone(state)
-    state.routingMode = nextRouting
-    state.autoBaseRoute = nextBase
-    state.enabled = enabling
-    if (state.mode === 'standalone') {
-      state.standaloneProxy.defaultDirect = nextBase === 'direct'
-    }
-    await mutate(state, previous)
   } else if (input.command === 'set-agent-port') {
-    const port = Number(input.agentPort)
-    if (!Number.isInteger(port) || port < 1024 || port > 65531) {
-      throw new Error('Порт агента должен быть от 1024 до 65531')
+    const controlPort = Number(input.agentControlPort ?? input.agentPort)
+    if (!Number.isInteger(controlPort) || controlPort < 1024 || controlPort > 65531) {
+      throw new Error('Порт контроллера агента должен быть от 1024 до 65531')
     }
     const previous = structuredClone(state)
-    state.agentPort = port
-    await mutate(state, previous)
-    agentDetected = state.mode === 'agent' ? await detectLocalAgent(state.agentPort) : false
+    state.agentControlPort = controlPort
+    if (state.mode === 'agent') {
+      const probe = await probeAgentBridge(controlPort)
+      agent = probe.agent
+      resolvedControlPort = probe.controlPort
+      agentOutdated = probe.outdated
+      if (agent) state.agentControlPort = resolvedControlPort
+    } else {
+      agent = null
+      agentOutdated = false
+    }
+    await mutate(state, previous, agent)
   } else if (input.command === 'save-standalone') {
     const p = input.standaloneProxy
     if (!p) throw new Error('Укажите настройки прокси')
@@ -426,34 +847,28 @@ async function handle(input: Incoming) {
     state.autoBaseRoute = nextProxy.defaultDirect ? 'direct' : 'proxy'
     state.error = ''
     await mutate(state, previous)
-  } else if (input.command === 'enable') {
-    if (input.enabled) {
-      if (state.mode === 'agent' && !(state.key && state.revision) && !agentDetected) {
-        throw new Error('Сначала получите настройки сервера или запустите локальный агент')
-      }
-      if (state.mode === 'standalone') {
-        validStandalone(state.standaloneProxy)
-      }
+  } else if (input.command === 'sync') {
+    if (state.mode === 'agent') {
+      if (!agent) throw new Error(missingAgentMessage())
+      agent = await callAgentBridge(resolvedControlPort, 'sync')
+      await apply(state, agent)
+    } else if (state.mode === 'subscription' && state.key) {
+      await syncSubscription(state)
     }
-    const previous = structuredClone(state)
-    state.enabled = Boolean(input.enabled)
-    state.routingMode = state.enabled ? (state.routingMode === 'off' ? 'auto' : state.routingMode) : 'off'
-    await mutate(state, previous)
-  } else if (input.command === 'sync' && state.mode === 'agent' && state.key) {
-    await sync(state)
   } else if (input.command === 'forget') {
     const previous = structuredClone(state)
     state = {
       ...initial,
       mode: state.mode,
-      routingMode: agentDetected ? state.routingMode : 'off',
+      routingMode: state.mode === 'subscription' ? 'off' : state.routingMode,
       autoBaseRoute: state.autoBaseRoute,
-      enabled: agentDetected ? state.enabled : false,
+      preferredScope: state.preferredScope,
+      agentControlPort: state.agentControlPort,
       agentPort: state.agentPort,
       standaloneProxy: state.standaloneProxy,
       local: state.local
     }
-    await mutate(state, previous)
+    await mutate(state, previous, agent)
   } else if (input.command === 'set-site-route') {
     const host = (input.host ?? '').toLowerCase().replace(/\.$/, '')
     if (!validDomain(host)) throw new Error('Некорректный домен')
@@ -461,76 +876,381 @@ async function handle(input: Incoming) {
     if (!routeChoice || !['auto', 'proxy', 'direct', 'block'].includes(routeChoice)) {
       throw new Error('Неверный маршрут сайта')
     }
-    const previous = structuredClone(state)
     const mappedAction: Action = routeChoice === 'proxy' ? 'PROXY'
       : routeChoice === 'direct' ? 'LOCAL_DIRECT'
         : routeChoice === 'block' ? 'BLOCK'
           : 'INHERIT'
-    state.local = state.local.filter(r => r.pattern !== host)
-    if (mappedAction !== 'INHERIT') {
-      state.local.push({ kind: 'domain', pattern: host, action: mappedAction, enabled: true })
+    const scope: RuleScope = state.mode === 'standalone'
+      ? 'local'
+      : (input.ruleScope ?? state.preferredScope)
+    state.preferredScope = scope
+
+    if (state.mode === 'agent') {
+      if (!agent) throw new Error(missingAgentMessage())
+      if (scope === 'server') {
+        if (!agent.linked) throw new Error('Локальный агент не подключён к серверу')
+        if (agent.canEditGlobal) {
+          const existing = findSharedGroupForHost(agent.remoteGroups ?? [], host)
+          if (mappedAction === 'INHERIT') {
+            if (existing?.id) {
+              const remaining = existing.entries.filter(e => e.pattern !== host)
+              agent = remaining.length
+                ? await callAgentBridge(resolvedControlPort, 'save-shared-group', { ...existing, entries: remaining })
+                : await callAgentBridge(resolvedControlPort, 'delete-shared-group', { id: existing.id })
+            }
+          } else {
+            const payload: ServiceGroup = existing
+              ? {
+                  ...existing,
+                  action: mappedAction,
+                  enabled: true,
+                  entries: existing.entries.some(e => e.pattern === host)
+                    ? existing.entries.map(e => e.pattern === host ? { ...e, enabled: true } : e)
+                    : [...existing.entries, { kind: 'suffix', pattern: host, enabled: true }]
+                }
+              : {
+                  name: host,
+                  action: mappedAction,
+                  enabled: true,
+                  entries: [{ kind: 'suffix', pattern: host, enabled: true }]
+                }
+            agent = await callAgentBridge(resolvedControlPort, 'save-shared-group', payload)
+          }
+        } else {
+          if (mappedAction === 'INHERIT') {
+            const existing = (agent.remoteRules ?? []).find(r => r.userId && !r.locked && r.pattern === host)
+            if (existing?.id) {
+              agent = await callAgentBridge(resolvedControlPort, 'delete-personal-rule', { id: existing.id })
+            }
+          } else {
+            const rev = (agent.remoteRules ?? []).find(r => r.userId && r.pattern === host && r.kind === 'suffix')?.revision ?? 0
+            agent = await callAgentBridge(resolvedControlPort, 'personal-rule', {
+              kind: 'suffix',
+              pattern: host,
+              action: mappedAction,
+              enabled: true,
+              revision: rev
+            })
+          }
+        }
+      } else {
+        if (mappedAction === 'INHERIT') {
+          const matching = (agent.rules ?? []).filter(r => r.pattern === host && (r.kind === 'domain' || r.kind === 'suffix'))
+          for (const item of matching) {
+            agent = await callAgentBridge(resolvedControlPort, 'local-rule', {
+              kind: item.kind,
+              pattern: host,
+              action: 'INHERIT',
+              enabled: true
+            })
+          }
+          if (!matching.length) {
+            agent = await callAgentBridge(resolvedControlPort, 'local-rule', {
+              kind: 'suffix',
+              pattern: host,
+              action: 'INHERIT',
+              enabled: true
+            })
+          }
+        } else {
+          const exactDomain = (agent.rules ?? []).find(r => r.kind === 'domain' && r.pattern === host)
+          if (exactDomain) {
+            agent = await callAgentBridge(resolvedControlPort, 'local-rule', {
+              kind: 'domain',
+              pattern: host,
+              action: 'INHERIT',
+              enabled: true
+            })
+          }
+          agent = await callAgentBridge(resolvedControlPort, 'local-rule', {
+            kind: 'suffix',
+            pattern: host,
+            action: mappedAction,
+            enabled: true
+          })
+        }
+      }
+      await save(state)
+      await apply(state, agent)
+    } else if (state.mode === 'subscription' && scope === 'server') {
+      if (!state.key) throw new Error('Сначала подключите подписку в настройках')
+      if (state.canEditGlobal) {
+        const existing = findSharedGroupForHost(state.groups, host)
+        if (mappedAction === 'INHERIT') {
+          if (existing?.id) {
+            const remaining = existing.entries.filter(e => e.pattern !== host)
+            if (remaining.length) {
+              const res = await api(state, 'shared-groups', {
+                method: 'PUT',
+                body: JSON.stringify({ ...existing, entries: remaining })
+              })
+              if (!res.ok) throw new Error('Не удалось обновить общий ресурс на сервере')
+            } else {
+              const res = await api(state, `shared-groups/${encodeURIComponent(existing.id)}`, { method: 'DELETE' })
+              if (!res.ok && res.status !== 404) throw new Error('Не удалось удалить общий ресурс на сервере')
+            }
+          }
+        } else {
+          const payload: ServiceGroup = existing
+            ? {
+                ...existing,
+                action: mappedAction,
+                enabled: true,
+                entries: existing.entries.some(e => e.pattern === host)
+                  ? existing.entries.map(e => e.pattern === host ? { ...e, enabled: true } : e)
+                  : [...existing.entries, { kind: 'suffix', pattern: host, enabled: true }]
+              }
+            : {
+                name: host,
+                action: mappedAction,
+                enabled: true,
+                entries: [{ kind: 'suffix', pattern: host, enabled: true }]
+              }
+          const res = await api(state, 'shared-groups', { method: 'PUT', body: JSON.stringify(payload) })
+          if (!res.ok) throw new Error('Сервер отклонил сохранение общего ресурса')
+        }
+      } else {
+        if (mappedAction === 'INHERIT') {
+          const existing = state.remote.find(r => r.userId && !r.locked && r.pattern === host)
+          if (existing?.id) {
+            const res = await api(state, `personal-rules/${encodeURIComponent(existing.id)}`, { method: 'DELETE' })
+            if (!res.ok && res.status !== 404) throw new Error('Сервер не принял удаление правила')
+          }
+        } else {
+          const rev = state.remote.find(r => r.userId && r.pattern === host && r.kind === 'suffix')?.revision ?? 0
+          state.pending = state.pending.filter(r => r.pattern !== host || r.kind !== 'suffix')
+          state.pending.push({ kind: 'suffix', pattern: host, action: mappedAction, enabled: true, revision: rev })
+        }
+      }
+      await save(state)
+      await syncSubscription(state)
+    } else {
+      const previous = structuredClone(state)
+      state.local = state.local.filter(r => r.pattern !== host)
+      if (mappedAction !== 'INHERIT') {
+        state.local.push({ kind: 'suffix', pattern: host, action: mappedAction, enabled: true })
+      }
+      await mutate(state, previous)
     }
-    await mutate(state, previous)
   } else if (input.command === 'rule') {
-    const { action, scope, domains, includeSubdomains } = input
+    const { action, domains, includeSubdomains } = input
     if (!action || !actions.has(action) || !domains?.length || domains.length > 60 || domains.some(d => !validDomain(d))) {
       throw new Error('Укажите корректные домены и маршрут')
     }
-    const previous = structuredClone(state)
-    const effectiveScope = state.mode === 'standalone' ? 'LOCAL' : scope
-    for (const pattern of domains) {
-      const kind = includeSubdomains ? 'suffix' : 'domain'
-      const rule: Rule = { kind, pattern, action, enabled: true }
-      if (effectiveScope === 'PERSONAL') {
-        if (!state.key) throw new Error('Сначала подключите подписку в настройках')
-        rule.revision = state.remote.find(r => r.userId && r.pattern === pattern && r.kind === kind)?.revision ?? 0
-        state.pending = state.pending.filter(r => r.pattern !== pattern || r.kind !== kind)
-        state.pending.push(rule)
+    const scope: RuleScope = state.mode === 'standalone'
+      ? 'local'
+      : (input.ruleScope ?? (input.scope === 'PERSONAL' ? 'server' : state.preferredScope))
+    state.preferredScope = scope
+    const kind = includeSubdomains ? 'suffix' : 'domain'
+
+    if (state.mode === 'agent') {
+      if (!agent) throw new Error(missingAgentMessage())
+      const groupName = domains[0]
+      const entries = domains.map(pattern => ({ kind, pattern, enabled: true }))
+      if (scope === 'server') {
+        if (!agent.linked) throw new Error('Локальный агент не подключён к серверу')
+        if (agent.canEditGlobal) {
+          agent = await callAgentBridge(resolvedControlPort, 'save-shared-group', {
+            name: groupName,
+            action,
+            enabled: true,
+            entries
+          })
+        } else {
+          for (const pattern of domains) {
+            const rev = (agent.remoteRules ?? []).find(r => r.userId && r.pattern === pattern && r.kind === kind)?.revision ?? 0
+            agent = await callAgentBridge(resolvedControlPort, 'personal-rule', {
+              kind,
+              pattern,
+              action,
+              enabled: true,
+              revision: rev
+            })
+          }
+        }
       } else {
+        agent = await callAgentBridge(resolvedControlPort, 'save-local-group', {
+          name: groupName,
+          action,
+          enabled: true,
+          entries
+        })
+      }
+      await save(state)
+      await apply(state, agent)
+    } else if (state.mode === 'subscription' && scope === 'server') {
+      if (!state.key) throw new Error('Сначала подключите подписку в настройках')
+      if (state.canEditGlobal) {
+        const res = await api(state, 'shared-groups', {
+          method: 'PUT',
+          body: JSON.stringify({
+            name: domains[0],
+            action,
+            enabled: true,
+            entries: domains.map(pattern => ({ kind, pattern, enabled: true }))
+          })
+        })
+        if (!res.ok) throw new Error('Сервер отклонил сохранение общего ресурса')
+      } else {
+        for (const pattern of domains) {
+          const rev = state.remote.find(r => r.userId && r.pattern === pattern && r.kind === kind)?.revision ?? 0
+          state.pending = state.pending.filter(r => r.pattern !== pattern || r.kind !== kind)
+          state.pending.push({ kind, pattern, action, enabled: true, revision: rev })
+        }
+        if (state.pending.length > 100) throw new Error('Достигнут предел очереди отправки')
+      }
+      await save(state)
+      await syncSubscription(state)
+    } else {
+      const previous = structuredClone(state)
+      for (const pattern of domains) {
+        const rule: Rule = { kind, pattern, action, enabled: true }
         state.local = state.local.filter(r => r.pattern !== pattern || r.kind !== kind)
         if (action !== 'INHERIT') state.local.push(rule)
       }
-    }
-    if (state.local.length > 300 || state.pending.length > 100) throw new Error('Достигнут предел локальных правил или очереди')
-    await mutate(state, previous)
-    if (effectiveScope === 'PERSONAL') await sync(state)
-  } else if (input.command === 'cycle-local-rule') {
-    const previous = structuredClone(state)
-    const rule = state.local.find(r => r.kind === input.kind && r.pattern === input.pattern)
-    if (rule) {
-      const order: Action[] = ['PROXY', 'LOCAL_DIRECT', 'BLOCK']
-      const idx = order.indexOf(rule.action)
-      rule.action = order[(idx + 1) % order.length]
+      if (state.local.length > 300) throw new Error('Достигнут предел локальных правил')
       await mutate(state, previous)
     }
-  } else if (input.command === 'toggle-local-rule') {
-    const previous = structuredClone(state)
-    const rule = state.local.find(r => r.kind === input.kind && r.pattern === input.pattern)
-    if (rule) {
-      rule.enabled = rule.enabled === false
+  } else if (input.command === 'cycle-rule' || input.command === 'toggle-rule' || input.command === 'delete-rule') {
+    const order: Action[] = ['PROXY', 'LOCAL_DIRECT', 'BLOCK']
+    const nextAction = (curr: Action) => order[(order.indexOf(curr) + 1) % order.length]
+    const op = input.command
+
+    if (state.mode === 'agent') {
+      if (!agent) throw new Error(missingAgentMessage())
+      if (input.itemScope === 'local') {
+        const found = (agent.rules ?? []).find(r => r.kind === input.kind && r.pattern === input.pattern)
+        if (found) {
+          const next = op === 'delete-rule'
+            ? { ...found, action: 'INHERIT' as Action }
+            : op === 'toggle-rule'
+              ? { ...found, enabled: found.enabled === false }
+              : { ...found, action: nextAction(found.action) }
+          agent = await callAgentBridge(resolvedControlPort, 'local-rule', next)
+        }
+      } else if (input.itemScope === 'local-group') {
+        const grp = (agent.localGroups ?? []).find(g => (g.id ?? g.name) === input.groupId || g.name === input.groupId)
+        if (grp) {
+          if (op === 'delete-rule') {
+            const remaining = grp.entries.filter(e => !(e.kind === input.kind && e.pattern === input.pattern))
+            agent = remaining.length
+              ? await callAgentBridge(resolvedControlPort, 'save-local-group', { ...grp, entries: remaining })
+              : await callAgentBridge(resolvedControlPort, 'delete-local-group', { id: grp.id })
+          } else if (op === 'toggle-rule') {
+            agent = await callAgentBridge(resolvedControlPort, 'save-local-group', { ...grp, enabled: grp.enabled === false })
+          } else {
+            agent = await callAgentBridge(resolvedControlPort, 'save-local-group', { ...grp, action: nextAction(grp.action) })
+          }
+        }
+      } else if (input.itemScope === 'personal') {
+        const found = (agent.remoteRules ?? []).find(r => r.id === input.id)
+        if (found) {
+          if (op === 'delete-rule' && found.id) {
+            agent = await callAgentBridge(resolvedControlPort, 'delete-personal-rule', { id: found.id })
+          } else {
+            const next = op === 'toggle-rule'
+              ? { ...found, enabled: found.enabled === false }
+              : { ...found, action: nextAction(found.action) }
+            agent = await callAgentBridge(resolvedControlPort, 'personal-rule', next)
+          }
+        }
+      } else if (input.itemScope === 'shared-group') {
+        const grp = (agent.remoteGroups ?? []).find(g => (g.id ?? g.name) === input.groupId || g.name === input.groupId)
+        if (grp) {
+          if (op === 'delete-rule') {
+            const remaining = grp.entries.filter(e => !(e.kind === input.kind && e.pattern === input.pattern))
+            agent = remaining.length
+              ? await callAgentBridge(resolvedControlPort, 'save-shared-group', { ...grp, entries: remaining })
+              : await callAgentBridge(resolvedControlPort, 'delete-shared-group', { id: grp.id })
+          } else if (op === 'toggle-rule') {
+            agent = await callAgentBridge(resolvedControlPort, 'save-shared-group', { ...grp, enabled: grp.enabled === false })
+          } else {
+            agent = await callAgentBridge(resolvedControlPort, 'save-shared-group', { ...grp, action: nextAction(grp.action) })
+          }
+        }
+      }
+      await apply(state, agent)
+    } else if (state.mode === 'subscription' && input.itemScope === 'shared-group' && state.canEditGlobal) {
+      const grp = state.groups.find(g => (g.id ?? g.name) === input.groupId || g.name === input.groupId)
+      if (grp) {
+        if (op === 'delete-rule') {
+          const remaining = grp.entries.filter(e => !(e.kind === input.kind && e.pattern === input.pattern))
+          if (remaining.length) {
+            await api(state, 'shared-groups', { method: 'PUT', body: JSON.stringify({ ...grp, entries: remaining }) })
+          } else if (grp.id) {
+            await api(state, `shared-groups/${encodeURIComponent(grp.id)}`, { method: 'DELETE' })
+          }
+        } else if (op === 'toggle-rule') {
+          await api(state, 'shared-groups', { method: 'PUT', body: JSON.stringify({ ...grp, enabled: grp.enabled === false }) })
+        } else {
+          await api(state, 'shared-groups', { method: 'PUT', body: JSON.stringify({ ...grp, action: nextAction(grp.action) }) })
+        }
+        await syncSubscription(state)
+      }
+    } else if (state.mode === 'subscription' && input.itemScope === 'personal') {
+      const found = state.remote.find(r => r.id === input.id)
+      if (found) {
+        if (op === 'delete-rule' && found.id) {
+          await api(state, `personal-rules/${encodeURIComponent(found.id)}`, { method: 'DELETE' })
+        } else {
+          const next = op === 'toggle-rule'
+            ? { ...found, enabled: found.enabled === false }
+            : { ...found, action: nextAction(found.action) }
+          state.pending = state.pending.filter(r => r.pattern !== next.pattern || r.kind !== next.kind)
+          state.pending.push(next)
+          await save(state)
+        }
+        await syncSubscription(state)
+      }
+    } else {
+      const previous = structuredClone(state)
+      if (op === 'delete-rule') {
+        state.local = state.local.filter(r => !(r.kind === input.kind && r.pattern === input.pattern))
+      } else {
+        const rule = state.local.find(r => r.kind === input.kind && r.pattern === input.pattern)
+        if (rule) {
+          if (op === 'toggle-rule') rule.enabled = rule.enabled === false
+          else rule.action = nextAction(rule.action)
+        }
+      }
       await mutate(state, previous)
     }
-  } else if (input.command === 'delete-local-rule') {
-    const previous = structuredClone(state)
-    state.local = state.local.filter(r => !(r.kind === input.kind && r.pattern === input.pattern))
-    await mutate(state, previous)
-  } else if (input.command === 'status' && state.enabled && (state.mode === 'standalone' || state.key || agentDetected)) {
-    const settings = await chrome.proxy.settings.get({ incognito: false })
-    if (settings.levelOfControl !== 'controlled_by_this_extension') state.error = 'Прокси контролируется другим расширением или политикой браузера'
+  } else if (input.command === 'status') {
+    if (state.mode === 'agent') {
+      await apply(state, agent)
+    } else if (state.enabled && (state.mode === 'standalone' || (state.key && state.subscriptionProxies.length))) {
+      const settings = await chrome.proxy.settings.get({ incognito: false })
+      if (settings.levelOfControl !== 'controlled_by_this_extension') {
+        state.error = 'Прокси контролируется другим расширением или политикой браузера'
+      }
+    }
   }
 
-  const current = orderedForState(state).find(rule => matchesRule(rule, input.host ?? ''))
+  const effectivePolicy = orderedForState(state, agent)
+  const current = effectivePolicy.find(rule => matchesRule(rule, input.host ?? ''))
   const cachedUpdate = await readUpdateCache()
-  const currentVersion = chrome.runtime.getManifest().version
-  const updateAvailable = cachedUpdate?.latestVersion && compareVersions(cachedUpdate.latestVersion, currentVersion) > 0
-    ? { version: cachedUpdate.latestVersion, url: cachedUpdate.releaseUrl || RELEASE_PAGE_URL }
-    : null
+  const update = buildUpdateInfo(cachedUpdate)
+
+  const routingMode = state.mode === 'agent' ? (agent?.routingMode ?? 'off') : state.routingMode
+  const autoBaseRoute = state.mode === 'agent' ? (agent?.autoBaseRoute ?? 'direct') : state.autoBaseRoute
+  const enabled = state.mode === 'agent' ? Boolean(agent?.enabled && routingMode !== 'off') : state.enabled
+  const online = state.mode === 'agent' ? Boolean(agent?.online) : state.online
+  const linked = state.mode === 'agent' ? Boolean(agent?.linked) : Boolean(state.key)
+  const canEditGlobal = state.mode === 'agent' ? Boolean(agent?.canEditGlobal) : state.canEditGlobal
+  const revision = state.mode === 'agent' ? Number(agent?.revision ?? 0) : state.revision
+  const pending = state.mode === 'agent' ? (agent?.pending?.length ?? 0) : state.pending.length
+  const error = state.mode === 'agent' ? (agent?.error ?? '') : state.error
+
   return {
     mode: state.mode,
-    routingMode: state.routingMode,
-    autoBaseRoute: state.autoBaseRoute,
-    agentDetected,
-    agentPort: state.agentPort,
+    routingMode,
+    autoBaseRoute,
+    preferredScope: state.preferredScope,
+    agentConnected: Boolean(agent),
+    agentOutdated: !agent && agentOutdated,
+    agentControlPort: state.agentControlPort,
+    agentPort: agent?.proxyPort ?? state.agentPort,
+    agentTun: Boolean(agent?.tun),
     standaloneProxy: {
       scheme: state.standaloneProxy.scheme,
       host: state.standaloneProxy.host,
@@ -539,17 +1259,28 @@ async function handle(input: Incoming) {
       hasPassword: Boolean(state.standaloneProxy.password),
       defaultDirect: state.standaloneProxy.defaultDirect
     },
-    linked: Boolean(state.key),
-    enabled: state.enabled,
-    online: state.online,
-    revision: state.revision,
-    pending: state.pending.length,
-    error: state.error,
+    subscriptionProxy: state.subscriptionProxies[0]
+      ? {
+          name: state.subscriptionProxies[0].name,
+          host: state.subscriptionProxies[0].host,
+          port: state.subscriptionProxies[0].port,
+          tls: state.subscriptionProxies[0].tls
+        }
+      : null,
+    linked,
+    canEditGlobal,
+    enabled,
+    online,
+    revision,
+    pending,
+    error,
     rule: current,
     siteRoute: resolveSiteRoute(current),
-    localRules: state.local,
+    siteRuleSource: resolveRuleSource(current),
+    managedRules: collectManagedRules(state, agent),
     resources: [...(observed.get(input.tabId ?? -1)?.values() ?? [])],
-    updateAvailable
+    update,
+    updateActionResult
   }
 }
 
@@ -561,24 +1292,41 @@ function serialize(work: () => Promise<unknown>) {
 
 chrome.runtime.onMessage.addListener((input: Incoming, sender, respond) => {
   if (sender.id !== chrome.runtime.id || !sender.url?.startsWith(chrome.runtime.getURL('popup.html'))) return false
-  void serialize(() => handle(input)).then(value => respond({ value }), e => respond({ error: e instanceof Error ? e.message : 'Ошибка расширения' }))
+  void (async () => {
+    try {
+      const value = await serialize(() => handle(input))
+      respond({ value })
+    } catch (e) {
+      respond({ error: e instanceof Error ? e.message : 'Ошибка расширения' })
+    }
+  })()
   return true
 })
+
 chrome.runtime.onInstalled.addListener(() => {
   void storage.setAccessLevel({ accessLevel: 'TRUSTED_CONTEXTS' })
   void chrome.alarms.create('sync', { periodInMinutes: 1 })
-  void load()
-  void checkExtensionUpdate()
+  void serialize(() => handle({ command: 'status' }))
+  void checkExtensionUpdate(false)
 })
+
 chrome.runtime.onStartup.addListener(() => {
   void chrome.alarms.create('sync', { periodInMinutes: 1 })
-  void load()
-  void checkExtensionUpdate()
+  void serialize(() => handle({ command: 'status' }))
+  void checkExtensionUpdate(false)
 })
+
 chrome.alarms.onAlarm.addListener(alarm => {
   if (alarm.name === 'sync') {
-    void serialize(() => handle({ command: 'sync' }))
-    void checkExtensionUpdate()
+    void serialize(async () => {
+      const state = await load()
+      if (state.mode === 'agent') {
+        await handle({ command: 'status' })
+      } else if (state.mode === 'subscription' && state.key) {
+        await handle({ command: 'sync' })
+      }
+    })
+    void checkExtensionUpdate(false)
   }
 })
 
@@ -599,6 +1347,7 @@ function observe(info: { tabId: number; url: string; type: string }, failed: boo
     forTab.set(domain, { domain, failed, types: [info.type] })
   }
 }
+
 const filter = { urls: ['http://*/*', 'https://*/*'] }
 chrome.webRequest.onBeforeRequest.addListener(info => { observe(info, false); return undefined }, filter)
 chrome.webRequest.onErrorOccurred.addListener(info => observe(info, true), filter)
@@ -609,20 +1358,33 @@ chrome.webRequest.onAuthRequired.addListener(
       callback?.({})
       return
     }
-    void load().then(state => {
-      if (!state.enabled || state.mode !== 'standalone' || !state.standaloneProxy.username || retriedAuth.has(details.requestId)) {
-        callback?.({})
-        return
-      }
-      if (retriedAuth.size > 100) retriedAuth.clear()
-      retriedAuth.add(details.requestId)
-      callback?.({
-        authCredentials: {
-          username: state.standaloneProxy.username,
-          password: state.standaloneProxy.password
+    void (async () => {
+      try {
+        const state = await load()
+        if (!state.enabled || retriedAuth.has(details.requestId)) {
+          callback?.({})
+          return
         }
-      })
-    }).catch(() => callback?.({}))
+        let username = ''
+        let password = ''
+        if (state.mode === 'standalone') {
+          username = state.standaloneProxy.username
+          password = state.standaloneProxy.password
+        } else if (state.mode === 'subscription' && state.subscriptionProxies[0]?.username) {
+          username = state.subscriptionProxies[0].username ?? ''
+          password = state.subscriptionProxies[0].password ?? ''
+        }
+        if (!username) {
+          callback?.({})
+          return
+        }
+        if (retriedAuth.size > 100) retriedAuth.clear()
+        retriedAuth.add(details.requestId)
+        callback?.({ authCredentials: { username, password } })
+      } catch {
+        callback?.({})
+      }
+    })()
   },
   filter,
   ['asyncBlocking']

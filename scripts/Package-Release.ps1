@@ -71,9 +71,25 @@ function Get-Artifact([string]$File, [string]$Component, [string]$Platform, [str
     }
 }
 
+$oldVersion = $env:HOMEPROXY_RELEASE_VERSION
+$oldBrowserUrl = $env:HOMEPROXY_BROWSER_UPDATE_URL
+try {
+    $env:HOMEPROXY_RELEASE_VERSION = $Version
+    $env:HOMEPROXY_BROWSER_UPDATE_URL = "https://github.com/$Repository/releases/latest/download/browser-update.xml"
+    npm.cmd run build:browser
+} finally {
+    $env:HOMEPROXY_RELEASE_VERSION = $oldVersion
+    $env:HOMEPROXY_BROWSER_UPDATE_URL = $oldBrowserUrl
+}
+$browserZip = Join-Path $out 'homeproxy-browser.zip'
+Compress-Archive -Path 'dist/browser/*' -DestinationPath $browserZip
+node scripts/pack-browser.mjs $browserZip $BrowserPrivateKey (Join-Path $out 'homeproxy-browser.crx') `
+    (Join-Path $out 'browser-update.xml') $Version "$assets/homeproxy-browser.crx"
+
 $artifacts = @(
     (Get-Artifact 'homeproxy-server-windows-amd64.exe' 'server' 'windows' 'amd64'),
-    (Get-Artifact $agentPortableZip 'agent' 'windows' 'amd64')
+    (Get-Artifact $agentPortableZip 'agent' 'windows' 'amd64'),
+    (Get-Artifact 'homeproxy-browser.zip' 'browser' 'chromium' 'any')
 )
 foreach ($arch in @('aarch64', 'x86_64')) {
     $file = "homeproxy-android-$arch.apk"
@@ -102,21 +118,6 @@ try {
         Remove-Item -LiteralPath $verified
     }
 } finally { Remove-Item -LiteralPath $signature -ErrorAction SilentlyContinue }
-
-$oldVersion = $env:HOMEPROXY_RELEASE_VERSION
-$oldBrowserUrl = $env:HOMEPROXY_BROWSER_UPDATE_URL
-try {
-    $env:HOMEPROXY_RELEASE_VERSION = $Version
-    $env:HOMEPROXY_BROWSER_UPDATE_URL = "https://github.com/$Repository/releases/latest/download/browser-update.xml"
-    npm.cmd run build:browser
-} finally {
-    $env:HOMEPROXY_RELEASE_VERSION = $oldVersion
-    $env:HOMEPROXY_BROWSER_UPDATE_URL = $oldBrowserUrl
-}
-$browserZip = Join-Path $out 'homeproxy-browser.zip'
-Compress-Archive -Path 'dist/browser/*' -DestinationPath $browserZip
-node scripts/pack-browser.mjs $browserZip $BrowserPrivateKey (Join-Path $out 'homeproxy-browser.crx') `
-    (Join-Path $out 'browser-update.xml') $Version "$assets/homeproxy-browser.crx"
 
 $serverZip = Join-Path $out 'homeproxy-server-windows-amd64.zip'
 $serverFiles = @(

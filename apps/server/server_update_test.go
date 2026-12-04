@@ -10,7 +10,10 @@ import (
 	"encoding/pem"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"runtime"
+	"strconv"
+	"strings"
 	"testing"
 )
 
@@ -93,5 +96,88 @@ func TestCheckServerUpdateFromVerifiesSignatureAndSchema(t *testing.T) {
 	tamperSig = true
 	if _, err := checkServerUpdateFrom(context.Background(), srv.Client(), srv.URL, pubPEM, "0.3.0", 1, 5, true); err == nil {
 		t.Fatal("expected signature verification error")
+	}
+}
+
+func TestPreLoginUpdateEndpointsAndBrowserConfigProxies(t *testing.T) {
+	s, adminToken := testServer(t, "http://127.0.0.1:80/probe")
+	h := s.handler()
+
+	// Pre-login update check: allowed from loopback without token, rejected from external IP.
+	loopReq := httptest.NewRequest(http.MethodGet, "/api/v1/updates/check", nil)
+	loopReq.RemoteAddr = "127.0.0.1:54321"
+	loopRec := httptest.NewRecorder()
+	h.ServeHTTP(loopRec, loopReq)
+	if loopRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 from loopback /api/v1/updates/check, got %d: %s", loopRec.Code, loopRec.Body.String())
+	}
+
+	extReq := httptest.NewRequest(http.MethodGet, "/api/v1/updates/check", nil)
+	extReq.RemoteAddr = "203.0.113.5:54321"
+	extRec := httptest.NewRecorder()
+	h.ServeHTTP(extRec, extReq)
+	if extRec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 from external IP /api/v1/updates/check, got %d", extRec.Code)
+	}
+
+	// Browser transport config should receive proxies assigned to its user.
+	uRec := doJSON(t, h, http.MethodPost, "/api/v1/admin/users", adminToken, map[string]any{"name": "BrowserUser"})
+	if uRec.Code != http.StatusCreated {
+		t.Fatalf("create user failed: %d %s", uRec.Code, uRec.Body.String())
+	}
+	var user struct{ ID string }
+	_ = json.Unmarshal(uRec.Body.Bytes(), &user)
+
+	proxySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer proxySrv.Close()
+	parsed, _ := url.Parse(proxySrv.URL)
+	port, _ := strconv.Atoi(parsed.Port())
+	pRec := doJSON(t, h, http.MethodPut, "/api/v1/admin/proxies", adminToken, map[string]any{
+		"name": "ExtHTTP", "host": parsed.Hostname(), "port": port, "tls": false,
+	})
+	if pRec.Code != http.StatusCreated && pRec.Code != http.StatusOK {
+		t.Fatalf("create proxy failed: %d %s", pRec.Code, pRec.Body.String())
+	}
+	var proxy struct{ ID string }
+	_ = json.Unmarshal(pRec.Body.Bytes(), &proxy)
+	rRec := doJSON(t, h, http.MethodPut, "/api/v1/admin/routes", adminToken, map[string]any{
+		"userId": user.ID, "proxyIds": []string{proxy.ID},
+	})
+	if rRec.Code != http.StatusNoContent {
+		t.Fatalf("assign routes failed: %d %s", rRec.Code, rRec.Body.String())
+	}
+
+	invRec := doJSON(t, h, http.MethodPost, "/api/v1/admin/invites", adminToken, map[string]any{
+		"userId": user.ID, "label": "Browser Ext", "transport": "browser", "minutes": 15,
+	})
+	if invRec.Code != http.StatusCreated {
+		t.Fatalf("create invite failed: %d %s", invRec.Code, invRec.Body.String())
+	}
+	var inv struct{ Link string }
+	_ = json.Unmarshal(invRec.Body.Bytes(), &inv)
+	tok := strings.Split(inv.Link, "#")[1]
+	devKey := randomToken()
+	connRec := doJSON(t, h, http.MethodPost, "/api/v1/connect", "", map[string]any{
+		"token": tok, "deviceKey": devKey, "transport": "browser",
+	})
+	if connRec.Code != http.StatusCreated {
+		t.Fatalf("connect browser failed: %d %s", connRec.Code, connRec.Body.String())
+	}
+
+	cfgReq := httptest.NewRequest(http.MethodGet, "/api/v1/config", nil)
+	cfgReq.Header.Set("Authorization", "Bearer "+devKey)
+	cfgRec := httptest.NewRecorder()
+	h.ServeHTTP(cfgRec, cfgReq)
+	if cfgRec.Code != http.StatusOK {
+		t.Fatalf("browser config failed: %d %s", cfgRec.Code, cfgRec.Body.String())
+	}
+	var cfg struct {
+		Proxies []struct{ Name, Host string } `json:"proxies"`
+	}
+	_ = json.Unmarshal(cfgRec.Body.Bytes(), &cfg)
+	if len(cfg.Proxies) != 1 || cfg.Proxies[0].Name != "ExtHTTP" {
+		t.Fatalf("expected 1 proxy in browser config, got %+v", cfg.Proxies)
 	}
 }

@@ -857,24 +857,24 @@ func (s *server) config(w http.ResponseWriter, r *http.Request) {
 	if report(w, err) {
 		return
 	}
+	paused, err := clientUpdatesPaused(tx)
+	if report(w, err) {
+		return
+	}
+	backups, err := s.proxies(tx, d.userID)
+	if report(w, err) {
+		return
+	}
 	result := obj{
 		"api": 1, "deviceId": d.id, "revision": rev, "rules": policies,
-		"groups":        filterGroupEntries(groups, d.transport, android),
-		"canEditGlobal": d.canEditGlobal,
+		"groups":              filterGroupEntries(groups, d.transport, android),
+		"canEditGlobal":       d.canEditGlobal,
+		"clientUpdatesPaused": paused,
+		"proxies":             backups,
 	}
 	if d.transport == "agent" {
-		paused, err := clientUpdatesPaused(tx)
-		if report(w, err) {
-			return
-		}
-		result["clientUpdatesPaused"] = paused
-		backups, err := s.proxies(tx, d.userID)
-		if report(w, err) {
-			return
-		}
 		tHost, tPort := s.effectiveTunnelEndpoint()
 		result["probeUrl"] = s.cfg.ProbeURL
-		result["proxies"] = backups
 		result["home"] = endpoint{tHost, tPort, d.primary, d.direct, s.cfg.ServerName,
 			base64.RawURLEncoding.EncodeToString(s.key.PublicKey().Bytes()), s.shortID}
 	}

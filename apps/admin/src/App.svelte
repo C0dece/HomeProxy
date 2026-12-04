@@ -10,10 +10,10 @@
   import { actionNames, detectEntryKind, entryBadge, formatEntryDisplay, scopeOf } from '../../../packages/shared/models'
   import type { Action, Rule, RuleKind, ServiceGroup, ServiceGroupEntry } from '../../../packages/shared/models'
   import {
-    admin, allowServerFirewall, ensureDesktopServer, exportServerBundle,
-    fetchHealth, getServerFirewallStatus, getServerGuiSettings, isDesktopGui,
-    openServerFolder, pickBackupFile, pickFolder, restartDesktopServer,
-    restoreServerBundle, saveBackupFile, setServerGuiSettings
+    admin, allowServerFirewall, applyPublicServerUpdate, checkPublicServerUpdate,
+    ensureDesktopServer, exportServerBundle, fetchHealth, getServerFirewallStatus,
+    getServerGuiSettings, isDesktopGui, openServerFolder, pickBackupFile, pickFolder,
+    restartDesktopServer, restoreServerBundle, saveBackupFile, setServerGuiSettings
   } from './api'
   import type {
     AutoBackupConfig, BackupBundleResult, Device, NetworkConfig,
@@ -190,6 +190,8 @@
   let serverUpdate = $state<ServerUpdateCheck | null>(null)
   let checkingUpdate = $state(false)
   let updatingServer = $state(false)
+  let publicUpdateNote = $state('')
+  let publicUpdateRemoteOnly = $state(false)
 
   // Network & backup state
   let networkConfig = $state<NetworkConfig | null>(null)
@@ -725,6 +727,68 @@
         updatingServer = false
       }
     }, 'Обновление сервера…')
+  }
+
+  async function checkPreLoginUpdate(silent = false) {
+    if (!silent) publicUpdateNote = ''
+    checkingUpdate = true
+    try {
+      const info = await checkPublicServerUpdate()
+      serverUpdate = info
+      publicUpdateRemoteOnly = false
+      if (!silent) {
+        publicUpdateNote = info.available && info.latest
+          ? `Доступна новая версия сервера v${info.latest}`
+          : (info.reason === 'not_installed_release'
+            ? 'Локальная сборка без release-public.pem и homeproxy-verify-release.exe'
+            : info.reason === 'check_failed'
+              ? 'Не удалось проверить обновления на GitHub'
+              : `Установлена актуальная версия v${info.current}`)
+      }
+    } catch (e) {
+      const status = (e as { status?: number } | null)?.status
+      if (status === 401) {
+        publicUpdateRemoteOnly = true
+        if (!silent) {
+          publicUpdateNote = 'Для проверки и установки обновлений с удалённого адреса войдите с ключом доступа.'
+        }
+      } else if (!silent) {
+        publicUpdateNote = e instanceof Error ? e.message : 'Не удалось проверить обновление'
+      }
+    } finally {
+      checkingUpdate = false
+    }
+  }
+
+  async function applyPreLoginUpdate() {
+    updatingServer = true
+    publicUpdateNote = ''
+    try {
+      const res = await applyPublicServerUpdate()
+      const targetVer = res.target ?? serverUpdate?.latest ?? ''
+      publicUpdateNote = targetVer
+        ? `Обновление до v${targetVer} запущено, ожидание перезапуска сервера…`
+        : 'Обновление сервера запущено…'
+      const deadline = Date.now() + 45_000
+      while (Date.now() < deadline) {
+        await new Promise(resolve => setTimeout(resolve, 1500))
+        try {
+          const h = await fetchHealth()
+          if (h.ok && h.body) {
+            serverRelease = h.body
+            if (!targetVer || h.body.version === targetVer) {
+              serverUpdate = null
+              publicUpdateNote = `Сервер обновлён до v${h.body.version}`
+              return
+            }
+          }
+        } catch { /* server is restarting */ }
+      }
+    } catch (e) {
+      publicUpdateNote = e instanceof Error ? e.message : 'Не удалось запустить обновление'
+    } finally {
+      updatingServer = false
+    }
   }
 
   function setUpdatesPaused(paused: boolean) {
@@ -1544,6 +1608,11 @@
     if (desktopGui) {
       connectDesktop()
     } else {
+      void fetchHealth().then(h => {
+        serverRelease = h.body
+        systemHealth = h.ok
+      }).catch(() => {})
+      void checkPreLoginUpdate(true)
       try {
         const stored = sessionStorage.getItem(TOKEN_KEY)
         if (stored) {
@@ -1561,61 +1630,96 @@
   })
 </script>
 
+{#snippet preLoginUpdatesCard()}
+  <section class="hp-card stack prelogin-updates">
+    <div class="between">
+      <div class="card-head">
+        <strong>Обновления сервера</strong>
+        <small class="mono muted">
+          {#if serverRelease?.version}v{serverRelease.version}{:else}Проверка версии{/if}
+        </small>
+      </div>
+      <div class="flex">
+        <button type="button" class="small" disabled={busy || checkingUpdate || updatingServer} onclick={() => void checkPreLoginUpdate(false)}>
+          <RefreshCw size={13} /> {checkingUpdate ? 'Проверка…' : 'Проверить'}
+        </button>
+        <a class="small-link" href={serverUpdate?.releaseUrl || 'https://github.com/C0dece/HomeProxy/releases/latest'} target="_blank" rel="noopener noreferrer">GitHub</a>
+      </div>
+    </div>
+    {#if publicUpdateRemoteOnly}
+      <p class="muted">Для проверки и установки обновлений с удалённого адреса войдите с ключом доступа.</p>
+    {:else if publicUpdateNote}
+      <p class="muted">{publicUpdateNote}</p>
+    {/if}
+    {#if serverUpdate?.available && serverUpdate.canApply}
+      <button type="button" class="primary small" disabled={busy || updatingServer} onclick={() => void applyPreLoginUpdate()}>
+        <Download size={13} /> {updatingServer ? 'Обновление…' : `Обновить до v${serverUpdate.latest}`}
+      </button>
+    {/if}
+  </section>
+{/snippet}
+
 {#if !connected}
   {#if embedded}
-    <div class="hp-card stack embedded-connect">
-      <div class="card-head">
-        <h2>{desktopConnecting ? 'Запуск локального сервера…' : 'Сервер не подключён'}</h2>
-        <p class="muted">
-          {desktopConnecting
-            ? 'Инициализация ядра, конфигурации и локальной панели управления.'
-            : 'Проверьте настройки или повторите запуск локального сервера.'}
-        </p>
+    <div class="stack">
+      <div class="hp-card stack embedded-connect">
+        <div class="card-head">
+          <h2>{desktopConnecting ? 'Запуск локального сервера…' : 'Сервер не подключён'}</h2>
+          <p class="muted">
+            {desktopConnecting
+              ? 'Инициализация ядра, конфигурации и локальной панели управления.'
+              : 'Проверьте настройки или повторите запуск локального сервера.'}
+          </p>
+        </div>
+        {#if error}<p class="notice error" role="alert">{error}</p>{/if}
+        {#if !desktopConnecting}
+          <button type="button" class="primary small" disabled={busy} onclick={connectDesktop}>
+            <RefreshCw size={15} /> Повторить запуск
+          </button>
+        {/if}
       </div>
-      {#if error}<p class="notice error" role="alert">{error}</p>{/if}
-      {#if !desktopConnecting}
-        <button type="button" class="primary small" disabled={busy} onclick={connectDesktop}>
-          <RefreshCw size={15} /> Повторить запуск
-        </button>
-      {/if}
+      {@render preLoginUpdatesCard()}
     </div>
   {:else}
     <main class="login">
-      {#if desktopGui}
-        <div class="hp-card stack login-box">
-          <Brand caption="Локальный сервер" title="HomeProxy Server" size={32} />
-          <div class="card-head">
-            <h1>{desktopConnecting ? 'Запуск сервера…' : 'Сервер не подключён'}</h1>
-            <p class="muted">
-              {desktopConnecting
-                ? 'Инициализация ядра, конфигурации и локальной панели управления.'
-                : 'Проверьте настройки или повторите запуск локального сервера.'}
-            </p>
+      <div class="login-stack stack">
+        {#if desktopGui}
+          <div class="hp-card stack login-box">
+            <Brand caption="Локальный сервер" title="HomeProxy Server" size={32} />
+            <div class="card-head">
+              <h1>{desktopConnecting ? 'Запуск сервера…' : 'Сервер не подключён'}</h1>
+              <p class="muted">
+                {desktopConnecting
+                  ? 'Инициализация ядра, конфигурации и локальной панели управления.'
+                  : 'Проверьте настройки или повторите запуск локального сервера.'}
+              </p>
+            </div>
+            {#if error}<p class="notice error" role="alert">{error}</p>{/if}
+            {#if !desktopConnecting}
+              <button type="button" class="primary" disabled={busy} onclick={connectDesktop}>
+                <RefreshCw size={15} /> Повторить запуск
+              </button>
+            {/if}
           </div>
-          {#if error}<p class="notice error" role="alert">{error}</p>{/if}
-          {#if !desktopConnecting}
-            <button type="button" class="primary" disabled={busy} onclick={connectDesktop}>
-              <RefreshCw size={15} /> Повторить запуск
+        {:else}
+          <form class="hp-card stack" onsubmit={signIn}>
+            <Brand caption="Панель управления" title="HomeProxy Server" size={32} />
+            <div class="card-head">
+              <h1>Вход администратора</h1>
+              <p class="muted">Единственный администратор сервера · укажите ключ доступа.</p>
+            </div>
+            <label>Ключ доступа
+              <input type="password" bind:value={keyInput} placeholder="Вставьте ключ" required autocomplete="off" />
+            </label>
+            {#if error}<p class="notice error" role="alert">{error}</p>{/if}
+            <button class="primary" disabled={busy}>
+              {busy ? 'Подключение…' : 'Войти'}
+              <ArrowRight size={15} />
             </button>
-          {/if}
-        </div>
-      {:else}
-        <form class="hp-card stack" onsubmit={signIn}>
-          <Brand caption="Панель управления" title="HomeProxy Server" size={32} />
-          <div class="card-head">
-            <h1>Вход администратора</h1>
-            <p class="muted">Единственный администратор сервера · укажите ключ доступа.</p>
-          </div>
-          <label>Ключ доступа
-            <input type="password" bind:value={keyInput} placeholder="Вставьте ключ" required autocomplete="off" />
-          </label>
-          {#if error}<p class="notice error" role="alert">{error}</p>{/if}
-          <button class="primary" disabled={busy}>
-            {busy ? 'Подключение…' : 'Войти'}
-            <ArrowRight size={15} />
-          </button>
-        </form>
-      {/if}
+          </form>
+        {/if}
+        {@render preLoginUpdatesCard()}
+      </div>
     </main>
   {/if}
 {:else if data}
@@ -3171,7 +3275,8 @@
 <style>
   .embedded-admin, .embedded-connect { width: 100%; }
   .login { min-height: 100vh; display: grid; place-items: center; padding: 24px; }
-  .login form, .login-box { width: min(100%, 400px); gap: 18px; }
+  .login-stack { width: min(100%, 400px); gap: 12px; }
+  .login form, .login-box, .prelogin-updates { width: 100%; gap: 16px; }
   .shell { min-height: 100vh; display: grid; grid-template-columns: 230px minmax(0, 1fr); background: var(--hp-bg); }
   aside {
     padding: 16px 12px;

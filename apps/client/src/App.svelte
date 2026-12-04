@@ -201,6 +201,8 @@
   let testHost = $state('')
   let explanation = $state<{ action: Action; scope: string; groupName?: string | null; rule: Rule | null }>()
   let update = $state<Update>()
+  let showSetupUpdates = $state(false)
+  let setupUpdatesOpen = $derived(showSetupUpdates || Boolean(update?.offer || update?.confirm || updateBusy))
   let channel = $state('stable')
   let logsData = $state<LogsPayload | null>(null)
   let logsFilter = $state<'all' | 'conn' | 'sync'>('all')
@@ -1016,6 +1018,7 @@
 
   onMount(() => {
     void bootstrapAgent()
+    void talk<Update>('update-status').then(applyUpdateStatus).catch(() => {})
     let stopListen: (() => void) | undefined
     let stopUpdateListen: (() => void) | undefined
     let stopUpdateStatusListen: (() => void) | undefined
@@ -1089,27 +1092,93 @@
   })
 </script>
 
+{#snippet updatesCard()}
+  <section class="hp-card stack">
+    <div class="between">
+      <div class="card-head">
+        <span class="section-title">Обновления</span>
+        <small class="mono muted">{update ? `v${update.installed}` : 'Проверка версии'}</small>
+      </div>
+      <button type="button" class="small" disabled={updateBusy || busy || update?.active} onclick={() => runUpdate('update-check', { channel })}>
+        <RefreshCw size={13} /> {updateBusy && updateProgress?.stage === 'checking' ? 'Проверка…' : 'Проверить'}
+      </button>
+    </div>
+    {#if updateBusy || updateProgress}
+      <div class="hp-progress-box">
+        <div class="hp-progress-meta">
+          <span>{updateProgress?.message || 'Выполнение…'}</span>
+          {#if updateProgress?.percent != null}
+            <span class="mono">
+              {updateProgress.percent}%{#if updateProgress.total} · {formatMb(updateProgress.downloaded)} / {formatMb(updateProgress.total)}{/if}
+            </span>
+          {/if}
+        </div>
+        <div class="hp-progress-track">
+          <div
+            class="hp-progress-fill"
+            class:indeterminate={updateProgress?.percent == null}
+            style:width={updateProgress?.percent != null ? `${updateProgress.percent}%` : undefined}
+          ></div>
+        </div>
+      </div>
+    {/if}
+    {#if update?.paused}
+      <p class="notice warning">Администратор приостановил обновления.</p>
+    {:else if update?.notice}
+      <p class="muted">{update.notice}</p>
+    {/if}
+    {#if update?.confirm}
+      <button type="button" class="primary small" disabled={updateBusy || busy} onclick={() => runUpdate('update-confirm')}>
+        {updateBusy ? 'Установка…' : 'Подтвердить установку'}
+      </button>
+    {:else if update?.offer?.channel === channel}
+      <div class="between">
+        <span>Доступна v{update.offer.version}</span>
+        {#if update.allowed}
+          <button type="button" class="primary small" disabled={updateBusy || busy} onclick={() => runUpdate('update-install', { channel, version: update?.offer?.version })}>
+            <Download size={13} /> {updateBusy && updateProgress?.stage === 'downloading' ? 'Загрузка…' : 'Установить'}
+          </button>
+        {:else}
+          <button type="button" class="small" disabled={updateBusy || busy} onclick={() => runUpdate('update-permission')}>Разрешить установку</button>
+        {/if}
+      </div>
+    {/if}
+  </section>
+{/snippet}
+
 {#if !data}
   <div class="shell-frame desktop-full">
     <main class="stage-center">
-      <section class="hp-card stack onboarding-card">
-        <div class="center-stack">
-          <Brand title="" size={40} />
-          {#if starting}
-            <h1>Запуск HomeProxy…</h1>
-            <p class="muted">Инициализация локального агента и фоновых служб.</p>
-          {:else}
-            <h1>Локальный агент</h1>
-            <p class="muted">Агент продолжает обслуживать прокси после закрытия окна.</p>
+      <div class="onboarding-wrap stack">
+        <section class="hp-card stack onboarding-card" style="width:100%">
+          <div class="center-stack">
+            <Brand title="" size={40} />
+            {#if starting}
+              <h1>Запуск HomeProxy…</h1>
+              <p class="muted">Инициализация локального агента и фоновых служб.</p>
+            {:else}
+              <h1>Локальный агент</h1>
+              <p class="muted">Агент продолжает обслуживать прокси после закрытия окна.</p>
+            {/if}
+          </div>
+          {#if !starting}
+            {#if error}<p class="notice error" role="alert">{error}</p>{/if}
+            <button class="primary" disabled={busy} onclick={() => run('start')}>
+              <CirclePower size={17} /> {busy ? 'Запуск…' : 'Повторить запуск'}
+            </button>
           {/if}
-        </div>
-        {#if !starting}
-          {#if error}<p class="notice error" role="alert">{error}</p>{/if}
-          <button class="primary" disabled={busy} onclick={() => run('start')}>
-            <CirclePower size={17} /> {busy ? 'Запуск…' : 'Повторить запуск'}
-          </button>
+        </section>
+        {#if !starting && !android}
+          <div class="flex center-row">
+            <button type="button" class="small ghost" disabled={busy} onclick={() => { showSetupUpdates = !setupUpdatesOpen; if (!update) void run('update-status') }}>
+              <Download size={14} /> Обновления{update?.offer ? ` (v${update.offer.version})` : update ? ` (v${update.installed})` : ''}
+            </button>
+          </div>
+          {#if setupUpdatesOpen}
+            {@render updatesCard()}
+          {/if}
         {/if}
-      </section>
+      </div>
     </main>
   </div>
 
@@ -1229,15 +1298,18 @@
           {/if}
         {/if}
 
-        {#if android}
-          <div class="flex center-row">
+        <div class="flex center-row">
+          {#if android}
             <button type="button" class="small ghost" disabled={busy} onclick={() => run('vpn-settings')}>
               <Settings size={14} /> Настройки VPN
             </button>
-            <button type="button" class="small ghost" disabled={busy} onclick={() => { showOnboarding = false; tab = 'settings'; void run('update-status') }}>
-              <Download size={14} /> Обновления
-            </button>
-          </div>
+          {/if}
+          <button type="button" class="small ghost" disabled={busy} onclick={() => { showSetupUpdates = !setupUpdatesOpen; if (!update) void run('update-status') }}>
+            <Download size={14} /> Обновления{update?.offer ? ` (v${update.offer.version})` : update ? ` (v${update.installed})` : ''}
+          </button>
+        </div>
+        {#if setupUpdatesOpen}
+          {@render updatesCard()}
         {/if}
       </div>
     </main>
@@ -2373,60 +2445,6 @@
                 {/if}
               </section>
             {/if}
-          {/snippet}
-
-          {#snippet updatesCard()}
-            <section class="hp-card stack">
-              <div class="between">
-                <div class="card-head">
-                  <span class="section-title">Обновления</span>
-                  <small class="mono muted">{update ? `v${update.installed}` : 'Проверка версии'}</small>
-                </div>
-                <button type="button" class="small" disabled={updateBusy || busy || update?.active} onclick={() => runUpdate('update-check', { channel })}>
-                  <RefreshCw size={13} /> {updateBusy && updateProgress?.stage === 'checking' ? 'Проверка…' : 'Проверить'}
-                </button>
-              </div>
-              {#if updateBusy || updateProgress}
-                <div class="hp-progress-box">
-                  <div class="hp-progress-meta">
-                    <span>{updateProgress?.message || 'Выполнение…'}</span>
-                    {#if updateProgress?.percent != null}
-                      <span class="mono">
-                        {updateProgress.percent}%{#if updateProgress.total} · {formatMb(updateProgress.downloaded)} / {formatMb(updateProgress.total)}{/if}
-                      </span>
-                    {/if}
-                  </div>
-                  <div class="hp-progress-track">
-                    <div
-                      class="hp-progress-fill"
-                      class:indeterminate={updateProgress?.percent == null}
-                      style:width={updateProgress?.percent != null ? `${updateProgress.percent}%` : undefined}
-                    ></div>
-                  </div>
-                </div>
-              {/if}
-              {#if update?.paused}
-                <p class="notice warning">Администратор приостановил обновления.</p>
-              {:else if update?.notice}
-                <p class="muted">{update.notice}</p>
-              {/if}
-              {#if update?.confirm}
-                <button type="button" class="primary small" disabled={updateBusy || busy} onclick={() => runUpdate('update-confirm')}>
-                  {updateBusy ? 'Установка…' : 'Подтвердить установку'}
-                </button>
-              {:else if update?.offer?.channel === channel}
-                <div class="between">
-                  <span>Доступна v{update.offer.version}</span>
-                  {#if update.allowed}
-                    <button type="button" class="primary small" disabled={updateBusy || busy} onclick={() => runUpdate('update-install', { channel, version: update?.offer?.version })}>
-                      <Download size={13} /> {updateBusy && updateProgress?.stage === 'downloading' ? 'Загрузка…' : 'Установить'}
-                    </button>
-                  {:else}
-                    <button type="button" class="small" disabled={updateBusy || busy} onclick={() => runUpdate('update-permission')}>Разрешить установку</button>
-                  {/if}
-                </div>
-              {/if}
-            </section>
           {/snippet}
 
           {#if !isServerMode || settingsSub === 'agent'}

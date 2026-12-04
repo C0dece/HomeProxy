@@ -375,6 +375,62 @@ pub fn serve(options: Options) -> Result<(), String> {
             .recv_timeout(Duration::from_millis(120))
             .map_err(|_| "Ошибка локального контроллера")?
         {
+            if request.url() == "/browser" {
+                let Some(origin) = browser_origin(&request, ctl.options.port) else {
+                    reply(request, 403, json!({"error": "Нет доступа"}));
+                    continue;
+                };
+                if request.method().as_str() == "OPTIONS" {
+                    reply_browser_preflight(request, &origin);
+                    continue;
+                }
+                if request.method().as_str() != "POST" {
+                    reply_cors(
+                        request,
+                        405,
+                        &origin,
+                        json!({"error": "Метод не поддерживается"}),
+                    );
+                    continue;
+                }
+                let has_browser_header = request.headers().iter().any(|h| {
+                    h.field.equiv("X-HomeProxy-Browser") && h.value.as_str().trim() == "1"
+                });
+                if !has_browser_header {
+                    reply_cors(request, 403, &origin, json!({"error": "Нет доступа"}));
+                    continue;
+                }
+                let mut bytes = Vec::new();
+                let read = request.as_reader().take(32769).read_to_end(&mut bytes);
+                let data = if read.is_ok() && bytes.len() <= 32768 {
+                    serde_json::from_slice::<Value>(&bytes).ok()
+                } else {
+                    None
+                };
+                let Some(body) = data else {
+                    reply_cors(request, 422, &origin, json!({"error": "Неверный запрос"}));
+                    continue;
+                };
+                let cmd = body["command"].as_str().unwrap_or("");
+                if !is_allowed_browser_command(cmd) {
+                    reply_cors(
+                        request,
+                        403,
+                        &origin,
+                        json!({"error": "Команда недоступна для расширения браузера"}),
+                    );
+                    continue;
+                }
+                match ctl.command(cmd, &body["data"]) {
+                    Ok(resp) => reply_cors(request, 200, &origin, resp),
+                    Err(err) => reply_cors(request, 422, &origin, json!({"error": err})),
+                }
+                if ctl.engine.needs_probe {
+                    ctl.engine.needs_probe = false;
+                    next_probe = Instant::now() + Duration::from_millis(400);
+                }
+                continue;
+            }
             let allowed = request
                 .headers()
                 .iter()
@@ -466,11 +522,94 @@ fn prepare_tun_handoff(options: &Options) -> Result<(), String> {
     Err("Контроллер не освободил локальный порт".into())
 }
 
+fn valid_extension_origin(origin: &str) -> bool {
+    let trimmed = origin.trim();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_whitespace) {
+        return false;
+    }
+    [
+        "chrome-extension://",
+        "edge-extension://",
+        "moz-extension://",
+    ]
+    .iter()
+    .any(|prefix| {
+        trimmed
+            .strip_prefix(prefix)
+            .is_some_and(|rest| !rest.is_empty() && !rest.contains('/'))
+    })
+}
+
+fn valid_loopback_host(host: &str, expected_port: u16) -> bool {
+    let normalized = host.trim().to_ascii_lowercase();
+    normalized == format!("127.0.0.1:{expected_port}")
+        || normalized == format!("localhost:{expected_port}")
+}
+
+fn browser_origin(request: &Request, expected_port: u16) -> Option<String> {
+    let host = request
+        .headers()
+        .iter()
+        .find(|h| h.field.equiv("Host"))
+        .map(|h| h.value.as_str())?;
+    if !valid_loopback_host(host, expected_port) {
+        return None;
+    }
+    let origin = request
+        .headers()
+        .iter()
+        .find(|h| h.field.equiv("Origin"))
+        .map(|h| h.value.as_str().trim())?;
+    valid_extension_origin(origin).then(|| origin.to_string())
+}
+
+fn is_allowed_browser_command(command: &str) -> bool {
+    matches!(
+        command,
+        "status"
+            | "quick-mode"
+            | "sync"
+            | "local-rule"
+            | "personal-rule"
+            | "delete-personal-rule"
+            | "save-local-group"
+            | "delete-local-group"
+            | "save-shared-group"
+            | "delete-shared-group"
+    )
+}
+
 fn reply(request: Request, status: u16, value: Value) {
     let response = tiny_http::Response::from_string(value.to_string())
         .with_status_code(status)
         .with_header(Header::from_bytes("Content-Type", "application/json").unwrap())
         .with_header(Header::from_bytes("Cache-Control", "no-store").unwrap());
+    let _ = request.respond(response);
+}
+
+fn reply_cors(request: Request, status: u16, origin: &str, value: Value) {
+    let response = tiny_http::Response::from_string(value.to_string())
+        .with_status_code(status)
+        .with_header(Header::from_bytes("Content-Type", "application/json").unwrap())
+        .with_header(Header::from_bytes("Cache-Control", "no-store").unwrap())
+        .with_header(Header::from_bytes("Access-Control-Allow-Origin", origin).unwrap())
+        .with_header(Header::from_bytes("Vary", "Origin").unwrap());
+    let _ = request.respond(response);
+}
+
+fn reply_browser_preflight(request: Request, origin: &str) {
+    let response = tiny_http::Response::empty(204)
+        .with_header(Header::from_bytes("Access-Control-Allow-Origin", origin).unwrap())
+        .with_header(Header::from_bytes("Access-Control-Allow-Methods", "POST, OPTIONS").unwrap())
+        .with_header(
+            Header::from_bytes(
+                "Access-Control-Allow-Headers",
+                "Content-Type, X-HomeProxy-Browser",
+            )
+            .unwrap(),
+        )
+        .with_header(Header::from_bytes("Access-Control-Max-Age", "600").unwrap())
+        .with_header(Header::from_bytes("Vary", "Origin").unwrap());
     let _ = request.respond(response);
 }
 
@@ -1665,5 +1804,51 @@ mod link_tests {
             Some(&current),
             &make_cfg("dev-1", 0)
         ));
+    }
+
+    #[test]
+    fn validates_browser_bridge_origins_hosts_and_commands() {
+        assert!(super::valid_extension_origin(
+            "chrome-extension://paghdiekhmfdmegjkcfbhlafllmneolg"
+        ));
+        assert!(super::valid_extension_origin("edge-extension://abcdef"));
+        assert!(super::valid_extension_origin("moz-extension://1234-5678"));
+        assert!(!super::valid_extension_origin("https://evil.example"));
+        assert!(!super::valid_extension_origin("chrome-extension://"));
+        assert!(!super::valid_extension_origin(
+            "chrome-extension://abc/extra"
+        ));
+        assert!(!super::valid_extension_origin("chrome-extension://abc def"));
+
+        assert!(super::valid_loopback_host("127.0.0.1:17771", 17771));
+        assert!(super::valid_loopback_host("localhost:17771", 17771));
+        assert!(!super::valid_loopback_host("evil.com:17771", 17771));
+        assert!(!super::valid_loopback_host("127.0.0.1:17770", 17771));
+
+        for allowed in [
+            "status",
+            "quick-mode",
+            "sync",
+            "local-rule",
+            "personal-rule",
+            "delete-personal-rule",
+            "save-local-group",
+            "delete-local-group",
+            "save-shared-group",
+            "delete-shared-group",
+        ] {
+            assert!(super::is_allowed_browser_command(allowed), "{allowed}");
+        }
+        for blocked in [
+            "shutdown",
+            "connect",
+            "disconnect",
+            "proxy-settings",
+            "save-custom-proxy",
+            "list-apps",
+            "logs",
+        ] {
+            assert!(!super::is_allowed_browser_command(blocked), "{blocked}");
+        }
     }
 }

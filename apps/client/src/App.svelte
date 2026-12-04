@@ -83,6 +83,7 @@
     confirm: boolean
     paused?: boolean
     notice: string | null
+    progress?: UpdateProgress | null
     offer: { channel: string; version: string; size: number | null; notes: string | null } | null
   }
 
@@ -288,6 +289,13 @@
     return `${(bytes / (1024 * 1024)).toFixed(1)} МБ`
   }
 
+  function applyUpdateStatus(result: Update) {
+    update = result
+    if (result.progress && !updateBusy) {
+      updateProgress = result.progress
+    }
+  }
+
   async function runUpdate(command: string, payload: unknown = null) {
     if (command === 'update-confirm') {
       if (busy || updateBusy) return
@@ -316,7 +324,7 @@
       if (command === 'update-permission' || command === 'update-confirm') {
         await talk(command)
       } else {
-        update = await talk<Update>(command, payload)
+        applyUpdateStatus(await talk<Update>(command, payload))
       }
     } catch (failure) {
       error = String(failure)
@@ -1010,12 +1018,15 @@
     void bootstrapAgent()
     let stopListen: (() => void) | undefined
     let stopUpdateListen: (() => void) | undefined
+    let stopUpdateStatusListen: (() => void) | undefined
     void listen<Status>('agent-updated', event => {
       if (!busy && pendingQuick === 0 && event.payload) {
         data = event.payload
         syncForms(event.payload)
       }
-    }).then(fn => { stopListen = fn }).catch(() => {})
+    }).then(fn => { stopListen = fn }).catch(err => {
+      console.warn('agent-updated listen failed', err)
+    })
     void listen<UpdateProgress>('update-progress', event => {
       if (!event.payload) return
       if (event.payload.stage === 'idle') {
@@ -1023,7 +1034,14 @@
       } else {
         updateProgress = event.payload
       }
-    }).then(fn => { stopUpdateListen = fn }).catch(() => {})
+    }).then(fn => { stopUpdateListen = fn }).catch(err => {
+      console.warn('update-progress listen failed', err)
+    })
+    void listen<Update>('update-status-changed', event => {
+      if (event.payload) applyUpdateStatus(event.payload)
+    }).then(fn => { stopUpdateStatusListen = fn }).catch(err => {
+      console.warn('update-status-changed listen failed', err)
+    })
 
     function refresh() {
       if (starting) return
@@ -1039,7 +1057,7 @@
         })
       }
       if (!busy && !updateBusy && tab === 'settings') {
-        void talk<Update>('update-status').then(value => update = value).catch(() => {})
+        void talk<Update>('update-status').then(applyUpdateStatus).catch(() => {})
       }
       if (!busy && !android && tab === 'logs') {
         void loadLogs(true)
@@ -1066,6 +1084,7 @@
       window.removeEventListener('focus', resumed)
       stopListen?.()
       stopUpdateListen?.()
+      stopUpdateStatusListen?.()
     }
   })
 </script>
@@ -1363,7 +1382,7 @@
           {/if}
         </div>
       </header>
-      {#if busy || pendingQuick > 0 || updateBusy || starting}
+      {#if busy || pendingQuick > 0 || updateBusy || updateProgress || starting}
         <div class="hp-top-progress" role="progressbar" aria-label="Выполнение операции">
           <div
             class="hp-top-progress-bar"

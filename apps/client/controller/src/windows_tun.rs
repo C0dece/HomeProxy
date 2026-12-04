@@ -6,6 +6,20 @@ use url::{Host, Url};
 pub(crate) const DOH_NAME: &str = "dns.quad9.net";
 pub(crate) const DOH_ADDRESSES: [&str; 4] =
     ["9.9.9.9", "149.112.112.112", "2620:fe::fe", "2620:fe::9"];
+const BROWSER_DOH_HOSTS: [&str; 12] = [
+    "dns.google",
+    "dns.google.com",
+    "cloudflare-dns.com",
+    "chrome.cloudflare-dns.com",
+    "mozilla.cloudflare-dns.com",
+    "one.one.one.one",
+    "dns.quad9.net",
+    "dns9.quad9.net",
+    "doh.opendns.com",
+    "dns.adguard-dns.com",
+    "dns.nextdns.io",
+    "common.dot.dns.yandex.net",
+];
 
 fn normalized_path(path: &Path) -> String {
     let text = path.to_string_lossy();
@@ -26,18 +40,16 @@ fn build_regular_tun_dns(
             "predefined": {"localhost": ["127.0.0.1", "::1"]}
         }),
         json!({
-            "type": "https",
+            "type": "udp",
             "tag": "bootstrap-dns",
-            "server": DOH_ADDRESSES[0],
-            "path": "/dns-query",
-            "tls": {"enabled": true, "server_name": DOH_NAME}
+            "server": "8.8.8.8"
         }),
         json!({
             "type": "https",
             "tag": "proxy-dns",
-            "server": DOH_ADDRESSES[0],
+            "server": "1.1.1.1",
             "path": "/dns-query",
-            "tls": {"enabled": true, "server_name": DOH_NAME},
+            "tls": {"enabled": true, "server_name": "cloudflare-dns.com"},
             "detour": "selected-proxy"
         }),
     ];
@@ -45,9 +57,9 @@ fn build_regular_tun_dns(
         servers.push(json!({
             "type": "https",
             "tag": "server-dns",
-            "server": DOH_ADDRESSES[0],
+            "server": "1.1.1.1",
             "path": "/dns-query",
-            "tls": {"enabled": true, "server_name": DOH_NAME},
+            "tls": {"enabled": true, "server_name": "cloudflare-dns.com"},
             "detour": "server-direct"
         }));
     }
@@ -69,9 +81,9 @@ fn build_regular_tun_dns(
             }));
         }
     }
-    // Strip HTTPS/SVCB records so Chromium does not adopt ECH or ALPN h3, keeping TLS SNI sniffable.
+    // Strip HTTPS/SVCB/AAAA records so Chromium does not adopt ECH/h3 or stall on IPv6 over IPv4 proxies.
     dns_rules.push(json!({
-        "query_type": ["HTTPS"],
+        "query_type": ["HTTPS", "SVCB", "AAAA"],
         "action": "predefined",
         "rcode": "NOERROR"
     }));
@@ -122,7 +134,9 @@ fn build_regular_tun_dns(
     json!({
         "servers": servers,
         "rules": dns_rules,
-        "final": final_server
+        "final": final_server,
+        "strategy": "ipv4_only",
+        "reverse_mapping": true
     })
 }
 
@@ -137,7 +151,8 @@ pub(crate) fn configure(
     let mut tun_inbound = json!({
         "type": "tun", "tag": "windows-tun", "interface_name": "HomeProxy",
         "address": ["172.22.133.1/30", "fdfe:dcba:9877::1/126"],
-        "mtu": 1500, "auto_route": true, "strict_route": strict, "stack": "gvisor"
+        "mtu": 1500, "auto_route": true, "strict_route": strict,
+        "stack": if strict { "gvisor" } else { "mixed" }
     });
     if !strict {
         let mut excluded: Vec<String> = [
@@ -199,6 +214,10 @@ pub(crate) fn configure(
         0,
         json!({"inbound":"windows-tun", "port":53, "action":"hijack-dns"}),
     );
+    rules.insert(
+        1,
+        json!({"inbound":"windows-tun", "port":853, "action":"reject"}),
+    );
     let port = origin
         .port_or_known_default()
         .ok_or("У сервера нет порта")?;
@@ -258,7 +277,18 @@ pub(crate) fn configure(
                 "outbound": "local-direct"
             }),
         );
+        bypass_index += 1;
     }
+    // Reject browser DoH endpoints so browsers fall back to system DNS hijacked by TUN.
+    rules.insert(
+        bypass_index,
+        json!({
+            "inbound": "windows-tun",
+            "domain": BROWSER_DOH_HOSTS,
+            "port": 443,
+            "action": "reject"
+        }),
+    );
     config["route"]["auto_detect_interface"] = json!(true);
     config["route"]["default_domain_resolver"] = json!("bootstrap-dns");
     let has_server_direct = config["outbounds"]
@@ -497,18 +527,21 @@ mod tests {
         )
         .unwrap();
         assert_eq!(config["inbounds"][1]["strict_route"], true);
+        assert_eq!(config["inbounds"][1]["stack"], "gvisor");
         assert_eq!(config["route"]["rules"][0]["action"], "hijack-dns");
+        assert_eq!(config["route"]["rules"][1]["port"], 853);
+        assert_eq!(config["route"]["rules"][1]["action"], "reject");
         assert_eq!(config["dns"]["rules"][0]["server"], "windows-loopback");
         assert_eq!(config["dns"]["rules"][1]["server"], "fake");
-        let bootstrap = &config["route"]["rules"][2];
+        let bootstrap = &config["route"]["rules"][3];
         assert_eq!(bootstrap["ip_cidr"][0], "9.9.9.9/32");
         assert_eq!(bootstrap["port"], 443);
         assert_eq!(config["outbounds"][3]["domain_resolver"], "bootstrap-dns");
-        let control = &config["route"]["rules"][3];
+        let control = &config["route"]["rules"][4];
         assert_eq!(control["domain"], json!(["control.example.test"]));
         assert_eq!(control["port"], 8443);
         assert!(control["process_path_regex"][0].as_str().is_some());
-        let server_bypass = &config["route"]["rules"][4];
+        let server_bypass = &config["route"]["rules"][5];
         assert_eq!(server_bypass["inbound"], "windows-tun");
         assert_eq!(server_bypass["action"], "route");
         assert_eq!(server_bypass["outbound"], "local-direct");
@@ -522,6 +555,9 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("sing-box\\.exe"));
+        let doh_reject = &config["route"]["rules"][6];
+        assert_eq!(doh_reject["action"], "reject");
+        assert_eq!(doh_reject["port"], 443);
         let first = with_fresh_interface(&config).unwrap();
         let second = with_fresh_interface(&config).unwrap();
         let first_name = first["inbounds"][1]["interface_name"].as_str().unwrap();
@@ -584,6 +620,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(config["inbounds"][1]["strict_route"], false);
+        assert_eq!(config["inbounds"][1]["stack"], "mixed");
         assert_eq!(config["route"]["default_domain_resolver"], "bootstrap-dns");
         assert_eq!(config["outbounds"][3]["domain_resolver"], "bootstrap-dns");
         let excluded = config["inbounds"][1]["route_exclude_address"]
@@ -591,10 +628,10 @@ mod tests {
             .unwrap();
         assert!(excluded.iter().any(|v| v == "172.16.0.0/14"));
         assert!(excluded.iter().any(|v| v == "192.168.0.0/16"));
-        let management = &config["route"]["rules"][2];
+        let management = &config["route"]["rules"][3];
         assert!(management.get("process_path_regex").is_none());
         assert_eq!(management["ip_cidr"], json!(["192.168.1.50/32"]));
-        let bypass = &config["route"]["rules"][3];
+        let bypass = &config["route"]["rules"][4];
         assert!(bypass["process_path_regex"][0]
             .as_str()
             .unwrap()
@@ -604,6 +641,9 @@ mod tests {
             .unwrap()
             .contains("\\\\\\\\\\?\\\\"));
         assert_eq!(bypass["process_path_regex"].as_array().unwrap().len(), 3);
+        let doh_reject = &config["route"]["rules"][5];
+        assert_eq!(doh_reject["action"], "reject");
+        assert_eq!(doh_reject["port"], 443);
 
         let mut domain_config = json!({
             "inbounds": [{"type":"mixed","tag":"apps","listen":"127.0.0.1","listen_port":17770}],
@@ -637,6 +677,15 @@ mod tests {
             .iter()
             .any(|s| s["type"] == "fakeip"));
         assert_eq!(domain_config["dns"]["final"], "bootstrap-dns");
+        assert_eq!(domain_config["dns"]["strategy"], "ipv4_only");
+        assert_eq!(domain_config["dns"]["reverse_mapping"], true);
+        assert_eq!(domain_config["dns"]["servers"][1]["type"], "udp");
+        assert_eq!(domain_config["dns"]["servers"][1]["server"], "8.8.8.8");
+        assert_eq!(domain_config["dns"]["servers"][2]["server"], "1.1.1.1");
+        assert_eq!(
+            domain_config["dns"]["servers"][2]["tls"]["server_name"],
+            "cloudflare-dns.com"
+        );
         assert_eq!(
             domain_config["dns"]["rules"][1]["domain"],
             json!(["hp.example.test"])
@@ -644,7 +693,7 @@ mod tests {
         assert_eq!(domain_config["dns"]["rules"][1]["server"], "bootstrap-dns");
         assert_eq!(
             domain_config["dns"]["rules"][2]["query_type"],
-            json!(["HTTPS"])
+            json!(["HTTPS", "SVCB", "AAAA"])
         );
         assert_eq!(domain_config["dns"]["rules"][2]["action"], "predefined");
         assert_eq!(

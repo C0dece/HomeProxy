@@ -58,6 +58,12 @@ struct Offer {
 #[derive(Default)]
 pub(crate) struct WindowsUpdates {
     offer: Mutex<Option<Offer>>,
+    progress: std::sync::Mutex<Option<Value>>,
+}
+
+fn current_progress<R: tauri::Runtime>(app: &AppHandle<R>) -> Option<Value> {
+    app.try_state::<WindowsUpdates>()
+        .and_then(|state| state.progress.lock().ok().and_then(|guard| guard.clone()))
 }
 
 pub(crate) fn on_startup(app: AppHandle) {
@@ -71,15 +77,9 @@ pub(crate) fn on_startup(app: AppHandle) {
             std::thread::sleep(Duration::from_secs(4));
         })
         .await;
-        let checked = command(&app, "update-check", &json!({"channel":"stable"})).await;
-        if let Ok(result) = checked {
-            if let Some(version) = result["offer"]["version"].as_str() {
-                let _ = command(
-                    &app,
-                    "update-install",
-                    &json!({"channel":"stable","version":version}),
-                )
-                .await;
+        if let Ok(result) = command(&app, "update-check", &json!({"channel":"stable"})).await {
+            if result["offer"].is_object() {
+                let _ = app.emit("update-status-changed", &result);
             }
         }
     });
@@ -260,16 +260,19 @@ fn emit_progress<R: tauri::Runtime>(
     total: Option<u64>,
     message: &str,
 ) {
-    let _ = app.emit(
-        "update-progress",
-        json!({
-            "stage": stage,
-            "percent": percent,
-            "downloaded": downloaded,
-            "total": total,
-            "message": message,
-        }),
-    );
+    let payload = json!({
+        "stage": stage,
+        "percent": percent,
+        "downloaded": downloaded,
+        "total": total,
+        "message": message,
+    });
+    if let Some(state) = app.try_state::<WindowsUpdates>() {
+        if let Ok(mut guard) = state.progress.lock() {
+            *guard = (stage != "idle").then(|| payload.clone());
+        }
+    }
+    let _ = app.emit("update-progress", payload);
 }
 
 struct ProgressResetGuard<'a, R: tauri::Runtime> {
@@ -411,12 +414,11 @@ pub(crate) async fn command<R: tauri::Runtime>(
     data: &Value,
 ) -> Result<Value, String> {
     let state = app.state::<WindowsUpdates>();
-    let mut offer = state.offer.lock().await;
     let mut notice = None;
     let directory = default_dir()?;
     let paused = homeproxy_agent::controller::updates_paused(&directory)?;
     if paused {
-        *offer = None;
+        *state.offer.lock().await = None;
         if !matches!(command, "update-status" | "update-cancel") {
             return Err(PAUSED.into());
         }
@@ -425,7 +427,7 @@ pub(crate) async fn command<R: tauri::Runtime>(
     match command {
         "update-status" => {}
         "update-check" => {
-            let _progress_guard = ProgressResetGuard::new(app);
+            let progress_guard = ProgressResetGuard::new(app);
             emit_progress(app, "checking", None, None, None, "Проверка обновлений…");
             let channel = data["channel"].as_str().ok_or("Укажите канал")?;
             if !matches!(channel, "dev" | "beta" | "stable") {
@@ -434,13 +436,16 @@ pub(crate) async fn command<R: tauri::Runtime>(
             let (Some(endpoint), Some(key)) = (ENDPOINT, PUBLIC_KEY) else {
                 return Err("Источник обновлений не задан в сборке".into());
             };
-            if offer
-                .as_ref()
-                .is_some_and(|current| current.staged.is_some())
             {
-                return Err("Сначала отмените подготовленное обновление".into());
+                let mut offer = state.offer.lock().await;
+                if offer
+                    .as_ref()
+                    .is_some_and(|current| current.staged.is_some())
+                {
+                    return Err("Сначала отмените подготовленное обновление".into());
+                }
+                *offer = None;
             }
-            *offer = None;
             let feed_base = endpoint
                 .replace("{channel}", channel)
                 .trim_end_matches('/')
@@ -453,12 +458,15 @@ pub(crate) async fn command<R: tauri::Runtime>(
                     Ok(bytes) => bytes,
                     Err(err) => {
                         if let Some(soft) = classify_check_error(&err) {
+                            drop(progress_guard);
                             notice = Some(soft);
+                            let offer = state.offer.lock().await;
                             return Ok(build_status_json(
                                 &installed_version,
                                 paused,
                                 &offer,
                                 notice,
+                                current_progress(app),
                             ));
                         }
                         return Err("Не удалось получить манифест обновлений Windows".into());
@@ -468,12 +476,15 @@ pub(crate) async fn command<R: tauri::Runtime>(
                 Ok(bytes) => bytes,
                 Err(err) => {
                     if let Some(soft) = classify_check_error(&err) {
+                        drop(progress_guard);
                         notice = Some(soft);
+                        let offer = state.offer.lock().await;
                         return Ok(build_status_json(
                             &installed_version,
                             paused,
                             &offer,
                             notice,
+                            current_progress(app),
                         ));
                     }
                     return Err("Не удалось получить подпись обновлений Windows".into());
@@ -488,6 +499,7 @@ pub(crate) async fn command<R: tauri::Runtime>(
                 &installed_version,
                 channel,
             )? {
+                let mut offer = state.offer.lock().await;
                 *offer = Some(Offer {
                     channel: channel.to_owned(),
                     artifact,
@@ -496,15 +508,24 @@ pub(crate) async fn command<R: tauri::Runtime>(
             } else {
                 notice = Some("Совместимых обновлений нет");
             }
+            drop(progress_guard);
         }
         "update-install" => {
-            let _progress_guard = ProgressResetGuard::new(app);
+            let progress_guard = ProgressResetGuard::new(app);
+            let channel = data["channel"]
+                .as_str()
+                .ok_or("Сначала проверьте выбранный канал")?
+                .to_owned();
+            let req_version = data["version"]
+                .as_str()
+                .ok_or("Сначала проверьте выбранный канал")?
+                .to_owned();
             let (download_url, expected_size, expected_sha, version) = {
+                let offer = state.offer.lock().await;
                 let selected = offer
                     .as_ref()
                     .filter(|entry| {
-                        data["channel"] == entry.channel
-                            && data["version"] == entry.artifact.version
+                        channel == entry.channel && req_version == entry.artifact.version
                     })
                     .ok_or("Сначала проверьте выбранный канал")?;
                 (
@@ -559,13 +580,21 @@ pub(crate) async fn command<R: tauri::Runtime>(
             if !digest.eq_ignore_ascii_case(expected_sha.trim()) {
                 return Err("Контрольная сумма пакета обновления не совпадает".into());
             }
-            if let Some(selected) = offer.as_mut() {
-                selected.staged = Some(bytes);
+            {
+                let mut offer = state.offer.lock().await;
+                if let Some(selected) = offer
+                    .as_mut()
+                    .filter(|entry| entry.channel == channel && entry.artifact.version == version)
+                {
+                    selected.staged = Some(bytes);
+                }
             }
+            drop(progress_guard);
         }
         "update-confirm" => {
             let mut progress_guard = ProgressResetGuard::new(app);
             let bytes = {
+                let offer = state.offer.lock().await;
                 let selected = offer.as_ref().ok_or("Подготовьте обновление")?;
                 selected.staged.clone().ok_or("Подготовьте обновление")?
             };
@@ -658,15 +687,17 @@ pub(crate) async fn command<R: tauri::Runtime>(
 
             progress_guard.disarm();
             app.exit(0);
+            let offer = state.offer.lock().await;
             return Ok(build_status_json(
                 &installed_version,
                 paused,
                 &offer,
                 Some("Обновление запускается..."),
+                current_progress(app),
             ));
         }
         "update-cancel" => {
-            if let Some(entry) = offer.as_mut() {
+            if let Some(entry) = state.offer.lock().await.as_mut() {
                 entry.staged = None;
             }
             emit_progress(app, "idle", None, None, None, "");
@@ -674,12 +705,18 @@ pub(crate) async fn command<R: tauri::Runtime>(
         }
         _ => return Err("Неизвестное действие обновления".into()),
     }
-    Ok(build_status_json(
+    let offer = state.offer.lock().await;
+    let status = build_status_json(
         &installed_version,
         paused,
         &offer,
         notice,
-    ))
+        current_progress(app),
+    );
+    if matches!(command, "update-check" | "update-install" | "update-cancel") {
+        let _ = app.emit("update-status-changed", &status);
+    }
+    Ok(status)
 }
 
 fn build_status_json(
@@ -687,6 +724,7 @@ fn build_status_json(
     paused: bool,
     offer: &Option<Offer>,
     notice: Option<&str>,
+    progress: Option<Value>,
 ) -> Value {
     let active = offer.as_ref().is_some_and(|entry| entry.staged.is_some());
     json!({
@@ -697,6 +735,7 @@ fn build_status_json(
         "active": active,
         "confirm": active,
         "notice": notice.or(active.then_some("Пакет проверен и готов к установке")),
+        "progress": progress,
         "offer": offer.as_ref().map(|entry| json!({
             "channel": entry.channel,
             "version": entry.artifact.version,

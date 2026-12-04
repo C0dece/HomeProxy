@@ -417,7 +417,7 @@ impl Engine {
             let ok = Client::builder()
                 .proxy(proxy.basic_auth(tag, &self.token))
                 .redirect(reqwest::redirect::Policy::none())
-                .timeout(Duration::from_secs(4))
+                .timeout(Duration::from_millis(2500))
                 .build()
                 .and_then(|client| client.head(url).send())
                 .is_ok_and(|r| r.status().is_success());

@@ -658,8 +658,9 @@ async fn resume_controller() -> Result<(), String> {
         return Ok(());
     }
     let mode = fs::read_to_string(&marker).unwrap_or_default();
+    let want_tun = mode.trim() == "tun" || crate::windows_autostart::load_settings().tun_enabled;
     super::start_agent().await?;
-    if mode.trim() == "tun" && super::windows_mode::tun_task_installed() {
+    if want_tun && super::windows_mode::tun_task_installed() {
         let _ = tauri::async_runtime::spawn_blocking(|| super::windows_mode::switch(true)).await;
     }
     match fs::remove_file(marker) {

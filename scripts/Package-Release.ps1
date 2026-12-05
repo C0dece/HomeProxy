@@ -91,6 +91,9 @@ $artifacts = @(
     (Get-Artifact $agentPortableZip 'agent' 'windows' 'amd64'),
     (Get-Artifact 'homeproxy-browser.zip' 'browser' 'chromium' 'any')
 )
+if (Test-Path -LiteralPath (Join-Path $out 'homeproxy-browser.crx')) {
+    $artifacts += (Get-Artifact 'homeproxy-browser.crx' 'browser-crx' 'chromium' 'any')
+}
 foreach ($arch in @('aarch64', 'x86_64')) {
     $file = "homeproxy-android-$arch.apk"
     Copy-Item -LiteralPath (Join-Path $android $file) -Destination $out

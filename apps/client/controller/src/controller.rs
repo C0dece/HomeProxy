@@ -18,8 +18,8 @@ use tiny_http::{Header, Request, Server};
 use crate::{
     engine::Engine,
     policy::{
-        effective_rules, generate, generate_custom, parse_web, Action, Configuration, CustomProxy,
-        Ports, Profile, ProxyListen, Rule, ServiceGroup, ServiceGroupEntry,
+        effective_rules, generate, generate_custom, parse_web, Action, Configuration, CoreSettings,
+        CustomProxy, Ports, Profile, ProxyListen, Rule, ServiceGroup, ServiceGroupEntry,
     },
     random_token, secure,
     traffic_log::TrafficLog,
@@ -75,6 +75,7 @@ struct Stored {
     routing_mode: String,
     #[serde(default = "default_base_route")]
     auto_base_route: String,
+    core_settings: CoreSettings,
 }
 
 pub fn updates_paused(directory: &Path) -> Result<bool, String> {
@@ -109,6 +110,7 @@ impl Default for Stored {
             custom_proxy: None,
             routing_mode: String::new(),
             auto_base_route: default_base_route(),
+            core_settings: CoreSettings::default(),
         }
     }
 }
@@ -333,7 +335,7 @@ pub fn serve(options: Options) -> Result<(), String> {
         ),
     );
     let engine_token = random_token()?;
-    let engine = Engine::new(
+    let mut engine = Engine::new(
         options.binary.clone(),
         ports.clone(),
         engine_token.clone(),
@@ -341,6 +343,7 @@ pub fn serve(options: Options) -> Result<(), String> {
         options.strict,
         log.clone(),
     )?;
+    engine.set_core_settings(state.core_settings.clone());
     let http = build_http_client(false, options.tun, options.strict)?;
     let http_local_tls = build_http_client(true, options.tun, options.strict)?;
     let initial_sync = if options.tun && state.remote.is_some() {
@@ -490,10 +493,15 @@ pub fn serve(options: Options) -> Result<(), String> {
                     None
                 };
             }
+            let base_probe = if ctl.options.probe_seconds != 20 {
+                ctl.options.probe_seconds
+            } else {
+                u64::from(ctl.state.core_settings.probe_interval_sec.max(5))
+            };
             let interval = if ctl.engine.has_degraded_selected() {
                 Duration::from_secs(3)
             } else {
-                Duration::from_secs(ctl.options.probe_seconds)
+                Duration::from_secs(base_probe)
             };
             next_probe = Instant::now() + interval;
         }
@@ -690,22 +698,31 @@ impl Controller {
             .map_err(|_| "Не удалось записать защищённую конфигурацию".into())
     }
 
-    fn active_probe_url(&self) -> Option<String> {
-        if self.state.config_mode == "custom" {
-            self.state.custom_proxy.as_ref().map(|_| {
-                self.state
+    fn active_probe_url_for(state: &Stored) -> Option<String> {
+        let override_url = state.core_settings.probe_url.trim();
+        if !override_url.is_empty() {
+            return Some(override_url.to_string());
+        }
+        if state.config_mode == "custom" {
+            state.custom_proxy.as_ref().map(|_| {
+                state
                     .remote
                     .as_ref()
                     .map(|r| r.probe_url.clone())
                     .unwrap_or_else(|| "https://cp.cloudflare.com/generate_204".into())
             })
         } else {
-            self.state.remote.as_ref().map(|r| r.probe_url.clone())
+            state.remote.as_ref().map(|r| r.probe_url.clone())
         }
+    }
+
+    fn active_probe_url(&self) -> Option<String> {
+        Self::active_probe_url_for(&self.state)
     }
 
     fn apply(&mut self, state: &Stored, verify: bool) -> Result<(), String> {
         let was_alive = self.engine.alive();
+        self.engine.set_core_settings(state.core_settings.clone());
         let mut ports = self.ports.clone();
         ports.listen = state.proxy_listen.clone();
         ports.proxy = ports.listen.port;
@@ -719,6 +736,7 @@ impl Controller {
                     state.custom,
                     &ports,
                     &self.engine_token,
+                    &state.core_settings,
                 );
                 if self.options.tun {
                     let scheme = if cp.tls { "https" } else { "http" };
@@ -733,14 +751,12 @@ impl Controller {
                         &origin,
                         &executable,
                         self.options.strict,
+                        &state.core_settings,
                     )?;
                 }
-                let probe_url = state
-                    .remote
-                    .as_ref()
-                    .map(|r| r.probe_url.as_str())
-                    .unwrap_or("https://cp.cloudflare.com/generate_204");
-                let restarted = self.engine.replace(generated, probe_url, verify)?;
+                let probe_url = Self::active_probe_url_for(state)
+                    .unwrap_or_else(|| "https://cp.cloudflare.com/generate_204".into());
+                let restarted = self.engine.replace(generated, &probe_url, verify)?;
                 self.log.record_agent(
                     "AGENT",
                     &format!(
@@ -772,6 +788,7 @@ impl Controller {
                 state.custom,
                 &ports,
                 &self.engine_token,
+                &state.core_settings,
             );
             if self.options.tun {
                 let origin = &state
@@ -788,9 +805,12 @@ impl Controller {
                     origin,
                     &executable,
                     self.options.strict,
+                    &state.core_settings,
                 )?;
             }
-            let restarted = self.engine.replace(generated, &remote.probe_url, verify)?;
+            let probe_url =
+                Self::active_probe_url_for(state).unwrap_or_else(|| remote.probe_url.clone());
+            let restarted = self.engine.replace(generated, &probe_url, verify)?;
             self.log.record_agent(
                 "AGENT",
                 &format!(
@@ -911,7 +931,9 @@ impl Controller {
         match self.sync() {
             Ok(()) => {
                 self.last_error = None;
-                self.sync_delay = Duration::from_secs(10);
+                self.sync_delay = Duration::from_secs(u64::from(
+                    self.state.core_settings.sync_interval_sec.max(5),
+                ));
             }
             Err(error) => {
                 self.sync_delay = (self.sync_delay * 2).min(Duration::from_secs(30));
@@ -1132,6 +1154,7 @@ impl Controller {
             "subscription"
         };
         let browser_dir = self.options.directory.join("browser-extension");
+        let browser_crx = browser_dir.join("homeproxy-browser.crx");
         json!({
             "linked": self.state.enrollment.is_some(),
             "serverUrl": self.state.enrollment.as_ref().map(|e| e.url.as_str()),
@@ -1159,6 +1182,8 @@ impl Controller {
             "autoBaseRoute": auto_base_route,
             "browserExtensionDir": browser_dir.to_string_lossy(),
             "browserExtensionInstalled": browser_dir.join("manifest.json").is_file(),
+            "browserExtensionCrx": browser_crx.is_file().then(|| browser_crx.to_string_lossy().into_owned()),
+            "coreSettings": &self.state.core_settings,
             "ack": self.state.previous_ack,
             "proxyPort": self.ports.proxy,
             "proxyListen": {
@@ -1196,6 +1221,7 @@ impl Controller {
                     local_groups: next.local_groups,
                     proxy_listen: next.proxy_listen,
                     custom_proxy: next.custom_proxy,
+                    core_settings: next.core_settings,
                     ..Stored::default()
                 };
                 self.commit(next, false)?;
@@ -1682,6 +1708,13 @@ impl Controller {
                     "groupName": group_name,
                     "route": self.engine.status()
                 }));
+            }
+            "save-core-settings" => {
+                let mut core: CoreSettings = serde_json::from_value(data.clone())
+                    .map_err(|_| "Некорректные параметры ядра и агента")?;
+                core.validate()?;
+                next.core_settings = core;
+                self.commit(next, false)?;
             }
             _ => return Err("Неизвестная команда".into()),
         }

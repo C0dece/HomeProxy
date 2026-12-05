@@ -51,7 +51,12 @@ class HomeProxyVpnService : VpnService(), CommandServerHandler {
     @Volatile private var selected: String? = null
     @Volatile private var manualSelected: String? = null
     @Volatile private var serverDirect = false
+    @Volatile private var probeIntervalMs = 20_000L
+    @Volatile private var probeTimeoutMs = 4_500L
+    @Volatile private var probeThreshold = 3
+    @Volatile private var lastProbeAt = 0L
     private val health = ConcurrentHashMap<String, Int>()
+    private val failures = ConcurrentHashMap<String, Int>()
     private val latencies = ConcurrentHashMap<String, Long>()
     private val recentDomains = LinkedHashMap<String, RecentDomain>()
     private val probes = Executors.newFixedThreadPool(4)
@@ -81,7 +86,7 @@ class HomeProxyVpnService : VpnService(), CommandServerHandler {
                 if (action == ACTION_MODE_RULES) MobileRuntime.applyQuickModeSafe(this, "rules")
                 else if (action == ACTION_MODE_ALL) MobileRuntime.applyQuickModeSafe(this, "all")
             }
-            ticker = MobileRuntime.worker.scheduleWithFixedDelay({ MobileRuntime.tick(this) }, 6, 6, TimeUnit.SECONDS)
+            ticker = MobileRuntime.worker.scheduleWithFixedDelay({ MobileRuntime.tick(this) }, 5, 5, TimeUnit.SECONDS)
         } else if (action == ACTION_MODE_RULES) {
             MobileRuntime.worker.execute { MobileRuntime.applyQuickModeSafe(this, "rules") }
         } else if (action == ACTION_MODE_ALL) {
@@ -134,9 +139,17 @@ class HomeProxyVpnService : VpnService(), CommandServerHandler {
         candidates = plan.getJSONArray("candidates")
         val outbounds = configObj.optJSONArray("outbounds") ?: JSONArray()
         hasServerDirect = (0 until outbounds.length()).any { outbounds.getJSONObject(it).optString("tag") == "server-direct" }
-        probeUrl = state.optJSONObject("remote")?.optString("probeUrl")?.takeIf { it.isNotEmpty() }
-            ?: "https://cp.cloudflare.com/generate_204"
+        val coreSettings = MobileRuntime.effectiveCoreSettings(state)
+        probeIntervalMs = coreSettings.optLong("probeIntervalSec", 20L).coerceIn(5L, 120L) * 1000L
+        probeTimeoutMs = coreSettings.optLong("probeTimeoutMs", 4500L).coerceIn(1000L, 15_000L)
+        probeThreshold = coreSettings.optInt("probeFailuresThreshold", 3).coerceIn(1, 10)
+        val customProbe = coreSettings.optString("probeUrl", "").trim()
+        probeUrl = customProbe.ifEmpty {
+            state.optJSONObject("remote")?.optString("probeUrl")?.takeIf { it.isNotEmpty() }
+                ?: "https://cp.cloudflare.com/generate_204"
+        }
         health.clear()
+        failures.clear()
         latencies.clear()
         selected = null
         connected = true
@@ -168,29 +181,57 @@ class HomeProxyVpnService : VpnService(), CommandServerHandler {
         selected = tag
     }
 
+    internal fun maybeProbe() {
+        if (!connected) return
+        val activeFailCount = selected?.let { failures[it] ?: 0 } ?: 0
+        val interval = if (activeFailCount in 1 until probeThreshold) 3_000L else probeIntervalMs
+        val now = android.os.SystemClock.elapsedRealtime()
+        if (now - lastProbeAt >= interval) {
+            probe()
+        }
+    }
+
     internal fun probe() {
         if (!connected) return
+        lastProbeAt = android.os.SystemClock.elapsedRealtime()
         val tags = (0 until candidates.length()).map { candidates.getJSONObject(it).getString("tag") }
         val all = if (hasServerDirect) tags + "server-direct" else tags
+        val threshold = probeThreshold.coerceIn(1, 10)
+        val waitMs = (probeTimeoutMs + 1500L).coerceAtLeast(3000L)
         val results = probes.invokeAll(all.map { tag ->
             Callable {
                 val started = System.nanoTime()
-                val ok = MobileRuntime.testRoute(probeUrl, probePort, tag, secret)
+                val ok = MobileRuntime.testRoute(probeUrl, probePort, tag, secret, probeTimeoutMs)
                 val ms = ((System.nanoTime() - started) / 1_000_000L).coerceAtLeast(1L)
                 ok to ms
             }
-        }, 7, TimeUnit.SECONDS)
+        }, waitMs, TimeUnit.MILLISECONDS)
         all.zip(results).forEach { (tag, result) ->
             val pair = if (!result.isCancelled) result.get() else (false to 0L)
             val available = pair.first
-            health[tag] = if (available) minOf(2, (health[tag] ?: 0) + 1) else 0
-            if (available) latencies[tag] = pair.second else latencies.remove(tag)
+            if (available) {
+                failures[tag] = 0
+                health[tag] = minOf(2, (health[tag] ?: 0) + 1)
+                latencies[tag] = pair.second
+            } else {
+                val fail = (failures[tag] ?: 0) + 1
+                failures[tag] = fail
+                val prevHealth = health[tag] ?: 0
+                if (fail >= threshold || prevHealth == 0) {
+                    health[tag] = 0
+                    latencies.remove(tag)
+                }
+            }
         }
-        serverDirect = (health["server-direct"] ?: 0) > 0
-        val currentGood = (selected?.let { health[it] } ?: 0) > 0
+        serverDirect = (health["server-direct"] ?: 0) > 0 && (failures["server-direct"] ?: 0) < threshold
+        val currentGood = selected?.let { (health[it] ?: 0) > 0 && (failures[it] ?: 0) < threshold } == true
         val minimum = if (currentGood) 2 else 1
-        val manualBest = manualSelected?.takeIf { tag -> tags.contains(tag) && (health[tag] ?: 0) > 0 }
-        val next = manualBest ?: tags.firstOrNull { it == selected && currentGood || (health[it] ?: 0) >= minimum }
+        val manualBest = manualSelected?.takeIf { tag ->
+            tags.contains(tag) && (health[tag] ?: 0) > 0 && (failures[tag] ?: 0) < threshold
+        }
+        val next = manualBest ?: tags.firstOrNull {
+            (it == selected && currentGood) || ((health[it] ?: 0) >= minimum && (failures[it] ?: 0) == 0)
+        }
         if (next != selected) {
             MobileRuntime.select(controlPort, next ?: "unavailable", secret)
             selected = next
@@ -273,6 +314,7 @@ class HomeProxyVpnService : VpnService(), CommandServerHandler {
         manualSelected = null
         serverDirect = false
         health.clear()
+        failures.clear()
         latencies.clear()
         val service = core
         core = null

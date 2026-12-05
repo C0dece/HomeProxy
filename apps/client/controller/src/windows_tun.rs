@@ -1,4 +1,4 @@
-use crate::policy::{process_pattern, tun_dns, Action, Profile};
+use crate::policy::{process_pattern, tun_dns, Action, CoreSettings, Profile};
 use serde_json::{json, Value};
 use std::path::Path;
 use url::{Host, Url};
@@ -32,7 +32,9 @@ fn build_regular_tun_dns(
     profile: Profile,
     custom: Action,
     origin: &Url,
+    core: &CoreSettings,
 ) -> Value {
+    let (proxy_dns_ip, proxy_dns_name) = core.proxy_dns_endpoint();
     let mut servers = vec![
         json!({
             "type": "hosts",
@@ -42,14 +44,14 @@ fn build_regular_tun_dns(
         json!({
             "type": "udp",
             "tag": "bootstrap-dns",
-            "server": "8.8.8.8"
+            "server": core.bootstrap_dns
         }),
         json!({
             "type": "https",
             "tag": "proxy-dns",
-            "server": "1.1.1.1",
+            "server": proxy_dns_ip,
             "path": "/dns-query",
-            "tls": {"enabled": true, "server_name": "cloudflare-dns.com"},
+            "tls": {"enabled": true, "server_name": proxy_dns_name},
             "detour": "selected-proxy"
         }),
     ];
@@ -57,9 +59,9 @@ fn build_regular_tun_dns(
         servers.push(json!({
             "type": "https",
             "tag": "server-dns",
-            "server": "1.1.1.1",
+            "server": proxy_dns_ip,
             "path": "/dns-query",
-            "tls": {"enabled": true, "server_name": "cloudflare-dns.com"},
+            "tls": {"enabled": true, "server_name": proxy_dns_name},
             "detour": "server-direct"
         }));
     }
@@ -81,12 +83,14 @@ fn build_regular_tun_dns(
             }));
         }
     }
-    // Strip HTTPS/SVCB/AAAA records so Chromium does not adopt ECH/h3 or stall on IPv6 over IPv4 proxies.
-    dns_rules.push(json!({
-        "query_type": ["HTTPS", "SVCB", "AAAA"],
-        "action": "predefined",
-        "rcode": "NOERROR"
-    }));
+    if core.strip_https_dns {
+        // Strip HTTPS/SVCB/AAAA records so Chromium does not adopt ECH/h3 or stall on IPv6 over IPv4 proxies.
+        dns_rules.push(json!({
+            "query_type": ["HTTPS", "SVCB", "AAAA"],
+            "action": "predefined",
+            "rcode": "NOERROR"
+        }));
+    }
 
     for rule in route_rules {
         if rule.get("inbound").is_some()
@@ -131,14 +135,17 @@ fn build_regular_tun_dns(
         _ => "proxy-dns",
     };
 
-    json!({
+    let mut dns = json!({
         "servers": servers,
         "rules": dns_rules,
         "final": final_server,
-        "cache_capacity": 4096,
-        "strategy": "ipv4_only",
+        "cache_capacity": core.dns_cache_capacity,
         "reverse_mapping": true
-    })
+    });
+    if core.dns_strategy != "auto" {
+        dns["strategy"] = json!(core.dns_strategy);
+    }
+    dns
 }
 
 pub(crate) fn configure(
@@ -148,12 +155,13 @@ pub(crate) fn configure(
     origin: &Url,
     agent_executable: &Path,
     strict: bool,
+    core: &CoreSettings,
 ) -> Result<(), String> {
     let mut tun_inbound = json!({
         "type": "tun", "tag": "windows-tun", "interface_name": "HomeProxy",
         "address": ["172.22.133.1/30", "fdfe:dcba:9877::1/126"],
-        "mtu": 1400, "auto_route": true, "strict_route": strict,
-        "stack": if strict { "gvisor" } else { "mixed" }
+        "mtu": core.tun_mtu, "auto_route": true, "strict_route": strict,
+        "stack": if strict { "gvisor" } else { core.tun_stack.as_str() }
     });
     if !strict {
         let mut excluded: Vec<String> = [
@@ -280,23 +288,25 @@ pub(crate) fn configure(
         );
         bypass_index += 1;
     }
-    // Reject browser DoH endpoints so browsers fall back to system DNS hijacked by TUN.
-    rules.insert(
-        bypass_index,
-        json!({
-            "inbound": "windows-tun",
-            "domain": BROWSER_DOH_HOSTS,
-            "port": 443,
-            "action": "reject"
-        }),
-    );
+    if core.block_browser_doh {
+        // Reject browser DoH endpoints so browsers fall back to system DNS hijacked by TUN.
+        rules.insert(
+            bypass_index,
+            json!({
+                "inbound": "windows-tun",
+                "domain": BROWSER_DOH_HOSTS,
+                "port": 443,
+                "action": "reject"
+            }),
+        );
+    }
     config["route"]["auto_detect_interface"] = json!(true);
     config["route"]["default_domain_resolver"] = json!("bootstrap-dns");
     let has_server_direct = config["outbounds"]
         .as_array()
         .is_some_and(|outs| outs.iter().any(|o| o["tag"] == "server-direct"));
     let dns = if strict {
-        let mut dns = tun_dns(profile, custom);
+        let mut dns = tun_dns(profile, custom, core);
         dns["servers"]
             .as_array_mut()
             .ok_or("Отсутствуют серверы DNS Windows TUN")?
@@ -326,7 +336,14 @@ pub(crate) fn configure(
             .as_array()
             .map(Vec::as_slice)
             .unwrap_or(&[]);
-        build_regular_tun_dns(route_rules, has_server_direct, profile, custom, origin)
+        build_regular_tun_dns(
+            route_rules,
+            has_server_direct,
+            profile,
+            custom,
+            origin,
+            core,
+        )
     };
     for outbound in config["outbounds"]
         .as_array_mut()
@@ -525,6 +542,7 @@ mod tests {
             &Url::parse("https://control.example.test:8443").unwrap(),
             Path::new(r"C:\Program Files\HomeProxy\homeproxy-agent.exe"),
             true,
+            &CoreSettings::default(),
         )
         .unwrap();
         assert_eq!(config["inbounds"][1]["strict_route"], true);
@@ -619,6 +637,7 @@ mod tests {
             &Url::parse("https://192.168.1.50:8443").unwrap(),
             Path::new(r"\\?\C:\Users\codece\AppData\Local\HomeProxy Agent\homeproxy-agent.exe"),
             false,
+            &CoreSettings::default(),
         )
         .unwrap();
         assert_eq!(config["inbounds"][1]["strict_route"], false);
@@ -671,6 +690,7 @@ mod tests {
             &Url::parse("https://hp.example.test:8443").unwrap(),
             Path::new(r"C:\Apps\HomeProxy\homeproxy-agent.exe"),
             false,
+            &CoreSettings::default(),
         )
         .unwrap();
         assert!(!domain_config["dns"]["servers"]

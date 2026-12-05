@@ -63,6 +63,87 @@ internal object MobileRuntime {
         return (0 until rules.length()).none { rules.getJSONObject(it).optBoolean("locked") }
     }
 
+    internal fun defaultCoreSettings(): JSONObject = JSONObject()
+        .put("tunStack", "gvisor")
+        .put("tunMtu", 1400)
+        .put("blockQuic", true)
+        .put("sniffTimeoutMs", 150)
+        .put("tcpKeepAliveSec", 20)
+        .put("tcpKeepAliveIntervalSec", 10)
+        .put("connectTimeoutSec", 5)
+        .put("tcpFastOpen", true)
+        .put("dnsStrategy", "ipv4_only")
+        .put("bootstrapDns", "8.8.8.8")
+        .put("proxyDnsPreset", "cloudflare")
+        .put("dnsCacheCapacity", 4096)
+        .put("blockBrowserDoh", true)
+        .put("stripHttpsDns", true)
+        .put("logLevel", "info")
+        .put("probeIntervalSec", 20)
+        .put("probeTimeoutMs", 4500)
+        .put("probeFailuresThreshold", 3)
+        .put("interruptOnSwitch", false)
+        .put("syncIntervalSec", 10)
+        .put("probeUrl", "")
+
+    internal fun effectiveCoreSettings(current: JSONObject): JSONObject {
+        val merged = defaultCoreSettings()
+        val saved = current.optJSONObject("coreSettings") ?: return merged
+        for (key in saved.keys()) {
+            merged.put(key, saved.get(key))
+        }
+        return merged
+    }
+
+    private fun validateCoreSettings(context: Context, raw: JSONObject): JSONObject {
+        val normalized = effectiveCoreSettings(JSONObject().put("coreSettings", raw))
+        val stack = normalized.optString("tunStack", "gvisor").trim().lowercase()
+        if (stack !in setOf("mixed", "system", "gvisor")) throw MobileFailure("Стек TUN должен быть mixed, system или gvisor")
+        val mtu = normalized.optInt("tunMtu", 1400)
+        if (mtu !in 1280..1500) throw MobileFailure("MTU TUN должен быть от 1280 до 1500")
+        val sniffMs = normalized.optInt("sniffTimeoutMs", 150)
+        if (sniffMs !in 50..1000) throw MobileFailure("Таймаут sniff должен быть от 50 до 1000 мс")
+        val keepAlive = normalized.optInt("tcpKeepAliveSec", 20)
+        if (keepAlive !in 5..120) throw MobileFailure("TCP keep-alive должен быть от 5 до 120 с")
+        val keepAliveInt = normalized.optInt("tcpKeepAliveIntervalSec", 10)
+        if (keepAliveInt !in 5..60) throw MobileFailure("Интервал TCP keep-alive должен быть от 5 до 60 с")
+        val connectTimeout = normalized.optInt("connectTimeoutSec", 5)
+        if (connectTimeout !in 2..30) throw MobileFailure("Таймаут подключения должен быть от 2 до 30 с")
+        val dnsStrategy = normalized.optString("dnsStrategy", "ipv4_only").trim().lowercase()
+        if (dnsStrategy !in setOf("ipv4_only", "prefer_ipv4", "prefer_ipv6", "auto")) throw MobileFailure("Недопустимая стратегия DNS")
+        val bootstrap = normalized.optString("bootstrapDns", "8.8.8.8").trim()
+        val ipOk = try { InetAddress.getByName(bootstrap).hostAddress == bootstrap || bootstrap.contains(':') } catch (_: Exception) { false }
+        if (bootstrap.isEmpty() || !ipOk) throw MobileFailure("Bootstrap DNS должен быть корректным IP-адресом")
+        val dnsPreset = normalized.optString("proxyDnsPreset", "cloudflare").trim().lowercase()
+        if (dnsPreset !in setOf("cloudflare", "quad9", "google")) throw MobileFailure("Пресет DNS должен быть cloudflare, quad9 или google")
+        val cacheCap = normalized.optInt("dnsCacheCapacity", 4096)
+        if (cacheCap !in 512..16384) throw MobileFailure("Размер DNS-кэша должен быть от 512 до 16384")
+        val logLevel = normalized.optString("logLevel", "info").trim().lowercase()
+        if (logLevel !in setOf("error", "warn", "info", "debug")) throw MobileFailure("Уровень логов должен быть error, warn, info или debug")
+        val probeInterval = normalized.optInt("probeIntervalSec", 20)
+        if (probeInterval !in 5..120) throw MobileFailure("Интервал проверки узлов должен быть от 5 до 120 с")
+        val probeTimeout = normalized.optInt("probeTimeoutMs", 4500)
+        if (probeTimeout !in 1000..15000) throw MobileFailure("Таймаут пробы должен быть от 1000 до 15000 мс")
+        val threshold = normalized.optInt("probeFailuresThreshold", 3)
+        if (threshold !in 1..10) throw MobileFailure("Порог отказов должен быть от 1 до 10")
+        val syncSec = normalized.optInt("syncIntervalSec", 10)
+        if (syncSec !in 5..300) throw MobileFailure("Интервал синхронизации должен быть от 5 до 300 с")
+        val probeUrl = normalized.optString("probeUrl", "").trim()
+        if (probeUrl.isNotEmpty()) {
+            val uri = try { URI(probeUrl) } catch (_: Exception) { null }
+            if (uri == null || uri.host == null || (uri.scheme != "https" && !(debug(context) && uri.scheme == "http" && uri.host == "127.0.0.1"))) {
+                throw MobileFailure("URL проверки должен начинаться с https://")
+            }
+        }
+        return normalized
+            .put("tunStack", stack)
+            .put("dnsStrategy", dnsStrategy)
+            .put("bootstrapDns", bootstrap)
+            .put("proxyDnsPreset", dnsPreset)
+            .put("logLevel", logLevel)
+            .put("probeUrl", probeUrl)
+    }
+
     private fun localSettings(current: JSONObject): JSONObject = JSONObject()
         .put("local", current.optJSONArray("local") ?: JSONArray())
         .put("localGroups", current.optJSONArray("localGroups") ?: JSONArray())
@@ -72,6 +153,7 @@ internal object MobileRuntime {
             if (current.has("customProxy")) put("customProxy", current.getJSONObject("customProxy"))
             if (current.has("configMode")) put("configMode", current.getString("configMode"))
             if (current.has("autoBaseRoute")) put("autoBaseRoute", current.getString("autoBaseRoute"))
+            if (current.has("coreSettings")) put("coreSettings", current.getJSONObject("coreSettings"))
         }
 
     fun isReady(current: JSONObject): Boolean {
@@ -153,7 +235,12 @@ internal object MobileRuntime {
             .put("customProxy", customProxySafe)
             .put("canEditGlobal", remote?.optBoolean("canEditGlobal", false) ?: false)
             .put("routingMode", routingMode)
-            .put("autoBaseRoute", if (current.optString("autoBaseRoute", "direct") == "proxy") "proxy" else "direct")
+            .put("autoBaseRoute", when (current.optString("autoBaseRoute", "direct")) {
+                "auto" -> "auto"
+                "proxy" -> "proxy"
+                else -> "direct"
+            })
+            .put("coreSettings", effectiveCoreSettings(current))
             .put("profile", profile)
             .put("custom", custom)
             .put("revision", remote?.optLong("revision") ?: JSONObject.NULL)
@@ -244,6 +331,11 @@ internal object MobileRuntime {
                 val tag = args.optString("tag").trim()
                 if (tag.isEmpty()) throw MobileFailure("Укажите выходной узел")
                 engine?.selectCandidate(tag) ?: throw MobileFailure("VPN не запущен")
+            }
+            "save-core-settings" -> {
+                val validated = validateCoreSettings(context, args)
+                val next = JSONObject(current.toString()).put("coreSettings", validated)
+                if (isReady(next)) apply(context, next) else persist(context, next)
             }
             "save-local-group" -> {
                 val name = args.optString("name", "").trim()
@@ -441,7 +533,7 @@ internal object MobileRuntime {
                 if (ack == 204) persist(context, JSONObject(saved.toString()).put("ack", revision))
             }
             message = null
-            syncInterval = 12_000L
+            syncInterval = effectiveCoreSettings(saved).optLong("syncIntervalSec", 10L).coerceIn(5L, 300L) * 1000L
         } catch (_: IOException) {
             online = false
             message = "Сервер недоступен. Используются сохранённые настройки"
@@ -485,6 +577,7 @@ internal object MobileRuntime {
             .put("custom", state.optString("custom", "PROXY"))
             .put("probePort", probePort).put("controlPort", controlPort).put("secret", secret)
             .put("debugLoopback", debug(context))
+            .put("coreSettings", effectiveCoreSettings(state))
         state.optJSONObject("remote")?.let { argument.put("remote", it) }
         state.optJSONObject("customProxy")?.let { argument.put("customProxy", it) }
         val result = JSONObject(NativePlan.render(argument.toString()))
@@ -532,7 +625,7 @@ internal object MobileRuntime {
     fun tick(service: HomeProxyVpnService) {
         if (engine !== service) return
         if (service.connected) {
-            try { service.probe() } catch (_: Exception) { message = "Проверка маршрута VPN не удалась" }
+            try { service.maybeProbe() } catch (_: Exception) { message = "Проверка маршрута VPN не удалась" }
             try { service.pollConnections() } catch (_: Exception) { }
         } else if (service.isAlwaysOn) {
             establish(service)
@@ -563,14 +656,15 @@ internal object MobileRuntime {
         if (engine?.isAlwaysOn == true) throw MobileFailure("Выключите Always-on VPN в настройках Android")
     }
 
-    fun testRoute(url: String, port: Int, name: String, secret: String): Boolean = try {
+    fun testRoute(url: String, port: Int, name: String, secret: String, timeoutMs: Long = 4500L): Boolean = try {
         val probe = http.newBuilder()
+            .callTimeout(timeoutMs.coerceIn(1000L, 15_000L), TimeUnit.MILLISECONDS)
             .proxy(Proxy(Proxy.Type.HTTP, InetSocketAddress("127.0.0.1", port)))
             .proxyAuthenticator { _, response ->
                 if (response.request.header("Proxy-Authorization") != null) null
                 else response.request.newBuilder().header("Proxy-Authorization", Credentials.basic(name, secret)).build()
             }.build()
-        probe.newCall(Request.Builder().url(url).head().build()).execute().use { it.isSuccessful }
+        probe.newCall(Request.Builder().url(url).head().build()).execute().use { it.isSuccessful || it.isRedirect }
     } catch (_: Exception) { false }
 
     fun applyQuickMode(context: Context, mode: String) {
@@ -581,7 +675,7 @@ internal object MobileRuntime {
         val current = state(context)
         val next = JSONObject(current.toString())
         val baseRoute = args.optString("baseRoute", "")
-        if (baseRoute == "direct" || baseRoute == "proxy") {
+        if (baseRoute == "auto" || baseRoute == "direct" || baseRoute == "proxy") {
             next.put("autoBaseRoute", baseRoute)
         }
         val effectiveBase = next.optString("autoBaseRoute", "direct")

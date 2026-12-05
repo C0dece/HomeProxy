@@ -285,20 +285,31 @@ func (s *server) coreConfig(q queryer) ([]byte, error) {
 	if err := rows.Err(); err != nil {
 		return nil, err
 	}
+	s.cfgMu.RLock()
+	cfgSnapshot := s.cfg
+	s.cfgMu.RUnlock()
+	cs := normalizedCoreSettings(cfgSnapshot.Core)
+	keepAlive := strconv.Itoa(cs.TCPKeepAliveSec) + "s"
+	keepAliveInt := strconv.Itoa(cs.TCPKeepAliveIntervalSec) + "s"
+	connectTimeout := strconv.Itoa(cs.ConnectTimeoutSec) + "s"
+
 	users := make([]obj, 0, len(accounts)*2)
-	rules := []obj{{"network": "udp", "action": "reject"}}
+	rules := []obj{}
+	if !cs.AllowUDP {
+		rules = append(rules, obj{"network": "udp", "action": "reject"})
+	}
 	dnsServers := []obj{{"type": "local", "tag": "system"}}
 	outbounds := []obj{{
 		"type":                    "direct",
 		"tag":                     "server-direct",
-		"tcp_keep_alive":          "20s",
-		"tcp_keep_alive_interval": "10s",
-		"connect_timeout":         "5s",
-		"tcp_fast_open":           true,
+		"tcp_keep_alive":          keepAlive,
+		"tcp_keep_alive_interval": keepAliveInt,
+		"connect_timeout":         connectTimeout,
+		"tcp_fast_open":           *cs.TCPFastOpen,
 	}}
-	if !s.cfg.LoopbackDev {
+	if !cfgSnapshot.LoopbackDev {
 		resolve := obj{"action": "resolve"}
-		if dns := s.cfg.DestinationDNS; dns != nil {
+		if dns := cfgSnapshot.DestinationDNS; dns != nil {
 			dnsServers = append(dnsServers, obj{
 				"type": "https", "tag": "destination-dns", "server": dns.Address,
 				"tls": obj{"enabled": true, "server_name": dns.ServerName},
@@ -328,10 +339,10 @@ func (s *server) coreConfig(q queryer) ([]byte, error) {
 					"server_port":             p.Port,
 					"username":                p.Username,
 					"password":                p.Password,
-					"tcp_keep_alive":          "20s",
-					"tcp_keep_alive_interval": "10s",
-					"connect_timeout":         "5s",
-					"tcp_fast_open":           true,
+					"tcp_keep_alive":          keepAlive,
+					"tcp_keep_alive_interval": keepAliveInt,
+					"connect_timeout":         connectTimeout,
+					"tcp_fast_open":           *cs.TCPFastOpen,
 				}
 				if p.TLS {
 					out["tls"] = obj{"enabled": true, "server_name": p.Host}
@@ -353,19 +364,23 @@ func (s *server) coreConfig(q queryer) ([]byte, error) {
 	}
 	// An explicit rejection prevents the first outbound becoming a default.
 	rules = append(rules, obj{"action": "reject"})
-	listen, rawPort, _ := net.SplitHostPort(s.cfg.TunnelListen)
+	listen, rawPort, _ := net.SplitHostPort(cfgSnapshot.TunnelListen)
 	port, _ := strconv.Atoi(rawPort)
 	inbounds := []obj{}
 	if len(users) != 0 {
 		inbounds = append(inbounds, obj{"type": "vless", "tag": "devices", "listen": listen, "listen_port": port, "users": users,
-			"tls": obj{"enabled": true, "server_name": s.cfg.ServerName,
-				"reality": obj{"enabled": true, "handshake": obj{"server": s.cfg.HandshakeHost, "server_port": s.cfg.HandshakePort},
+			"tls": obj{"enabled": true, "server_name": cfgSnapshot.ServerName,
+				"reality": obj{"enabled": true, "handshake": obj{"server": cfgSnapshot.HandshakeHost, "server_port": cfgSnapshot.HandshakePort},
 					"private_key": base64.RawURLEncoding.EncodeToString(s.key.Bytes()), "short_id": []string{s.shortID}}}})
 	}
+	logCfg := obj{"disabled": true}
+	if cs.LogLevel != "disabled" {
+		logCfg = obj{"level": cs.LogLevel, "timestamp": true}
+	}
 	return json.Marshal(obj{
-		"log":      obj{"disabled": true},
+		"log":      logCfg,
 		"route":    obj{"rules": rules, "default_domain_resolver": "system"},
-		"dns":      obj{"servers": dnsServers, "final": "system", "cache_capacity": 4096},
+		"dns":      obj{"servers": dnsServers, "final": "system", "cache_capacity": cs.DNSCacheCapacity},
 		"inbounds": inbounds, "outbounds": outbounds,
 		"experimental": obj{"clash_api": obj{"external_controller": s.core.control, "secret": s.core.token}},
 	})

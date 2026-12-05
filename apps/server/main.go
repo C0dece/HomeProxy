@@ -49,6 +49,7 @@ type settings struct {
 	DestinationDNS         *dnsResolver        `json:"destinationDns"`
 	Network                *networkSettings    `json:"network,omitempty"`
 	AutoBackup             *autoBackupSettings `json:"autoBackup,omitempty"`
+	Core                   *coreSettings       `json:"core,omitempty"`
 
 	Listen         string  `json:"listen"`
 	PublicListen   string  `json:"publicListen"`
@@ -185,6 +186,9 @@ func (c settings) validate() error {
 	if base.Scheme != "https" && !(c.LoopbackDev && base.Scheme == "http") ||
 		probe.Scheme != "https" && !(c.LoopbackDev && probe.Scheme == "http" && isLoopback(probe.Hostname())) {
 		return errors.New("HTTPS is required for the public API and probe")
+	}
+	if err := validateCoreSettings(c.Core); err != nil {
+		return err
 	}
 	return nil
 }
@@ -411,6 +415,8 @@ func (s *server) adminRoutes(r *http.ServeMux) {
 	r.HandleFunc("GET /api/v1/admin/network", s.admin(s.getNetwork))
 	r.HandleFunc("PUT /api/v1/admin/network", s.admin(s.putNetwork))
 	r.HandleFunc("POST /api/v1/admin/network/diagnose", s.admin(s.diagnoseNetworkHandler))
+	r.HandleFunc("GET /api/v1/admin/core-settings", s.admin(s.getCoreSettings))
+	r.HandleFunc("PUT /api/v1/admin/core-settings", s.admin(s.putCoreSettings))
 	if s.cfg.AdminDir == nil {
 		if bundledAdmin != nil {
 			r.Handle("GET /", http.FileServerFS(bundledAdmin))

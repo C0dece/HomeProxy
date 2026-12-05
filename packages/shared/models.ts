@@ -17,6 +17,66 @@ export type CustomProxy = {
   serverName?: string
 }
 
+export type TunStack = 'mixed' | 'system' | 'gvisor'
+export type DnsStrategy = 'ipv4_only' | 'prefer_ipv4' | 'prefer_ipv6' | 'auto'
+export type ProxyDnsPreset = 'cloudflare' | 'quad9' | 'google'
+export type CoreLogLevel = 'error' | 'warn' | 'info' | 'debug'
+
+export type CoreSettings = {
+  tunStack: TunStack
+  tunMtu: number
+  blockQuic: boolean
+  sniffTimeoutMs: number
+  tcpKeepAliveSec: number
+  tcpKeepAliveIntervalSec: number
+  connectTimeoutSec: number
+  tcpFastOpen: boolean
+  dnsStrategy: DnsStrategy
+  bootstrapDns: string
+  proxyDnsPreset: ProxyDnsPreset
+  dnsCacheCapacity: number
+  blockBrowserDoh: boolean
+  stripHttpsDns: boolean
+  logLevel: CoreLogLevel
+  probeIntervalSec: number
+  probeTimeoutMs: number
+  probeFailuresThreshold: number
+  interruptOnSwitch: boolean
+  syncIntervalSec: number
+  probeUrl: string
+}
+
+export const DEFAULT_CORE_SETTINGS: CoreSettings = {
+  tunStack: 'mixed',
+  tunMtu: 1400,
+  blockQuic: true,
+  sniffTimeoutMs: 150,
+  tcpKeepAliveSec: 20,
+  tcpKeepAliveIntervalSec: 10,
+  connectTimeoutSec: 5,
+  tcpFastOpen: true,
+  dnsStrategy: 'ipv4_only',
+  bootstrapDns: '8.8.8.8',
+  proxyDnsPreset: 'cloudflare',
+  dnsCacheCapacity: 4096,
+  blockBrowserDoh: true,
+  stripHttpsDns: true,
+  logLevel: 'info',
+  probeIntervalSec: 20,
+  probeTimeoutMs: 4500,
+  probeFailuresThreshold: 3,
+  interruptOnSwitch: false,
+  syncIntervalSec: 10,
+  probeUrl: ''
+}
+
+export function defaultCoreSettings(android = false): CoreSettings {
+  return {
+    ...DEFAULT_CORE_SETTINGS,
+    tunStack: android ? 'gvisor' : 'mixed'
+  }
+}
+
 export type Rule = {
   id?: string
   userId?: string

@@ -24,6 +24,7 @@ pub struct DesktopSettings {
     pub start_minimized: bool,
     #[serde(default = "default_true")]
     pub server_auto_restart: bool,
+    pub tun_enabled: bool,
 }
 
 impl Default for DesktopSettings {
@@ -33,6 +34,7 @@ impl Default for DesktopSettings {
             auto_connect: false,
             start_minimized: false,
             server_auto_restart: true,
+            tun_enabled: false,
         }
     }
 }
@@ -167,4 +169,25 @@ pub fn set_autostart(enabled: bool) -> Result<(), String> {
     };
     unsafe { RegCloseKey(hkey) };
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::DesktopSettings;
+
+    #[test]
+    fn desktop_settings_roundtrip_and_backcompat() {
+        let legacy = br#"{"appMode":"agent","autoConnect":true,"startMinimized":false}"#;
+        let parsed: DesktopSettings = serde_json::from_slice(legacy).unwrap();
+        assert!(!parsed.tun_enabled);
+        assert!(parsed.server_auto_restart);
+        assert!(parsed.auto_connect);
+
+        let mut next = parsed;
+        next.tun_enabled = true;
+        let encoded = serde_json::to_vec(&next).unwrap();
+        let restored: DesktopSettings = serde_json::from_slice(&encoded).unwrap();
+        assert!(restored.tun_enabled);
+        assert_eq!(restored.app_mode.as_deref(), Some("agent"));
+    }
 }

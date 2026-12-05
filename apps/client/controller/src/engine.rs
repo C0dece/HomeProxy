@@ -11,7 +11,7 @@ use reqwest::blocking::Client;
 use serde_json::{json, Value};
 
 use crate::{
-    policy::{Candidate, Generated, Ports},
+    policy::{Candidate, CoreSettings, Generated, Ports},
     traffic_log::{classify_outbound, TrafficLog},
 };
 
@@ -21,6 +21,7 @@ pub struct Engine {
     token: String,
     client: Client,
     tun: bool,
+    core: CoreSettings,
     log: Arc<TrafficLog>,
     child: Option<Child>,
     installed: Option<Generated>,
@@ -74,6 +75,7 @@ impl Engine {
             token,
             client,
             tun,
+            core: CoreSettings::default(),
             log,
             child: None,
             installed: None,
@@ -179,7 +181,7 @@ impl Engine {
         } else {
             cfg.clone()
         };
-        runtime_config["log"] = json!({"level": "info", "timestamp": false});
+        runtime_config["log"] = json!({"level": self.core.log_level, "timestamp": false});
         let mut spawned = self.spawn(&runtime_config, "run", true)?;
         if let Some(stdout) = spawned.stdout.take() {
             Self::spawn_log_reader(stdout, self.log.clone());
@@ -276,10 +278,16 @@ impl Engine {
         self.alive() && self.selected.is_some()
     }
 
+    pub fn set_core_settings(&mut self, core: CoreSettings) {
+        self.core = core;
+    }
+
     pub fn has_degraded_selected(&self) -> bool {
-        self.selected
-            .as_deref()
-            .is_some_and(|tag| matches!(self.failures.get(tag).copied().unwrap_or(0), 1 | 2))
+        let threshold = self.core.probe_failures_threshold.max(1);
+        self.selected.as_deref().is_some_and(|tag| {
+            let fail = self.failures.get(tag).copied().unwrap_or(0);
+            fail > 0 && fail < threshold
+        })
     }
 
     pub fn select_candidate(&mut self, tag: &str) -> Result<(), String> {
@@ -420,6 +428,8 @@ impl Engine {
         if has_server_direct {
             tags.push("server-direct");
         }
+        let timeout_ms = u64::from(self.core.probe_timeout_ms.max(1000));
+        let threshold = self.core.probe_failures_threshold.max(1);
         let endpoint = format!("http://127.0.0.1:{}", self.ports.probe);
         let test = |tag: &str| {
             let Ok(proxy) = reqwest::Proxy::all(&endpoint) else {
@@ -429,7 +439,7 @@ impl Engine {
             let ok = Client::builder()
                 .proxy(proxy.basic_auth(tag, &self.token))
                 .redirect(reqwest::redirect::Policy::none())
-                .timeout(Duration::from_millis(4500))
+                .timeout(Duration::from_millis(timeout_ms))
                 .build()
                 .and_then(|client| client.head(url).send())
                 .is_ok_and(|r| r.status().is_success() || r.status().is_redirection());
@@ -454,6 +464,7 @@ impl Engine {
                 tag,
                 available,
                 latency,
+                threshold,
             );
         }
         self.direct_available = self.health.get("server-direct").copied().unwrap_or(0) > 0;
@@ -464,6 +475,7 @@ impl Engine {
             self.manual_selected.as_deref(),
             &self.health,
             &self.failures,
+            threshold,
         );
         if best.as_deref() != selected {
             self.select(best.as_deref().unwrap_or("unavailable"))?;
@@ -624,6 +636,7 @@ fn record_probe_outcome(
     tag: &str,
     available: bool,
     latency: Option<u32>,
+    threshold: u8,
 ) {
     if available {
         failures.insert(tag.to_string(), 0);
@@ -636,7 +649,7 @@ fn record_probe_outcome(
         let fail = failures.entry(tag.to_string()).or_default();
         *fail = fail.saturating_add(1);
         let count = health.entry(tag.to_string()).or_default();
-        if *fail >= 3 || *count == 0 {
+        if *fail >= threshold || *count == 0 {
             *count = 0;
             latencies.remove(tag);
         }
@@ -649,9 +662,11 @@ fn select_probe_candidate(
     manual_selected: Option<&str>,
     health: &HashMap<String, u8>,
     failures: &HashMap<String, u8>,
+    threshold: u8,
 ) -> Option<String> {
     let is_alive = |tag: &str| {
-        health.get(tag).copied().unwrap_or(0) > 0 && failures.get(tag).copied().unwrap_or(0) < 3
+        health.get(tag).copied().unwrap_or(0) > 0
+            && failures.get(tag).copied().unwrap_or(0) < threshold
     };
     let still_healthy = selected.is_some_and(is_alive);
     let minimum = if still_healthy { 2 } else { 1 };
@@ -698,6 +713,7 @@ mod tests {
             "p1",
             true,
             Some(40),
+            3,
         );
         record_probe_outcome(
             &mut health,
@@ -706,8 +722,9 @@ mod tests {
             "p2",
             true,
             Some(90),
+            3,
         );
-        let mut selected = select_probe_candidate(&candidates, None, None, &health, &failures);
+        let mut selected = select_probe_candidate(&candidates, None, None, &health, &failures, 3);
         assert_eq!(selected.as_deref(), Some("p1"));
 
         // Transient 1st and 2nd probe failures must keep active p1 instead of resetting connection.
@@ -718,9 +735,16 @@ mod tests {
             "p1",
             false,
             None,
+            3,
         );
-        selected =
-            select_probe_candidate(&candidates, selected.as_deref(), None, &health, &failures);
+        selected = select_probe_candidate(
+            &candidates,
+            selected.as_deref(),
+            None,
+            &health,
+            &failures,
+            3,
+        );
         assert_eq!(selected.as_deref(), Some("p1"));
         assert_eq!(failures.get("p1").copied(), Some(1));
 
@@ -731,9 +755,16 @@ mod tests {
             "p1",
             false,
             None,
+            3,
         );
-        selected =
-            select_probe_candidate(&candidates, selected.as_deref(), None, &health, &failures);
+        selected = select_probe_candidate(
+            &candidates,
+            selected.as_deref(),
+            None,
+            &health,
+            &failures,
+            3,
+        );
         assert_eq!(selected.as_deref(), Some("p1"));
 
         // Recovery resets failure counter without switching away.
@@ -744,6 +775,7 @@ mod tests {
             "p1",
             true,
             Some(45),
+            3,
         );
         assert_eq!(failures.get("p1").copied(), Some(0));
 
@@ -756,10 +788,17 @@ mod tests {
                 "p1",
                 false,
                 None,
+                3,
             );
         }
-        selected =
-            select_probe_candidate(&candidates, selected.as_deref(), None, &health, &failures);
+        selected = select_probe_candidate(
+            &candidates,
+            selected.as_deref(),
+            None,
+            &health,
+            &failures,
+            3,
+        );
         assert_eq!(selected.as_deref(), Some("p2"));
 
         for _ in 0..3 {
@@ -770,10 +809,17 @@ mod tests {
                 "p2",
                 false,
                 None,
+                3,
             );
         }
-        selected =
-            select_probe_candidate(&candidates, selected.as_deref(), None, &health, &failures);
+        selected = select_probe_candidate(
+            &candidates,
+            selected.as_deref(),
+            None,
+            &health,
+            &failures,
+            3,
+        );
         assert_eq!(selected, None);
     }
 }

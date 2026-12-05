@@ -329,21 +329,22 @@ fn route(action: Action, default: Action) -> Value {
     }
 }
 
-pub(crate) fn tun_dns(profile: Profile, custom: Action) -> Value {
+pub(crate) fn tun_dns(profile: Profile, custom: Action, core: &CoreSettings) -> Value {
     let dns_route = match (profile, custom) {
         (Profile::DirectInternet, _) | (Profile::Custom, Action::LocalDirect) => None,
         (Profile::Custom, Action::ServerDirect) => Some("server-direct"),
         (Profile::Custom, Action::Block) => Some("unavailable"),
         _ => Some("selected-proxy"),
     };
+    let (dns_server, dns_name) = core.proxy_dns_endpoint();
     let mut https = json!({
-        "type": "https", "tag": "routed-dns", "server": "9.9.9.9", "path": "/dns-query",
-        "tls": {"enabled": true, "server_name": "dns.quad9.net"}
+        "type": "https", "tag": "routed-dns", "server": dns_server, "path": "/dns-query",
+        "tls": {"enabled": true, "server_name": dns_name}
     });
     if let Some(detour) = dns_route {
         https["detour"] = json!(detour);
     }
-    json!({
+    let mut dns = json!({
         "servers": [
             {"type": "local", "tag": "system"},
             {"type": "fakeip", "tag": "fake", "inet4_range": "198.18.0.0/15", "inet6_range": "fc00::/18"},
@@ -351,8 +352,12 @@ pub(crate) fn tun_dns(profile: Profile, custom: Action) -> Value {
         ],
         "rules": [{"query_type": ["A", "AAAA"], "action": "route", "server": "fake", "rewrite_ttl": 60}],
         "final": "routed-dns",
-        "cache_capacity": 4096
-    })
+        "cache_capacity": core.dns_cache_capacity
+    });
+    if core.dns_strategy != "auto" {
+        dns["strategy"] = json!(core.dns_strategy);
+    }
+    dns
 }
 
 pub fn effective_rules(
@@ -534,14 +539,151 @@ pub struct Ports {
     pub listen: ProxyListen,
 }
 
-fn apply_dialer_tuning(outbound: &mut Value) {
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default, rename_all = "camelCase")]
+pub struct CoreSettings {
+    pub tun_stack: String,
+    pub tun_mtu: u16,
+    pub block_quic: bool,
+    pub sniff_timeout_ms: u16,
+    pub tcp_keep_alive_sec: u16,
+    pub tcp_keep_alive_interval_sec: u16,
+    pub connect_timeout_sec: u16,
+    pub tcp_fast_open: bool,
+    pub dns_strategy: String,
+    pub bootstrap_dns: String,
+    pub proxy_dns_preset: String,
+    pub dns_cache_capacity: u32,
+    pub block_browser_doh: bool,
+    pub strip_https_dns: bool,
+    pub log_level: String,
+    pub probe_interval_sec: u16,
+    pub probe_timeout_ms: u16,
+    pub probe_failures_threshold: u8,
+    pub interrupt_on_switch: bool,
+    pub sync_interval_sec: u16,
+    pub probe_url: String,
+}
+
+impl Default for CoreSettings {
+    fn default() -> Self {
+        Self {
+            tun_stack: "mixed".into(),
+            tun_mtu: 1400,
+            block_quic: true,
+            sniff_timeout_ms: 150,
+            tcp_keep_alive_sec: 20,
+            tcp_keep_alive_interval_sec: 10,
+            connect_timeout_sec: 5,
+            tcp_fast_open: true,
+            dns_strategy: "ipv4_only".into(),
+            bootstrap_dns: "8.8.8.8".into(),
+            proxy_dns_preset: "cloudflare".into(),
+            dns_cache_capacity: 4096,
+            block_browser_doh: true,
+            strip_https_dns: true,
+            log_level: "info".into(),
+            probe_interval_sec: 20,
+            probe_timeout_ms: 4500,
+            probe_failures_threshold: 3,
+            interrupt_on_switch: false,
+            sync_interval_sec: 10,
+            probe_url: String::new(),
+        }
+    }
+}
+
+impl CoreSettings {
+    pub fn for_android() -> Self {
+        Self {
+            tun_stack: "gvisor".into(),
+            ..Self::default()
+        }
+    }
+
+    pub fn proxy_dns_endpoint(&self) -> (&'static str, &'static str) {
+        match self.proxy_dns_preset.as_str() {
+            "quad9" => ("9.9.9.9", "dns.quad9.net"),
+            "google" => ("8.8.8.8", "dns.google"),
+            _ => ("1.1.1.1", "cloudflare-dns.com"),
+        }
+    }
+
+    pub fn validate(&mut self) -> Result<(), String> {
+        self.tun_stack = self.tun_stack.trim().to_lowercase();
+        if !matches!(self.tun_stack.as_str(), "mixed" | "system" | "gvisor") {
+            return Err("Стек TUN должен быть mixed, system или gvisor".into());
+        }
+        if !(1280..=1500).contains(&self.tun_mtu) {
+            return Err("MTU TUN должен быть от 1280 до 1500".into());
+        }
+        if !(50..=1000).contains(&self.sniff_timeout_ms) {
+            return Err("Таймаут sniff должен быть от 50 до 1000 мс".into());
+        }
+        if !(5..=120).contains(&self.tcp_keep_alive_sec) {
+            return Err("TCP keep-alive должен быть от 5 до 120 с".into());
+        }
+        if !(5..=60).contains(&self.tcp_keep_alive_interval_sec) {
+            return Err("Интервал TCP keep-alive должен быть от 5 до 60 с".into());
+        }
+        if !(2..=30).contains(&self.connect_timeout_sec) {
+            return Err("Таймаут подключения должен быть от 2 до 30 с".into());
+        }
+        self.dns_strategy = self.dns_strategy.trim().to_lowercase();
+        if !matches!(
+            self.dns_strategy.as_str(),
+            "ipv4_only" | "prefer_ipv4" | "prefer_ipv6" | "auto"
+        ) {
+            return Err(
+                "Допустимая стратегия DNS: ipv4_only, prefer_ipv4, prefer_ipv6 или auto".into(),
+            );
+        }
+        self.bootstrap_dns = self.bootstrap_dns.trim().to_string();
+        if self.bootstrap_dns.parse::<IpAddr>().is_err() {
+            return Err("Bootstrap DNS должен быть корректным IP-адресом".into());
+        }
+        self.proxy_dns_preset = self.proxy_dns_preset.trim().to_lowercase();
+        if !matches!(
+            self.proxy_dns_preset.as_str(),
+            "cloudflare" | "quad9" | "google"
+        ) {
+            return Err("Пресет DNS должен быть cloudflare, quad9 или google".into());
+        }
+        if !(512..=16384).contains(&self.dns_cache_capacity) {
+            return Err("Размер DNS-кэша должен быть от 512 до 16384".into());
+        }
+        self.log_level = self.log_level.trim().to_lowercase();
+        if !matches!(self.log_level.as_str(), "error" | "warn" | "info" | "debug") {
+            return Err("Уровень логов должен быть error, warn, info или debug".into());
+        }
+        if !(5..=120).contains(&self.probe_interval_sec) {
+            return Err("Интервал проверки узлов должен быть от 5 до 120 с".into());
+        }
+        if !(1000..=15000).contains(&self.probe_timeout_ms) {
+            return Err("Таймаут пробы должен быть от 1000 до 15000 мс".into());
+        }
+        if !(1..=10).contains(&self.probe_failures_threshold) {
+            return Err("Порог отказов должен быть от 1 до 10".into());
+        }
+        if !(5..=300).contains(&self.sync_interval_sec) {
+            return Err("Интервал синхронизации должен быть от 5 до 300 с".into());
+        }
+        self.probe_url = self.probe_url.trim().to_string();
+        if !self.probe_url.is_empty() {
+            parse_web(&self.probe_url, cfg!(debug_assertions))?;
+        }
+        Ok(())
+    }
+}
+
+fn apply_dialer_tuning(outbound: &mut Value, core: &CoreSettings) {
     if matches!(outbound["type"].as_str(), Some("block" | "selector")) {
         return;
     }
-    outbound["tcp_keep_alive"] = json!("20s");
-    outbound["tcp_keep_alive_interval"] = json!("10s");
-    outbound["connect_timeout"] = json!("5s");
-    outbound["tcp_fast_open"] = json!(true);
+    outbound["tcp_keep_alive"] = json!(format!("{}s", core.tcp_keep_alive_sec));
+    outbound["tcp_keep_alive_interval"] = json!(format!("{}s", core.tcp_keep_alive_interval_sec));
+    outbound["connect_timeout"] = json!(format!("{}s", core.connect_timeout_sec));
+    outbound["tcp_fast_open"] = json!(core.tcp_fast_open);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -554,15 +696,16 @@ fn assemble_config(
     custom: Action,
     ports: &Ports,
     secret: &str,
+    core: &CoreSettings,
 ) -> Generated {
     for outbound in &mut outbounds {
-        apply_dialer_tuning(outbound);
+        apply_dialer_tuning(outbound, core);
     }
     let mut tags: Vec<_> = candidates.iter().map(|c| c.tag.as_str()).collect();
     tags.push("unavailable");
     outbounds.push(
         json!({"type": "selector", "tag": "selected-proxy", "outbounds": tags,
-        "default": "unavailable", "interrupt_exist_connections": false}),
+        "default": "unavailable", "interrupt_exist_connections": core.interrupt_on_switch}),
     );
     let mut users: Vec<_> = candidates
         .iter()
@@ -590,7 +733,10 @@ fn assemble_config(
         json!({"type": "mixed", "tag": "browser-server", "listen": "127.0.0.1", "listen_port": ports.proxy + 4}),
         json!({"type": "mixed", "tag": "probe", "listen": "127.0.0.1", "listen_port": ports.probe, "users": users}),
     ];
-    let mut rules = vec![json!({"network": "udp", "action": "reject"})];
+    let mut rules = Vec::new();
+    if core.block_quic {
+        rules.push(json!({"network": "udp", "action": "reject"}));
+    }
     rules.extend(candidates.iter().map(
         |c| json!({"inbound": "probe", "auth_user": c.tag, "action": "route", "outbound": c.tag}),
     ));
@@ -598,7 +744,7 @@ fn assemble_config(
         rules.push(json!({"inbound": "probe", "auth_user": "server-direct", "action": "route", "outbound": "server-direct"}));
     }
     rules.push(json!({"inbound": "probe", "action": "reject"}));
-    rules.push(json!({"action": "sniff", "timeout": "150ms"}));
+    rules.push(json!({"action": "sniff", "timeout": format!("{}ms", core.sniff_timeout_ms)}));
     let default = match profile {
         Profile::DirectInternet => Action::LocalDirect,
         Profile::Custom => custom,
@@ -635,17 +781,22 @@ fn assemble_config(
     }
     rules.extend(ordered.iter().filter(|r| !r.locked).filter_map(route_rule));
     rules.push(route(default, Action::Proxy));
+    let mut dns = json!({"servers": [{"type": "local", "tag": "system"}], "cache_capacity": core.dns_cache_capacity});
+    if core.dns_strategy != "auto" {
+        dns["strategy"] = json!(core.dns_strategy);
+    }
     let config = json!({
         "log": {"disabled": true},
         "inbounds": inbounds,
         "outbounds": outbounds,
-        "dns": {"servers": [{"type": "local", "tag": "system"}], "cache_capacity": 4096},
+        "dns": dns,
         "route": {"rules": rules, "default_domain_resolver": "system"},
         "experimental": {"clash_api": {"external_controller": format!("127.0.0.1:{}", ports.control), "secret": secret}}
     });
     Generated { config, candidates }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn generate(
     remote: &Configuration,
     local_groups: &[ServiceGroup],
@@ -654,6 +805,7 @@ pub fn generate(
     custom: Action,
     ports: &Ports,
     secret: &str,
+    core: &CoreSettings,
 ) -> Generated {
     let mut outbounds = vec![
         json!({"type": "direct", "tag": "local-direct"}),
@@ -688,10 +840,11 @@ pub fn generate(
     }
     let ordered = effective_rules(&remote.rules, &remote.groups, local_groups, local);
     assemble_config(
-        outbounds, candidates, true, ordered, profile, custom, ports, secret,
+        outbounds, candidates, true, ordered, profile, custom, ports, secret, core,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn generate_custom(
     custom_proxy: &CustomProxy,
     local_groups: &[ServiceGroup],
@@ -700,6 +853,7 @@ pub fn generate_custom(
     custom: Action,
     ports: &Ports,
     secret: &str,
+    core: &CoreSettings,
 ) -> Generated {
     let tag = "custom-0".to_string();
     let proto = custom_proxy.protocol.to_uppercase();
@@ -770,7 +924,7 @@ pub fn generate_custom(
     }];
     let ordered = effective_rules(&[], &[], local_groups, local);
     assemble_config(
-        outbounds, candidates, false, ordered, profile, custom, ports, secret,
+        outbounds, candidates, false, ordered, profile, custom, ports, secret, core,
     )
 }
 
@@ -887,6 +1041,7 @@ mod tests {
                 listen: ProxyListen::default(),
             },
             "secret",
+            &CoreSettings::default(),
         );
         assert_eq!(
             generated
@@ -986,6 +1141,7 @@ mod tests {
                 listen,
             },
             "secret",
+            &CoreSettings::default(),
         );
         let apps = &generated.config["inbounds"][0];
         assert_eq!(apps["listen"], "0.0.0.0");
@@ -1065,6 +1221,7 @@ mod tests {
                 Action::Proxy,
                 &ports,
                 "secret",
+                &CoreSettings::default(),
             );
             assert_eq!(generated.candidates.len(), 1);
             assert_eq!(generated.candidates[0].tag, "custom-0");
@@ -1092,6 +1249,105 @@ mod tests {
                     String::from_utf8_lossy(&result.stderr)
                 );
             }
+        }
+    }
+
+    #[test]
+    fn core_settings_validation_and_custom_tuning_pass_sing_box() {
+        let mut settings = CoreSettings {
+            tun_stack: "system".into(),
+            tun_mtu: 1380,
+            block_quic: false,
+            sniff_timeout_ms: 250,
+            tcp_keep_alive_sec: 30,
+            tcp_keep_alive_interval_sec: 15,
+            connect_timeout_sec: 8,
+            tcp_fast_open: false,
+            dns_strategy: "prefer_ipv4".into(),
+            bootstrap_dns: "1.1.1.1".into(),
+            proxy_dns_preset: "quad9".into(),
+            dns_cache_capacity: 8192,
+            block_browser_doh: false,
+            strip_https_dns: false,
+            log_level: "warn".into(),
+            probe_interval_sec: 30,
+            probe_timeout_ms: 6000,
+            probe_failures_threshold: 4,
+            interrupt_on_switch: true,
+            sync_interval_sec: 20,
+            probe_url: String::new(),
+        };
+        settings.validate().unwrap();
+        let mut bad = settings.clone();
+        bad.tun_mtu = 900;
+        assert!(bad.validate().is_err());
+        bad = settings.clone();
+        bad.bootstrap_dns = "not-an-ip".into();
+        assert!(bad.validate().is_err());
+
+        let remote = Configuration {
+            client_updates_paused: false,
+            can_edit_global: false,
+            api: 1,
+            device_id: "dev1".into(),
+            revision: 1,
+            rules: vec![],
+            groups: vec![],
+            home: ServerEndpoint {
+                host: "127.0.0.1".into(),
+                port: 8444,
+                id: "11111111-1111-1111-1111-111111111111".into(),
+                direct_id: "22222222-2222-2222-2222-222222222222".into(),
+                server_name: "localhost".into(),
+                public_key: "jNXHt1yRo0vDuchQlIP6Z0ZvjT3KtzVI-T4E7RoLJS0".into(),
+                short_id: "0123456789abcdef".into(),
+            },
+            proxies: vec![],
+            probe_url: "http://127.0.0.1:80/probe".into(),
+        };
+        let generated = generate(
+            &remote,
+            &[],
+            &[],
+            Profile::Auto,
+            Action::Proxy,
+            &Ports {
+                proxy: 17770,
+                probe: 17775,
+                control: 17776,
+                listen: ProxyListen::default(),
+            },
+            "secret",
+            &settings,
+        );
+        let rules = generated.config["route"]["rules"].as_array().unwrap();
+        assert!(!rules
+            .iter()
+            .any(|r| r["network"] == "udp" && r["action"] == "reject"));
+        assert_eq!(generated.config["dns"]["cache_capacity"], 8192);
+        assert_eq!(generated.config["dns"]["strategy"], "prefer_ipv4");
+
+        let binary = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../.tools/sing-box-1.14.4-windows-amd64/sing-box.exe");
+        if cfg!(windows) && binary.exists() {
+            let mut child = Command::new(&binary)
+                .args(["check", "-c", "stdin"])
+                .stdin(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            child
+                .stdin
+                .take()
+                .unwrap()
+                .write_all(generated.config.to_string().as_bytes())
+                .unwrap();
+            let result = child.wait_with_output().unwrap();
+            assert!(
+                result.status.success(),
+                "{}",
+                String::from_utf8_lossy(&result.stderr)
+            );
         }
     }
 }

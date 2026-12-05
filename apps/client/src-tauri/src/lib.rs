@@ -95,6 +95,10 @@ mod server_stubs {
     pub async fn open_logs_folder() -> Result<(), String> {
         Err(UNSUPPORTED.into())
     }
+    #[tauri::command]
+    pub async fn open_browser_extension_folder() -> Result<(), String> {
+        Err(UNSUPPORTED.into())
+    }
 }
 
 #[cfg(windows)]
@@ -110,6 +114,24 @@ async fn open_logs_folder() -> Result<(), String> {
 }
 
 #[cfg(windows)]
+#[tauri::command]
+async fn open_browser_extension_folder() -> Result<(), String> {
+    let dir = default_dir()?.join("browser-extension");
+    std::fs::create_dir_all(&dir)
+        .map_err(|_| "Не удалось создать папку расширения браузера".to_string())?;
+    let crx = dir.join("homeproxy-browser.crx");
+    let mut cmd = std::process::Command::new("explorer.exe");
+    if crx.is_file() {
+        cmd.arg(format!("/select,{}", crx.display()));
+    } else {
+        cmd.arg(&dir);
+    }
+    cmd.spawn()
+        .map_err(|_| "Не удалось открыть папку расширения браузера".to_string())?;
+    Ok(())
+}
+
+#[cfg(windows)]
 fn desktop_settings_payload(stored: &windows_autostart::DesktopSettings) -> Value {
     json!({
         "appMode": windows_autostart::effective_app_mode(),
@@ -117,6 +139,7 @@ fn desktop_settings_payload(stored: &windows_autostart::DesktopSettings) -> Valu
         "autoConnect": stored.auto_connect,
         "startMinimized": stored.start_minimized,
         "serverAutoRestart": stored.server_auto_restart,
+        "tunEnabled": stored.tun_enabled,
         "tunTaskInstalled": windows_mode::tun_task_installed(),
         "serverBinaryAvailable": windows_autostart::server_binary_available(),
         "appDir": windows_autostart::exe_dir()
@@ -139,9 +162,18 @@ async fn agent_command(
     #[cfg(windows)]
     if command == "windows-tun" {
         let tun = data["tun"].as_bool().ok_or("Выберите режим Windows")?;
-        return tauri::async_runtime::spawn_blocking(move || windows_mode::switch(tun))
-            .await
-            .map_err(|_| "Переключение режима прервано")?;
+        return tauri::async_runtime::spawn_blocking(move || {
+            let status = windows_mode::switch(tun)?;
+            let actual_tun = status["tun"].as_bool().unwrap_or(tun);
+            let mut stored = windows_autostart::load_settings();
+            if stored.tun_enabled != actual_tun {
+                stored.tun_enabled = actual_tun;
+                windows_autostart::save_settings(&stored)?;
+            }
+            Ok(status)
+        })
+        .await
+        .map_err(|_| "Переключение режима прервано")?;
     }
     #[cfg(windows)]
     if command == "install-tun-task" {
@@ -239,6 +271,13 @@ fn start_local_agent() -> Result<(), String> {
         return Err(format!(
             "Порт {CONTROL_PORT} уже занят другим процессом (возможно, запущен старый homeproxy-agent.exe из другой папки). Завершите его и повторите запуск."
         ));
+    }
+    #[cfg(windows)]
+    {
+        let stored = windows_autostart::load_settings();
+        if stored.tun_enabled && windows_mode::try_start_saved_tun().unwrap_or(false) {
+            return Ok(());
+        }
     }
     let binary = agent_binary()?;
     let mut process = std::process::Command::new(binary);
@@ -537,11 +576,23 @@ pub fn run() {
             tauri::async_runtime::spawn(async move {
                 let current_settings = windows_autostart::load_settings();
                 let sync_handle = handle.clone();
+                let tun_restore = current_settings.tun_enabled;
                 let _ = tauri::async_runtime::spawn_blocking(move || {
                     if start_local_agent().is_ok() {
                         if let Ok(dir) = default_dir() {
-                            if let Ok(status) = control(&dir, CONTROL_PORT, "status", &Value::Null)
+                            if let Ok(mut status) =
+                                control(&dir, CONTROL_PORT, "status", &Value::Null)
                             {
+                                if tun_restore
+                                    && status["tun"] != true
+                                    && status["strict"] != true
+                                    && windows_mode::tun_task_installed()
+                                {
+                                    if let Ok(switched) = windows_mode::switch(true) {
+                                        status = switched;
+                                        let _ = sync_handle.emit("agent-updated", &status);
+                                    }
+                                }
                                 if status["linked"] == true {
                                     if let Ok(synced) =
                                         control(&dir, CONTROL_PORT, "sync", &Value::Null)
@@ -608,7 +659,8 @@ pub fn run() {
         windows_server::restore_server_bundle,
         windows_server::server_firewall_status,
         windows_server::server_firewall_allow,
-        open_logs_folder
+        open_logs_folder,
+        open_browser_extension_folder
     ]);
     #[cfg(all(not(target_os = "android"), not(windows)))]
     let builder = builder.invoke_handler(tauri::generate_handler![
@@ -630,7 +682,8 @@ pub fn run() {
         server_stubs::restore_server_bundle,
         server_stubs::server_firewall_status,
         server_stubs::server_firewall_allow,
-        server_stubs::open_logs_folder
+        server_stubs::open_logs_folder,
+        server_stubs::open_browser_extension_folder
     ]);
     builder
         .run(tauri::generate_context!())

@@ -154,11 +154,8 @@ fn run_elevated_powershell(script: &str) -> Result<(), String> {
     Ok(())
 }
 
-pub fn install_tun_task() -> Result<(), String> {
-    let _guard = CHANGE.try_lock().map_err(|_| "Режим уже переключается")?;
-    let binary = crate::agent_binary()?;
-    let directory = default_dir()?;
-    let bin_dir = binary.parent().unwrap_or(&directory);
+fn install_tun_task_inner(binary: &Path, directory: &Path) -> Result<(), String> {
+    let bin_dir = binary.parent().unwrap_or(directory);
     let esc = |s: String| s.replace('\'', "''");
     let exe_esc = esc(binary.to_string_lossy().into_owned());
     let dir_esc = esc(directory.to_string_lossy().into_owned());
@@ -178,6 +175,13 @@ pub fn install_tun_task() -> Result<(), String> {
     Ok(())
 }
 
+pub fn install_tun_task() -> Result<(), String> {
+    let _guard = CHANGE.try_lock().map_err(|_| "Режим уже переключается")?;
+    let binary = crate::agent_binary()?;
+    let directory = default_dir()?;
+    install_tun_task_inner(&binary, &directory)
+}
+
 fn start_tun_task() -> Result<(), String> {
     let status = Command::new("schtasks.exe")
         .args(["/Run", "/TN", TUN_TASK_NAME])
@@ -193,6 +197,46 @@ fn start_tun_task() -> Result<(), String> {
     Ok(())
 }
 
+/// Attempts to start the agent directly in TUN mode via the pre-registered Windows
+/// Scheduled Task without triggering a UAC prompt.
+pub fn try_start_saved_tun() -> Result<bool, String> {
+    if listening() {
+        return Ok(false);
+    }
+    let binary = crate::agent_binary()?;
+    let directory = default_dir()?;
+    if !tun_task_installed() || !tun_task_matches_binary(&binary) {
+        return Ok(false);
+    }
+    if start_tun_task().is_err() {
+        return Ok(false);
+    }
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while Instant::now() < deadline {
+        if listening() {
+            if let Ok(status) = control(&directory, CONTROL_PORT, "status", &Value::Null) {
+                if status["tun"] == true {
+                    return Ok(true);
+                }
+                return Ok(false);
+            }
+        }
+        std::thread::sleep(Duration::from_millis(150));
+    }
+    Ok(false)
+}
+
+fn ensure_tun_task_for_switch(binary: &Path, directory: &Path) -> Result<bool, String> {
+    if tun_task_installed() && tun_task_matches_binary(binary) {
+        return Ok(true);
+    }
+    match install_tun_task_inner(binary, directory) {
+        Ok(()) => Ok(tun_task_installed() && tun_task_matches_binary(binary)),
+        Err(err) if err.contains("отмен") => Err(err),
+        Err(_) => Ok(false),
+    }
+}
+
 pub fn switch(tun: bool) -> Result<Value, String> {
     let _guard = CHANGE.try_lock().map_err(|_| "Режим уже переключается")?;
     let directory = default_dir()?;
@@ -206,15 +250,14 @@ pub fn switch(tun: bool) -> Result<Value, String> {
     }
     if tun {
         let binary = crate::agent_binary()?;
-        if tun_task_installed() && tun_task_matches_binary(&binary) {
-            if (previous["linked"] != true && previous["configMode"] != "custom")
-                || (previous["linked"] == true && previous["revision"].is_null())
-            {
-                return Err(
-                    "Для запуска TUN подключите локальный Agent и дождитесь получения настроек"
-                        .into(),
-                );
-            }
+        if (previous["linked"] != true && previous["configMode"] != "custom")
+            || (previous["linked"] == true && previous["revision"].is_null())
+        {
+            return Err(
+                "Для запуска TUN подключите локальный Agent и дождитесь получения настроек".into(),
+            );
+        }
+        if ensure_tun_task_for_switch(&binary, &directory)? {
             request("shutdown")?;
             let stop_deadline = Instant::now() + Duration::from_secs(5);
             while listening() {

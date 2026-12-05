@@ -79,6 +79,12 @@ const errors: Record<string, string> = {
   invalid_tunnel_host: 'Укажите корректный хост или домен для туннеля.',
   invalid_tunnel_port: 'Порт туннеля должен быть от 1 до 65535.',
   invalid_ddns_url: 'DDNS URL должен начинаться с https://.',
+  invalid_reality_handshake: 'Проверьте Reality SNI, хост и порт маскировки (handshake).',
+  invalid_probe_url: 'Проверьте HTTPS URL проверки узлов.',
+  https_probe_required: 'В рабочем режиме URL проверки должен начинаться с https://.',
+  loopback_handshake_required: 'В режиме отладки handshake должен использовать loopback IP.',
+  invalid_destination_dns: 'DNS назначения требует публичный IP и корректное TLS-имя.',
+  core_config_rejected: 'sing-box отклонил новые параметры ядра. Прежняя конфигурация сохранена.',
   invalid_autobackup_dir: 'Выберите папку для сохранения автобэкапов.',
   autobackup_failed: 'Не удалось сохранить автобэкап в выбранную папку.',
   invalid_backup_file: 'Некорректный файл резервной копии.'
@@ -183,6 +189,31 @@ export type ServerFirewallStatus = {
   allowed: boolean
   apiPort: number
   tunnelPort?: number | null
+}
+
+export type ServerCoreSettings = {
+  logLevel: 'disabled' | 'error' | 'warn' | 'info' | 'debug'
+  allowUdp: boolean
+  dnsCacheCapacity: number
+  tcpKeepAliveSec: number
+  tcpKeepAliveIntervalSec: number
+  connectTimeoutSec: number
+  tcpFastOpen: boolean
+  destinationDns: { address: string; serverName: string } | null
+  serverName: string
+  handshakeHost: string
+  handshakePort: number
+  probeUrl: string
+  tunnelPort?: number
+  loopbackDev?: boolean
+}
+
+export async function getCoreSettings(token: string): Promise<ServerCoreSettings> {
+  return admin<ServerCoreSettings>(token, 'core-settings')
+}
+
+export async function saveCoreSettings(token: string, payload: Omit<ServerCoreSettings, 'tunnelPort' | 'loopbackDev'>): Promise<ServerCoreSettings> {
+  return admin<ServerCoreSettings>(token, 'core-settings', 'PUT', payload)
 }
 
 export async function pickFolder(): Promise<string | null> {

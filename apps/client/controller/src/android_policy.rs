@@ -1,6 +1,6 @@
 use crate::policy::{
-    generate, generate_custom, parse_web, tun_dns, Action, Configuration, CustomProxy, Ports,
-    Profile, ProxyListen, Rule, ServiceGroup,
+    generate, generate_custom, parse_web, tun_dns, Action, Configuration, CoreSettings,
+    CustomProxy, Ports, Profile, ProxyListen, Rule, ServiceGroup,
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -19,6 +19,8 @@ struct MobileConfig {
     custom_proxy: Option<CustomProxy>,
     #[serde(default)]
     excluded_apps: Vec<String>,
+    #[serde(default)]
+    core_settings: Option<CoreSettings>,
     profile: Profile,
     custom: Action,
     probe_port: u16,
@@ -31,6 +33,10 @@ struct MobileConfig {
 pub fn render(raw: &str) -> Result<Value, String> {
     let mut input: MobileConfig =
         serde_json::from_str(raw).map_err(|_| "Некорректная конфигурация VPN")?;
+    let mut core = input
+        .core_settings
+        .unwrap_or_else(CoreSettings::for_android);
+    core.validate()?;
     for rule in &mut input.local {
         rule.normalize()?;
     }
@@ -58,6 +64,7 @@ pub fn render(raw: &str) -> Result<Value, String> {
             input.custom,
             &ports,
             &input.secret,
+            &core,
         )
     } else {
         let mut remote = input.remote.ok_or("Некорректная конфигурация VPN")?;
@@ -85,13 +92,15 @@ pub fn render(raw: &str) -> Result<Value, String> {
             input.custom,
             &ports,
             &input.secret,
+            &core,
         )
     };
     let mut config = generated.config;
+    config["log"] = json!({"level": core.log_level, "timestamp": false});
     let mut tun = json!({
         "type": "tun", "tag": "vpn",
         "address": ["172.19.0.1/30", "fdfe:dcba:9876::1/126"],
-        "mtu": 1400, "auto_route": true, "strict_route": true, "stack": "gvisor"
+        "mtu": core.tun_mtu, "auto_route": true, "strict_route": true, "stack": core.tun_stack
     });
     if !input.excluded_apps.is_empty() && !has_locked {
         tun["exclude_package"] = json!(input.excluded_apps);
@@ -113,11 +122,11 @@ pub fn render(raw: &str) -> Result<Value, String> {
     rules.splice(
         0..0,
         [
-            json!({"inbound": "vpn", "action": "sniff", "timeout": "150ms"}),
+            json!({"inbound": "vpn", "action": "sniff", "timeout": format!("{}ms", core.sniff_timeout_ms)}),
             json!({"inbound": "vpn", "protocol": "dns", "action": "hijack-dns"}),
         ],
     );
-    config["dns"] = tun_dns(input.profile, input.custom);
+    config["dns"] = tun_dns(input.profile, input.custom, &core);
     Ok(
         json!({"config": config, "candidates": generated.candidates.iter()
         .map(|item| json!({"tag": item.tag, "name": item.name})).collect::<Vec<_>>()}),
@@ -233,5 +242,39 @@ mod tests {
         assert!(rules
             .iter()
             .any(|r| r["domain_suffix"] == json!(["youtube.com"])));
+    }
+
+    #[test]
+    fn android_applies_custom_core_settings() {
+        let fixture = json!({
+            "configMode": "custom",
+            "customProxy": {
+                "protocol": "HTTP",
+                "host": "127.0.0.1",
+                "port": 1080
+            },
+            "coreSettings": {
+                "tunStack": "mixed",
+                "tunMtu": 1380,
+                "dnsStrategy": "prefer_ipv4",
+                "proxyDnsPreset": "cloudflare",
+                "dnsCacheCapacity": 2048,
+                "sniffTimeoutMs": 200,
+                "logLevel": "warn"
+            },
+            "profile": "AUTO",
+            "custom": "PROXY",
+            "probePort": 5975,
+            "controlPort": 5976,
+            "secret": "fixture",
+            "debugLoopback": true
+        });
+        let result = render(&fixture.to_string()).unwrap();
+        let cfg = &result["config"];
+        assert_eq!(cfg["inbounds"][1]["mtu"], 1380);
+        assert_eq!(cfg["inbounds"][1]["stack"], "mixed");
+        assert_eq!(cfg["dns"]["cache_capacity"], 2048);
+        assert_eq!(cfg["dns"]["strategy"], "prefer_ipv4");
+        assert_eq!(cfg["log"]["level"], "warn");
     }
 }

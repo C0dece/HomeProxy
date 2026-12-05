@@ -329,7 +329,24 @@ pub fn install_browser_extension_update(
     )?
     .ok_or_else(|| "В релизе отсутствует пакет браузерного расширения".to_string())?;
 
+    let latest_crx = verify_and_select_artifact(
+        &manifest_bytes,
+        &sig_text,
+        pub_key_pem,
+        &ArtifactQuery {
+            installed_version: "0.0.0",
+            component: "browser-crx",
+            channel: "stable",
+            platform: "chromium",
+            arch: "any",
+            max_package_bytes: MAX_BROWSER_PACKAGE_BYTES,
+        },
+    )
+    .ok()
+    .flatten();
+
     let dest = managed_browser_extension_dir(data_dir);
+    let dest_crx = dest.join("homeproxy-browser.crx");
     let dest_ver = read_manifest_version(&dest);
     let current_ver = current_version.and_then(|v| parse_semver3(v).map(|t| (v, t)));
     let latest_ver = parse_semver3(&latest.version).ok_or("Некорректная версия расширения")?;
@@ -339,46 +356,67 @@ pub fn install_browser_extension_update(
         .and_then(parse_semver3)
         .is_some_and(|v| v >= latest_ver);
     let current_up_to_date = current_ver.is_some_and(|(_, v)| v >= latest_ver);
+    let crx_missing = latest_crx.is_some() && !dest_crx.is_file();
 
-    if dest_up_to_date && current_up_to_date {
+    if dest_up_to_date && current_up_to_date && !crx_missing {
         return Ok(json!({
             "updated": false,
             "alreadyLatest": true,
             "version": latest.version,
             "path": dest.to_string_lossy(),
+            "crxPath": dest_crx.is_file().then(|| dest_crx.to_string_lossy().into_owned()),
         }));
     }
 
-    let dl_client = build_blocking_https_client(Duration::from_secs(90))?;
-    let zip_bytes = fetch_limited_blocking(&dl_client, &latest.url, latest.size as usize)?;
-    if zip_bytes.len() as u64 != latest.size {
-        return Err("Размер пакета расширения не совпадает с манифестом".into());
-    }
-    let digest = format!("{:x}", Sha256::digest(&zip_bytes));
-    if !digest.eq_ignore_ascii_case(latest.sha256.trim()) {
-        return Err("Контрольная сумма пакета расширения не совпадает".into());
+    let mut did_update_zip = false;
+    if !dest_up_to_date || !current_up_to_date {
+        let dl_client = build_blocking_https_client(Duration::from_secs(90))?;
+        let zip_bytes = fetch_limited_blocking(&dl_client, &latest.url, latest.size as usize)?;
+        if zip_bytes.len() as u64 != latest.size {
+            return Err("Размер пакета расширения не совпадает с манифестом".into());
+        }
+        let digest = format!("{:x}", Sha256::digest(&zip_bytes));
+        if !digest.eq_ignore_ascii_case(latest.sha256.trim()) {
+            return Err("Контрольная сумма пакета расширения не совпадает".into());
+        }
+
+        extract_zip_safely(&zip_bytes, &dest)?;
+        if !dest.join("manifest.json").is_file() {
+            return Err("Распакованный архив не содержит manifest.json".into());
+        }
+        did_update_zip = true;
+
+        // If a sibling browser-extension directory exists next to the executable (e.g. portable layout), keep it synced too.
+        if let Ok(exe) = std::env::current_exe() {
+            if let Some(exe_dir) = exe.parent() {
+                let sibling = exe_dir.join("browser-extension");
+                if sibling != dest && sibling.is_dir() {
+                    let _ = extract_zip_safely(&zip_bytes, &sibling);
+                }
+            }
+        }
     }
 
-    extract_zip_safely(&zip_bytes, &dest)?;
-    if !dest.join("manifest.json").is_file() {
-        return Err("Распакованный архив не содержит manifest.json".into());
-    }
-
-    // If a sibling browser-extension directory exists next to the executable (e.g. portable layout), keep it synced too.
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(exe_dir) = exe.parent() {
-            let sibling = exe_dir.join("browser-extension");
-            if sibling != dest && sibling.is_dir() {
-                let _ = extract_zip_safely(&zip_bytes, &sibling);
+    if let Some(crx) = latest_crx {
+        if let Ok(dl_client) = build_blocking_https_client(Duration::from_secs(90)) {
+            if let Ok(crx_bytes) = fetch_limited_blocking(&dl_client, &crx.url, crx.size as usize) {
+                if crx_bytes.len() as u64 == crx.size
+                    && format!("{:x}", Sha256::digest(&crx_bytes))
+                        .eq_ignore_ascii_case(crx.sha256.trim())
+                {
+                    let _ = fs::create_dir_all(&dest);
+                    let _ = fs::write(&dest_crx, &crx_bytes);
+                }
             }
         }
     }
 
     Ok(json!({
-        "updated": true,
-        "alreadyLatest": false,
+        "updated": did_update_zip,
+        "alreadyLatest": !did_update_zip,
         "version": latest.version,
         "path": dest.to_string_lossy(),
+        "crxPath": dest_crx.is_file().then(|| dest_crx.to_string_lossy().into_owned()),
     }))
 }
 

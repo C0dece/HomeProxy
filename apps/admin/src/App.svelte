@@ -11,14 +11,15 @@
   import type { Action, Rule, RuleKind, ServiceGroup, ServiceGroupEntry } from '../../../packages/shared/models'
   import {
     admin, allowServerFirewall, applyPublicServerUpdate, checkPublicServerUpdate,
-    ensureDesktopServer, exportServerBundle, fetchHealth, getServerFirewallStatus,
-    getServerGuiSettings, isDesktopGui, openServerFolder, pickBackupFile, pickFolder,
-    restartDesktopServer, restoreServerBundle, saveBackupFile, setServerGuiSettings
+    ensureDesktopServer, exportServerBundle, fetchHealth, getCoreSettings,
+    getServerFirewallStatus, getServerGuiSettings, isDesktopGui, openServerFolder,
+    pickBackupFile, pickFolder, restartDesktopServer, restoreServerBundle,
+    saveBackupFile, saveCoreSettings, setServerGuiSettings
   } from './api'
   import type {
     AutoBackupConfig, BackupBundleResult, Device, NetworkConfig,
-    NetworkDiagnosis, Proxy, ServerFirewallStatus, ServerGuiSettings,
-    ServerUpdateCheck, State, UpdateEntry, UpdatePolicy, User
+    NetworkDiagnosis, Proxy, ServerCoreSettings, ServerFirewallStatus,
+    ServerGuiSettings, ServerUpdateCheck, State, UpdateEntry, UpdatePolicy, User
   } from './api'
 
   const TOKEN_KEY = 'homeproxy_admin_token'
@@ -215,6 +216,23 @@
   let runningAutoBackup = $state(false)
   let exportingBundle = $state(false)
   let restoringBundle = $state(false)
+
+  // Server sing-box core settings
+  let serverCore = $state<ServerCoreSettings | null>(null)
+  let coreLogLevel = $state<'disabled' | 'error' | 'warn' | 'info' | 'debug'>('disabled')
+  let coreAllowUdp = $state(false)
+  let coreDnsCache = $state(4096)
+  let coreKeepAlive = $state(20)
+  let coreKeepAliveInterval = $state(10)
+  let coreConnectTimeout = $state(5)
+  let coreTcpFastOpen = $state(true)
+  let coreDnsPreset = $state<'system' | 'cloudflare' | 'quad9' | 'google' | 'custom'>('system')
+  let coreDnsAddress = $state('')
+  let coreDnsServerName = $state('')
+  let coreServerName = $state('')
+  let coreHandshakeHost = $state('')
+  let coreHandshakePort = $state(443)
+  let coreProbeUrl = $state('')
 
   let title = $derived(views.find(item => item.id === view)?.label ?? 'Обзор')
   let activeDevices = $derived(
@@ -438,11 +456,102 @@
     abKeepCount = cfg.keepCount || 7
   }
 
+  function applyCoreForm(cfg: ServerCoreSettings) {
+    serverCore = cfg
+    coreLogLevel = cfg.logLevel || 'disabled'
+    coreAllowUdp = Boolean(cfg.allowUdp)
+    coreDnsCache = cfg.dnsCacheCapacity || 4096
+    coreKeepAlive = cfg.tcpKeepAliveSec || 20
+    coreKeepAliveInterval = cfg.tcpKeepAliveIntervalSec || 10
+    coreConnectTimeout = cfg.connectTimeoutSec || 5
+    coreTcpFastOpen = cfg.tcpFastOpen !== false
+    coreServerName = cfg.serverName || ''
+    coreHandshakeHost = cfg.handshakeHost || ''
+    coreHandshakePort = cfg.handshakePort || 443
+    coreProbeUrl = cfg.probeUrl || ''
+    const dns = cfg.destinationDns
+    if (!dns || !dns.address) {
+      coreDnsPreset = 'system'
+      coreDnsAddress = ''
+      coreDnsServerName = ''
+    } else if (dns.address === '1.1.1.1' && dns.serverName === 'cloudflare-dns.com') {
+      coreDnsPreset = 'cloudflare'
+      coreDnsAddress = dns.address
+      coreDnsServerName = dns.serverName
+    } else if (dns.address === '9.9.9.9' && dns.serverName === 'dns.quad9.net') {
+      coreDnsPreset = 'quad9'
+      coreDnsAddress = dns.address
+      coreDnsServerName = dns.serverName
+    } else if (dns.address === '8.8.8.8' && dns.serverName === 'dns.google') {
+      coreDnsPreset = 'google'
+      coreDnsAddress = dns.address
+      coreDnsServerName = dns.serverName
+    } else {
+      coreDnsPreset = 'custom'
+      coreDnsAddress = dns.address
+      coreDnsServerName = dns.serverName
+    }
+  }
+
+  function selectCoreDnsPreset(preset: typeof coreDnsPreset) {
+    coreDnsPreset = preset
+    if (preset === 'system') {
+      coreDnsAddress = ''
+      coreDnsServerName = ''
+    } else if (preset === 'cloudflare') {
+      coreDnsAddress = '1.1.1.1'
+      coreDnsServerName = 'cloudflare-dns.com'
+    } else if (preset === 'quad9') {
+      coreDnsAddress = '9.9.9.9'
+      coreDnsServerName = 'dns.quad9.net'
+    } else if (preset === 'google') {
+      coreDnsAddress = '8.8.8.8'
+      coreDnsServerName = 'dns.google'
+    }
+  }
+
+  function saveServerCoreSettings() {
+    void task(async () => {
+      const dns = coreDnsPreset === 'system' || !coreDnsAddress.trim()
+        ? null
+        : { address: coreDnsAddress.trim(), serverName: coreDnsServerName.trim() }
+      const updated = await saveCoreSettings(token, {
+        logLevel: coreLogLevel,
+        allowUdp: coreAllowUdp,
+        dnsCacheCapacity: Number(coreDnsCache) || 4096,
+        tcpKeepAliveSec: Number(coreKeepAlive) || 20,
+        tcpKeepAliveIntervalSec: Number(coreKeepAliveInterval) || 10,
+        connectTimeoutSec: Number(coreConnectTimeout) || 5,
+        tcpFastOpen: coreTcpFastOpen,
+        destinationDns: dns,
+        serverName: coreServerName.trim(),
+        handshakeHost: coreHandshakeHost.trim(),
+        handshakePort: Number(coreHandshakePort) || 443,
+        probeUrl: coreProbeUrl.trim()
+      })
+      applyCoreForm(updated)
+      onStateMutated?.()
+      message = 'Параметры ядра сервера применены без перезапуска панели'
+    }, 'Применение настроек ядра…')
+  }
+
+  function resetServerCoreDefaults() {
+    coreLogLevel = 'disabled'
+    coreAllowUdp = false
+    coreDnsCache = 4096
+    coreKeepAlive = 20
+    coreKeepAliveInterval = 10
+    coreConnectTimeout = 5
+    coreTcpFastOpen = true
+    selectCoreDnsPreset('system')
+  }
+
   function loadUpdates() {
     updateHistory = admin<UpdateEntry[]>(token, 'update-history').catch(() => null)
     updatePolicy = admin<UpdatePolicy>(token, 'update-policy').catch(() => null)
     clientUpdatePolicy = admin<{ paused: boolean }>(token, 'client-update-policy').catch(() => null)
     void admin<NetworkConfig>(token, 'network').then(applyNetworkForm).catch(() => {})
+    void getCoreSettings(token).then(applyCoreForm).catch(() => {})
     void admin<AutoBackupConfig>(token, 'auto-backup').then(applyAutoBackupForm).catch(() => {})
     if (desktopGui) {
       void getServerGuiSettings().then(v => { guiSettings = v }).catch(() => {})
@@ -2722,6 +2831,114 @@
                 <span class="muted">Изменения сохраняются в <code class="mono">server.json</code> без перезаписи путей.</span>
                 <button type="button" class="primary small" disabled={busy} onclick={saveNetworkSettings}>
                   Сохранить сетевые настройки
+                </button>
+              </div>
+            </div>
+          </section>
+
+          <section class="hp-card flush">
+            <div class="card-bar between">
+              <div class="flex">
+                <Router size={15} />
+                <span class="section-title">Параметры ядра сервера (sing-box)</span>
+              </div>
+              <small class="muted">Применяются на лету с проверкой <code class="mono">sing-box check</code></small>
+            </div>
+            <div class="pad stack net-card-body">
+              <div class="net-fields">
+                <label>Уровень логов ядра
+                  <select bind:value={coreLogLevel}>
+                    <option value="disabled">Отключено (disabled)</option>
+                    <option value="error">Ошибки (error)</option>
+                    <option value="warn">Предупреждения (warn)</option>
+                    <option value="info">Подробно (info)</option>
+                    <option value="debug">Отладка (debug)</option>
+                  </select>
+                </label>
+                <label>Размер DNS-кэша (512–16384)
+                  <input type="number" min="512" max="16384" class="mono" bind:value={coreDnsCache} />
+                </label>
+                <label>Connect timeout (с)
+                  <input type="number" min="2" max="30" class="mono" bind:value={coreConnectTimeout} />
+                </label>
+                <label>TCP Keep-Alive (с)
+                  <input type="number" min="5" max="120" class="mono" bind:value={coreKeepAlive} />
+                </label>
+                <label>Интервал Keep-Alive (с)
+                  <input type="number" min="5" max="60" class="mono" bind:value={coreKeepAliveInterval} />
+                </label>
+                <label>Reality SNI (serverName)
+                  <input class="mono" bind:value={coreServerName} placeholder="www.cloudflare.com" />
+                </label>
+                <label>Handshake хост (VLESS Reality)
+                  <input class="mono" bind:value={coreHandshakeHost} placeholder="www.cloudflare.com" />
+                </label>
+                <label>Handshake порт (TCP)
+                  <input type="number" min="1" max="65535" class="mono" bind:value={coreHandshakePort} />
+                </label>
+              </div>
+
+              <div class="net-fields">
+                <label>Исходящий DNS сервера (DoH)
+                  <select value={coreDnsPreset} onchange={e => selectCoreDnsPreset(e.currentTarget.value as typeof coreDnsPreset)} disabled={Boolean(serverCore?.loopbackDev)}>
+                    <option value="system">Системный резолвер ОС</option>
+                    <option value="cloudflare">Cloudflare (1.1.1.1)</option>
+                    <option value="quad9">Quad9 (9.9.9.9)</option>
+                    <option value="google">Google (8.8.8.8)</option>
+                    <option value="custom">Свой DoH-сервер</option>
+                  </select>
+                </label>
+                <label>URL проверки узлов (probeUrl)
+                  <input class="mono" bind:value={coreProbeUrl} placeholder="https://cp.cloudflare.com/generate_204" />
+                </label>
+                {#if coreDnsPreset !== 'system'}
+                  <label>IP-адрес DoH-резолвера
+                    <input class="mono" bind:value={coreDnsAddress} placeholder="1.1.1.1" disabled={coreDnsPreset !== 'custom' || Boolean(serverCore?.loopbackDev)} />
+                  </label>
+                  <label>TLS-имя DoH-резолвера
+                    <input class="mono" bind:value={coreDnsServerName} placeholder="cloudflare-dns.com" disabled={coreDnsPreset !== 'custom' || Boolean(serverCore?.loopbackDev)} />
+                  </label>
+                {/if}
+              </div>
+
+              <div class="device-row between flat-row">
+                <div class="card-head">
+                  <span>Пропускать UDP-трафик через сервер</span>
+                  <small class="muted">По умолчанию выключено: снижает джиттер и утечки QUIC на нестабильных каналах</small>
+                </div>
+                <button
+                  type="button"
+                  class="hp-toggle"
+                  role="switch"
+                  aria-checked={coreAllowUdp}
+                  aria-label="Пропускать UDP через сервер"
+                  disabled={busy}
+                  onclick={() => coreAllowUdp = !coreAllowUdp}
+                ><span class="hp-toggle-thumb"></span></button>
+              </div>
+
+              <div class="device-row between flat-row">
+                <div class="card-head">
+                  <span>TCP Fast Open (TFO)</span>
+                  <small class="muted">Ускоряет повторные TCP-соединения до апстримов</small>
+                </div>
+                <button
+                  type="button"
+                  class="hp-toggle"
+                  role="switch"
+                  aria-checked={coreTcpFastOpen}
+                  aria-label="TCP Fast Open сервера"
+                  disabled={busy}
+                  onclick={() => coreTcpFastOpen = !coreTcpFastOpen}
+                ><span class="hp-toggle-thumb"></span></button>
+              </div>
+
+              <div class="flex between">
+                <button type="button" class="small ghost" disabled={busy} onclick={resetServerCoreDefaults}>
+                  По умолчанию
+                </button>
+                <button type="button" class="primary small" disabled={busy || !serverCore} onclick={saveServerCoreSettings}>
+                  Сохранить и применить
                 </button>
               </div>
             </div>

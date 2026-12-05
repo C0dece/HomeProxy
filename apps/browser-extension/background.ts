@@ -167,6 +167,33 @@ let lastAppliedPac: string | null = null
 let lastAppliedDnr: string | null = null
 let runtimeSnapshot: { state: BrowserState; agent: AgentStatus | null } | null = null
 let hydratePromise: Promise<{ state: BrowserState; agent: AgentStatus | null }> | null = null
+const STARTUP_RECONNECT_DELAYS_MS = [2000, 4000, 8000, 15000, 25000]
+let reconnectAttemptIndex = 0
+let reconnectTimer: ReturnType<typeof setTimeout> | null = null
+
+function stopStartupReconnect() {
+  reconnectAttemptIndex = 0
+  if (reconnectTimer) {
+    clearTimeout(reconnectTimer)
+    reconnectTimer = null
+  }
+}
+
+function scheduleStartupReconnect() {
+  if (reconnectTimer || reconnectAttemptIndex >= STARTUP_RECONNECT_DELAYS_MS.length) return
+  const delay = STARTUP_RECONNECT_DELAYS_MS[reconnectAttemptIndex++]
+  reconnectTimer = setTimeout(() => {
+    reconnectTimer = null
+    void serialize(async () => {
+      const state = await load()
+      if (state.mode !== 'agent') {
+        stopStartupReconnect()
+        return
+      }
+      await handle({ command: 'status' })
+    })
+  }, delay)
+}
 
 async function persistSnapshot(state: BrowserState, agent: AgentStatus | null) {
   runtimeSnapshot = { state, agent }
@@ -183,10 +210,15 @@ async function ensureRuntimeSnapshot(): Promise<{ state: BrowserState; agent: Ag
       if (state.mode === 'agent') {
         void probeAgentBridge(state.agentControlPort).then(probe => {
           if (probe.agent && runtimeSnapshot?.state.mode === 'agent') {
+            stopStartupReconnect()
             runtimeSnapshot = { state: runtimeSnapshot.state, agent: probe.agent }
             void storage.set({ cachedAgent: probe.agent })
+          } else if (!probe.agent) {
+            scheduleStartupReconnect()
           }
-        }).catch(() => {})
+        }).catch(() => {
+          scheduleStartupReconnect()
+        })
       }
       return runtimeSnapshot
     })().finally(() => {
@@ -1476,10 +1508,18 @@ async function handle(input: Incoming) {
   } else if (input.command === 'status') {
     if (state.mode === 'agent') {
       await apply(state, agent)
-    } else if (state.enabled && (state.mode === 'standalone' || (state.key && state.subscriptionProxies.length))) {
-      const settings = await chrome.proxy.settings.get({ incognito: false })
-      if (settings.levelOfControl !== 'controlled_by_this_extension') {
-        state.error = 'Прокси контролируется другим расширением или политикой браузера'
+      if (agent) {
+        stopStartupReconnect()
+      } else {
+        scheduleStartupReconnect()
+      }
+    } else {
+      await apply(state, null)
+      if (state.enabled && (state.mode === 'standalone' || (state.key && state.subscriptionProxies.length))) {
+        const settings = await chrome.proxy.settings.get({ incognito: false })
+        if (settings.levelOfControl !== 'controlled_by_this_extension') {
+          state.error = 'Прокси контролируется другим расширением или политикой браузера'
+        }
       }
     }
   }

@@ -127,9 +127,23 @@ fn classify_check_error(err: &str) -> Option<&'static str> {
     }
 }
 
+fn classify_download_error(err: &str) -> String {
+    let msg = err.to_lowercase();
+    if msg.contains("превышен допустимый размер") || msg.contains("размер")
+    {
+        "Размер пакета превышает допустимый лимит или не совпадает с манифестом".into()
+    } else if msg.contains("429") || msg.contains("403") || msg.contains("rate limit") {
+        "GitHub временно ограничил скачивание (HTTP 403/429). Повторите чуть позже.".into()
+    } else if msg.contains("timed out") || msg.contains("timeout") {
+        "Истекло время ожидания при загрузке пакета обновления. Проверьте соединение или включите прокси.".into()
+    } else {
+        format!("Не удалось загрузить пакет обновления: {err}")
+    }
+}
+
 fn build_http_client(timeout: Duration) -> Result<reqwest::Client, String> {
     let policy = reqwest::redirect::Policy::custom(|attempt| {
-        if attempt.previous().len() >= 5 {
+        if attempt.previous().len() >= 10 {
             return attempt.error("too many redirects");
         }
         let url = attempt.url();
@@ -140,10 +154,54 @@ fn build_http_client(timeout: Duration) -> Result<reqwest::Client, String> {
     });
     reqwest::Client::builder()
         .redirect(policy)
+        .connect_timeout(Duration::from_secs(15))
         .timeout(timeout)
+        .tcp_keepalive(Duration::from_secs(20))
         .user_agent("HomeProxy-Agent")
         .build()
         .map_err(|_| "Не удалось создать HTTP-клиент обновлений".into())
+}
+
+fn build_download_client(proxy_url: Option<&str>) -> Result<reqwest::Client, String> {
+    let policy = reqwest::redirect::Policy::custom(|attempt| {
+        if attempt.previous().len() >= 10 {
+            return attempt.error("too many redirects");
+        }
+        let url = attempt.url();
+        if url.scheme() != "https" || !url.username().is_empty() || url.password().is_some() {
+            return attempt.error("untrusted redirect");
+        }
+        attempt.follow()
+    });
+    let mut builder = reqwest::Client::builder()
+        .redirect(policy)
+        .connect_timeout(Duration::from_secs(20))
+        .read_timeout(Duration::from_secs(30))
+        .tcp_keepalive(Duration::from_secs(20))
+        .user_agent("HomeProxy-Agent");
+    if let Some(proxy_addr) = proxy_url {
+        let proxy = reqwest::Proxy::all(proxy_addr)
+            .map_err(|_| "Некорректный адрес локального прокси для загрузки".to_string())?;
+        builder = builder.proxy(proxy);
+    }
+    builder
+        .build()
+        .map_err(|_| "Не удалось создать клиент загрузки обновлений".into())
+}
+
+fn local_agent_proxy_url() -> Option<String> {
+    let dir = default_dir().ok()?;
+    let status = control(&dir, CONTROL_PORT, "status", &Value::Null).ok()?;
+    if status["enabled"] != true || status["routingActive"] != true || status["tun"] == true {
+        return None;
+    }
+    if status["proxyListen"]["hasPassword"] == true {
+        return None;
+    }
+    let port = status["proxyPort"].as_u64()?;
+    (1024..=65531)
+        .contains(&port)
+        .then(|| format!("http://127.0.0.1:{port}"))
 }
 
 fn emit_progress<R: tauri::Runtime>(
@@ -255,6 +313,155 @@ async fn fetch_limited(
     max_bytes: usize,
 ) -> Result<Vec<u8>, String> {
     fetch_limited_stream(client, url, max_bytes, None, |_, _| {}).await
+}
+
+const MAX_DOWNLOAD_ATTEMPTS: usize = 5;
+
+async fn fetch_resumable_package_with<F, S>(
+    direct_client: &reqwest::Client,
+    proxy_client: Option<&reqwest::Client>,
+    url: &str,
+    expected_size: u64,
+    allow_loopback_http: bool,
+    mut on_progress: F,
+    mut on_retry: S,
+) -> Result<Vec<u8>, String>
+where
+    F: FnMut(u64, u64),
+    S: FnMut(usize, usize, u64),
+{
+    let parsed = Url::parse(url).map_err(|_| "Некорректный URL обновления")?;
+    let loopback_http = allow_loopback_http
+        && parsed.scheme() == "http"
+        && matches!(parsed.host_str(), Some("127.0.0.1" | "::1" | "localhost"));
+    if (!loopback_http && parsed.scheme() != "https")
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+    {
+        return Err("Загрузка обновлений требует HTTPS".into());
+    }
+    if expected_size == 0 || expected_size > MAX_PACKAGE_BYTES {
+        return Err("Превышен допустимый размер пакета обновления".into());
+    }
+    let max_bytes = usize::try_from(expected_size)
+        .map_err(|_| "Превышен допустимый размер пакета обновления")?;
+    let mut bytes = Vec::with_capacity(max_bytes);
+    let mut last_err = String::new();
+    let backoff_secs = [1u64, 2, 4, 6];
+
+    for attempt in 0..MAX_DOWNLOAD_ATTEMPTS {
+        let client = match (attempt, proxy_client) {
+            (1 | 2 | 4, Some(proxy)) => proxy,
+            _ => direct_client,
+        };
+        if attempt > 0 {
+            on_retry(attempt + 1, MAX_DOWNLOAD_ATTEMPTS, bytes.len() as u64);
+            let delay =
+                Duration::from_secs(backoff_secs[(attempt - 1).min(backoff_secs.len() - 1)]);
+            let _ = tauri::async_runtime::spawn_blocking(move || std::thread::sleep(delay)).await;
+        }
+        let offset = bytes.len() as u64;
+        let mut req = client.get(parsed.clone());
+        if offset > 0 {
+            req = req.header(reqwest::header::RANGE, format!("bytes={offset}-"));
+        }
+        let mut response = match req.send().await {
+            Ok(resp) => resp,
+            Err(err) => {
+                last_err = format!("Ошибка сети: {err}");
+                continue;
+            }
+        };
+        let status = response.status();
+        if status == reqwest::StatusCode::RANGE_NOT_SATISFIABLE {
+            bytes.clear();
+            last_err = "Сервер сбросил диапазон докачки (HTTP 416)".into();
+            continue;
+        }
+        if !status.is_success() {
+            let code = status.as_u16();
+            last_err = format!("Сервер обновлений вернул HTTP {code}");
+            if matches!(code, 408 | 429 | 500 | 502 | 503 | 504) {
+                continue;
+            }
+            return Err(last_err);
+        }
+        if offset > 0 {
+            if status == reqwest::StatusCode::PARTIAL_CONTENT {
+                let valid_range = response
+                    .headers()
+                    .get(reqwest::header::CONTENT_RANGE)
+                    .and_then(|v| v.to_str().ok())
+                    .is_some_and(|text| {
+                        text.trim()
+                            .to_ascii_lowercase()
+                            .starts_with(&format!("bytes {offset}-"))
+                    });
+                if !valid_range {
+                    bytes.clear();
+                    last_err = "Сервер вернул некорректный Content-Range".into();
+                    continue;
+                }
+            } else {
+                // Server ignored Range and sent full body from byte 0.
+                bytes.clear();
+            }
+        }
+        if bytes.is_empty() {
+            if let Some(len) = response.content_length() {
+                if len > expected_size {
+                    return Err("Превышен допустимый размер пакета обновления".into());
+                }
+            }
+        }
+
+        let mut last_emit = Instant::now();
+        let mut last_percent: Option<u8> = None;
+        let mut stream_err = None;
+        loop {
+            match response.chunk().await {
+                Ok(Some(chunk)) => {
+                    if bytes.len().saturating_add(chunk.len()) > max_bytes {
+                        return Err("Превышен допустимый размер пакета обновления".into());
+                    }
+                    bytes.extend_from_slice(&chunk);
+                    let downloaded = bytes.len() as u64;
+                    let percent =
+                        Some(((downloaded.saturating_mul(100)) / expected_size).min(100) as u8);
+                    if percent != last_percent || last_emit.elapsed() >= Duration::from_millis(120)
+                    {
+                        last_percent = percent;
+                        last_emit = Instant::now();
+                        on_progress(downloaded, expected_size);
+                    }
+                }
+                Ok(None) => break,
+                Err(err) => {
+                    stream_err = Some(format!("Обрыв потока: {err}"));
+                    break;
+                }
+            }
+        }
+        if let Some(err) = stream_err {
+            last_err = err;
+            continue;
+        }
+        if bytes.len() as u64 == expected_size {
+            on_progress(expected_size, expected_size);
+            return Ok(bytes);
+        }
+        last_err = format!(
+            "Загрузка оборвалась досрочно ({} из {} байт)",
+            bytes.len(),
+            expected_size
+        );
+    }
+
+    Err(if last_err.is_empty() {
+        "Не удалось завершить загрузку пакета обновления".into()
+    } else {
+        last_err
+    })
 }
 
 fn extract_portable_zip(zip_bytes: &[u8], stage_dir: &Path) -> Result<(), String> {
@@ -443,28 +650,51 @@ pub(crate) async fn command<R: tauri::Runtime>(
                 Some(expected_size),
                 &format!("Загрузка v{version}…"),
             );
-            let client = build_http_client(Duration::from_secs(180))?;
-            let bytes = fetch_limited_stream(
-                &client,
+            let direct_client = build_download_client(None)?;
+            let proxy_addr = tauri::async_runtime::spawn_blocking(local_agent_proxy_url)
+                .await
+                .ok()
+                .flatten();
+            let proxy_client = proxy_addr
+                .as_deref()
+                .and_then(|addr| build_download_client(Some(addr)).ok());
+            let bytes = fetch_resumable_package_with(
+                &direct_client,
+                proxy_client.as_ref(),
                 &download_url,
-                expected_size as usize,
-                Some(expected_size),
+                expected_size,
+                false,
                 |downloaded, total| {
-                    let pct = total
-                        .filter(|&t| t > 0)
-                        .map(|t| ((downloaded.saturating_mul(100)) / t).min(100) as u8);
+                    let pct = downloaded
+                        .saturating_mul(100)
+                        .checked_div(total)
+                        .map(|v| v.min(100) as u8);
                     emit_progress(
                         app,
                         "downloading",
                         pct,
                         Some(downloaded),
-                        total,
+                        Some(total),
                         &format!("Загрузка v{version}…"),
+                    );
+                },
+                |attempt, max_attempts, downloaded| {
+                    let pct = downloaded
+                        .saturating_mul(100)
+                        .checked_div(expected_size)
+                        .map(|v| v.min(100) as u8);
+                    emit_progress(
+                        app,
+                        "downloading",
+                        pct,
+                        Some(downloaded),
+                        Some(expected_size),
+                        &format!("Докачка v{version} (попытка {attempt}/{max_attempts})…"),
                     );
                 },
             )
             .await
-            .map_err(|_| "Пакет не загрузился или превысил допустимый размер".to_string())?;
+            .map_err(|err| classify_download_error(&err))?;
             if bytes.len() as u64 != expected_size {
                 return Err("Размер загруженного пакета не совпадает с манифестом".into());
             }
@@ -831,5 +1061,80 @@ mod tests {
         assert!(stage.join("homeproxy-agent.exe").is_file());
         assert!(stage.join("sing-box.exe").is_file());
         assert!(stage.join("sing-box-license.txt").is_file());
+    }
+
+    #[test]
+    fn resumes_interrupted_download_with_http_range() {
+        use std::io::{BufRead, BufReader};
+        use std::net::TcpListener;
+
+        let payload: Vec<u8> = (0..131_072u32).map(|i| (i % 251) as u8).collect();
+        let total_len = payload.len();
+        let split_at = total_len / 2;
+        let payload_clone = payload.clone();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            for idx in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut range_header = None;
+                let mut line = String::new();
+                while reader.read_line(&mut line).unwrap() > 0 {
+                    let trimmed = line.trim();
+                    if trimmed.is_empty() {
+                        break;
+                    }
+                    if let Some((k, v)) = trimmed.split_once(':') {
+                        if k.trim().eq_ignore_ascii_case("range") {
+                            range_header = Some(v.trim().to_string());
+                        }
+                    }
+                    line.clear();
+                }
+                if idx == 0 {
+                    assert!(range_header.is_none());
+                    let header = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {total_len}\r\nConnection: close\r\n\r\n"
+                    );
+                    stream.write_all(header.as_bytes()).unwrap();
+                    stream.write_all(&payload_clone[..split_at]).unwrap();
+                    // Simulate abrupt connection drop mid-stream.
+                    drop(stream);
+                } else {
+                    assert_eq!(
+                        range_header.as_deref(),
+                        Some(format!("bytes={split_at}-").as_str())
+                    );
+                    let rem = &payload_clone[split_at..];
+                    let end = total_len - 1;
+                    let header = format!(
+                        "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {split_at}-{end}/{total_len}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        rem.len()
+                    );
+                    stream.write_all(header.as_bytes()).unwrap();
+                    stream.write_all(rem).unwrap();
+                }
+            }
+        });
+
+        let downloaded = tauri::async_runtime::block_on(async {
+            let client = super::build_download_client(None).unwrap();
+            super::fetch_resumable_package_with(
+                &client,
+                None,
+                &format!("http://127.0.0.1:{port}/agent.zip"),
+                total_len as u64,
+                true,
+                |_, _| {},
+                |_, _, _| {},
+            )
+            .await
+            .unwrap()
+        });
+        server.join().unwrap();
+        assert_eq!(downloaded.len(), payload.len());
+        assert_eq!(downloaded, payload);
     }
 }

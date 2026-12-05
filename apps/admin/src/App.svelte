@@ -121,6 +121,7 @@
   }
 
   let view = $state<typeof views[number]['id']>('overview')
+  let serverSettingsTab = $state<'general' | 'network' | 'core' | 'backup'>('general')
   let accessSub = $state<'active' | 'history'>('active')
   let expandedGroupId = $state<string | null>(null)
   let expandedClusterKey = $state<string | null>(null)
@@ -2478,92 +2479,120 @@
           </section>
 
         {:else if view === 'settings'}
-          {#if desktopGui && !hideDesktopAppSettings}
-            <section class="hp-card flush">
-              <div class="card-bar between">
-                <div class="flex">
-                  <Monitor size={15} />
-                  <span class="section-title">Работа сервера на этом ПК</span>
-                </div>
-                {#if guiSettings?.serverDir}
-                  <small class="mono muted">{guiSettings.serverDir}</small>
-                {/if}
-              </div>
-              <div class="list-divide">
-                <div class="device-row between">
-                  <div class="card-head">
-                    <span>Запускать вместе с Windows</span>
-                    <small class="muted">Автоматический старт сервера и панели при входе в систему</small>
-                  </div>
-                  <button
-                    type="button"
-                    class="hp-toggle"
-                    role="switch"
-                    aria-checked={Boolean(guiSettings?.autostart)}
-                    aria-label="Запускать вместе с Windows"
-                    disabled={busy || !guiSettings}
-                    onclick={() => updateGuiSettings({ autostart: !guiSettings?.autostart })}
-                  >
-                    <span class="hp-toggle-thumb"></span>
-                  </button>
-                </div>
+          <div class="settings-tabs" role="tablist" aria-label="Разделы настроек сервера">
+            <button
+              type="button"
+              role="tab"
+              aria-selected={serverSettingsTab === 'general'}
+              class:active={serverSettingsTab === 'general'}
+              onclick={() => serverSettingsTab = 'general'}
+            >Общие</button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={serverSettingsTab === 'network'}
+              class:active={serverSettingsTab === 'network'}
+              onclick={() => serverSettingsTab = 'network'}
+            >Сеть и доступ</button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={serverSettingsTab === 'core'}
+              class:active={serverSettingsTab === 'core'}
+              onclick={() => serverSettingsTab = 'core'}
+            >Ядро sing-box</button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={serverSettingsTab === 'backup'}
+              class:active={serverSettingsTab === 'backup'}
+              onclick={() => serverSettingsTab = 'backup'}
+            >Бэкапы и журнал</button>
+          </div>
 
-                <div class="device-row between">
-                  <div class="card-head">
-                    <span>Запускать свёрнутым в трей</span>
-                    <small class="muted">Сервер стартует в фоне без показа окна</small>
-                  </div>
-                  <button
-                    type="button"
-                    class="hp-toggle"
-                    role="switch"
-                    aria-checked={Boolean(guiSettings?.startMinimized)}
-                    aria-label="Запускать свёрнутым в трей"
-                    disabled={busy || !guiSettings}
-                    onclick={() => updateGuiSettings({ startMinimized: !guiSettings?.startMinimized })}
-                  >
-                    <span class="hp-toggle-thumb"></span>
-                  </button>
-                </div>
+          {#if serverSettingsTab === 'general'}
+            <div class="settings-pane stack">
+              <section class="hp-card flush">
+                <div class="list-divide">
+                  {#if desktopGui && !hideDesktopAppSettings}
+                    <div class="card-bar between">
+                      <div class="flex">
+                        <Monitor size={15} />
+                        <span class="section-title">Работа сервера на этом ПК</span>
+                      </div>
+                      {#if guiSettings?.serverDir}
+                        <small class="mono muted">{guiSettings.serverDir}</small>
+                      {/if}
+                    </div>
+                    <div class="device-row between">
+                      <div class="card-head">
+                        <span>Запускать вместе с Windows</span>
+                        <small class="muted">Автоматический старт сервера и панели при входе в систему</small>
+                      </div>
+                      <button
+                        type="button"
+                        class="hp-toggle"
+                        role="switch"
+                        aria-checked={Boolean(guiSettings?.autostart)}
+                        aria-label="Запускать вместе с Windows"
+                        disabled={busy || !guiSettings}
+                        onclick={() => updateGuiSettings({ autostart: !guiSettings?.autostart })}
+                      >
+                        <span class="hp-toggle-thumb"></span>
+                      </button>
+                    </div>
 
-                <div class="device-row between">
-                  <div class="card-head">
-                    <span>Автовосстановление сервера при сбое</span>
-                    <small class="muted">Перезапуск homeproxy-server.exe, если процесс перестал отвечать</small>
-                  </div>
-                  <button
-                    type="button"
-                    class="hp-toggle"
-                    role="switch"
-                    aria-checked={guiSettings?.autoRestart !== false}
-                    aria-label="Автовосстановление сервера"
-                    disabled={busy || !guiSettings}
-                    onclick={() => updateGuiSettings({ autoRestart: !(guiSettings?.autoRestart !== false) })}
-                  >
-                    <span class="hp-toggle-thumb"></span>
-                  </button>
-                </div>
+                    <div class="device-row between">
+                      <div class="card-head">
+                        <span>Запускать свёрнутым в трей</span>
+                        <small class="muted">Сервер стартует в фоне без показа окна</small>
+                      </div>
+                      <button
+                        type="button"
+                        class="hp-toggle"
+                        role="switch"
+                        aria-checked={Boolean(guiSettings?.startMinimized)}
+                        aria-label="Запускать свёрнутым в трей"
+                        disabled={busy || !guiSettings}
+                        onclick={() => updateGuiSettings({ startMinimized: !guiSettings?.startMinimized })}
+                      >
+                        <span class="hp-toggle-thumb"></span>
+                      </button>
+                    </div>
 
-                <div class="device-row between">
-                  <div class="card-head">
-                    <span>Управление процессом и перенос</span>
-                    <small class="muted">Для переноса остановите сервер (Выход в трее) и скопируйте папку целиком</small>
-                  </div>
-                  <div class="flex">
-                    <button type="button" class="small" disabled={busy} onclick={restartServerNow}>
-                      <RefreshCw size={13} /> Перезапустить
-                    </button>
-                    <button type="button" class="small ghost" onclick={() => void openServerFolder()}>
-                      Открыть папку
-                    </button>
-                  </div>
-                </div>
-              </div>
-            </section>
-          {/if}
+                    <div class="device-row between">
+                      <div class="card-head">
+                        <span>Автовосстановление сервера при сбое</span>
+                        <small class="muted">Перезапуск homeproxy-server.exe, если процесс перестал отвечать</small>
+                      </div>
+                      <button
+                        type="button"
+                        class="hp-toggle"
+                        role="switch"
+                        aria-checked={guiSettings?.autoRestart !== false}
+                        aria-label="Автовосстановление сервера"
+                        disabled={busy || !guiSettings}
+                        onclick={() => updateGuiSettings({ autoRestart: !(guiSettings?.autoRestart !== false) })}
+                      >
+                        <span class="hp-toggle-thumb"></span>
+                      </button>
+                    </div>
 
-          <section class="hp-card flush">
-            <div class="list-divide">
+                    <div class="device-row between">
+                      <div class="card-head">
+                        <span>Управление процессом и перенос</span>
+                        <small class="muted">Для переноса остановите сервер (Выход в трее) и скопируйте папку целиком</small>
+                      </div>
+                      <div class="flex">
+                        <button type="button" class="small" disabled={busy} onclick={restartServerNow}>
+                          <RefreshCw size={13} /> Перезапустить
+                        </button>
+                        <button type="button" class="small ghost" onclick={() => void openServerFolder()}>
+                          Открыть папку
+                        </button>
+                      </div>
+                    </div>
+                  {/if}
               <div class="device-row between">
                 <div class="card-head">
                   <div class="flex">
@@ -2641,19 +2670,38 @@
                 {/await}
               </div>
 
-              <div class="device-row between">
-                <div class="card-head">
-                  <span>Резервная копия базы SQLite</span>
-                  <small class="muted">Сохраняет профили, правила, узлы и активные ссылки</small>
                 </div>
-                <button type="button" class="small" disabled={busy} onclick={backup}>
-                  <DatabaseBackup size={14} /> Создать копию SQLite
-                </button>
-              </div>
-            </div>
-          </section>
+              </section>
 
-          <section class="hp-card flush">
+              <details class="hp-card sys-details">
+                <summary>Версии клиентских устройств ({data.devices.length})</summary>
+                <div class="sys-body">
+                  {#if !data.devices.length}
+                    <p class="empty">Устройств пока нет.</p>
+                  {:else}
+                    <div class="table-scroll">
+                      <table>
+                        <thead><tr><th>Устройство</th><th>Платформа</th><th>Версия</th><th>Отчёт</th></tr></thead>
+                        <tbody>
+                          {#each data.devices as device (device.id)}
+                            <tr>
+                              <td data-label="Устройство">{device.label}{#if device.status === 'revoked'} <span class="badge bad">Закрыта</span>{/if}</td>
+                              <td data-label="Платформа">{platformLabel(device)}</td>
+                              <td data-label="Версия" class="mono">{device.installedVersion || 'Нет данных'}</td>
+                              <td data-label="Отчёт">{stamp(device.reportedAt ?? 0)}</td>
+                            </tr>
+                          {/each}
+                        </tbody>
+                      </table>
+                    </div>
+                  {/if}
+                </div>
+              </details>
+            </div>
+
+          {:else if serverSettingsTab === 'network'}
+            <div class="settings-pane stack">
+              <section class="hp-card flush">
             <div class="card-bar between">
               <div class="flex">
                 <Globe size={15} />
@@ -2827,131 +2875,152 @@
                 </div>
               </details>
 
-              <div class="flex between">
-                <span class="muted">Изменения сохраняются в <code class="mono">server.json</code> без перезаписи путей.</span>
-                <button type="button" class="primary small" disabled={busy} onclick={saveNetworkSettings}>
-                  Сохранить сетевые настройки
-                </button>
-              </div>
-            </div>
-          </section>
-
-          <section class="hp-card flush">
-            <div class="card-bar between">
-              <div class="flex">
-                <Router size={15} />
-                <span class="section-title">Параметры ядра сервера (sing-box)</span>
-              </div>
-              <small class="muted">Применяются на лету с проверкой <code class="mono">sing-box check</code></small>
-            </div>
-            <div class="pad stack net-card-body">
-              <div class="net-fields">
-                <label>Уровень логов ядра
-                  <select bind:value={coreLogLevel}>
-                    <option value="disabled">Отключено (disabled)</option>
-                    <option value="error">Ошибки (error)</option>
-                    <option value="warn">Предупреждения (warn)</option>
-                    <option value="info">Подробно (info)</option>
-                    <option value="debug">Отладка (debug)</option>
-                  </select>
-                </label>
-                <label>Размер DNS-кэша (512–16384)
-                  <input type="number" min="512" max="16384" class="mono" bind:value={coreDnsCache} />
-                </label>
-                <label>Connect timeout (с)
-                  <input type="number" min="2" max="30" class="mono" bind:value={coreConnectTimeout} />
-                </label>
-                <label>TCP Keep-Alive (с)
-                  <input type="number" min="5" max="120" class="mono" bind:value={coreKeepAlive} />
-                </label>
-                <label>Интервал Keep-Alive (с)
-                  <input type="number" min="5" max="60" class="mono" bind:value={coreKeepAliveInterval} />
-                </label>
-                <label>Reality SNI (serverName)
-                  <input class="mono" bind:value={coreServerName} placeholder="www.cloudflare.com" />
-                </label>
-                <label>Handshake хост (VLESS Reality)
-                  <input class="mono" bind:value={coreHandshakeHost} placeholder="www.cloudflare.com" />
-                </label>
-                <label>Handshake порт (TCP)
-                  <input type="number" min="1" max="65535" class="mono" bind:value={coreHandshakePort} />
-                </label>
-              </div>
-
-              <div class="net-fields">
-                <label>Исходящий DNS сервера (DoH)
-                  <select value={coreDnsPreset} onchange={e => selectCoreDnsPreset(e.currentTarget.value as typeof coreDnsPreset)} disabled={Boolean(serverCore?.loopbackDev)}>
-                    <option value="system">Системный резолвер ОС</option>
-                    <option value="cloudflare">Cloudflare (1.1.1.1)</option>
-                    <option value="quad9">Quad9 (9.9.9.9)</option>
-                    <option value="google">Google (8.8.8.8)</option>
-                    <option value="custom">Свой DoH-сервер</option>
-                  </select>
-                </label>
-                <label>URL проверки узлов (probeUrl)
-                  <input class="mono" bind:value={coreProbeUrl} placeholder="https://cp.cloudflare.com/generate_204" />
-                </label>
-                {#if coreDnsPreset !== 'system'}
-                  <label>IP-адрес DoH-резолвера
-                    <input class="mono" bind:value={coreDnsAddress} placeholder="1.1.1.1" disabled={coreDnsPreset !== 'custom' || Boolean(serverCore?.loopbackDev)} />
-                  </label>
-                  <label>TLS-имя DoH-резолвера
-                    <input class="mono" bind:value={coreDnsServerName} placeholder="cloudflare-dns.com" disabled={coreDnsPreset !== 'custom' || Boolean(serverCore?.loopbackDev)} />
-                  </label>
-                {/if}
-              </div>
-
-              <div class="device-row between flat-row">
-                <div class="card-head">
-                  <span>Пропускать UDP-трафик через сервер</span>
-                  <small class="muted">По умолчанию выключено: снижает джиттер и утечки QUIC на нестабильных каналах</small>
+                  <div class="flex between">
+                    <span class="muted">Изменения сохраняются в <code class="mono">server.json</code> без перезаписи путей.</span>
+                    <button type="button" class="primary small" disabled={busy} onclick={saveNetworkSettings}>
+                      Сохранить сетевые настройки
+                    </button>
+                  </div>
                 </div>
-                <button
-                  type="button"
-                  class="hp-toggle"
-                  role="switch"
-                  aria-checked={coreAllowUdp}
-                  aria-label="Пропускать UDP через сервер"
-                  disabled={busy}
-                  onclick={() => coreAllowUdp = !coreAllowUdp}
-                ><span class="hp-toggle-thumb"></span></button>
-              </div>
+              </section>
+            </div>
 
-              <div class="device-row between flat-row">
-                <div class="card-head">
-                  <span>TCP Fast Open (TFO)</span>
-                  <small class="muted">Ускоряет повторные TCP-соединения до апстримов</small>
+          {:else if serverSettingsTab === 'core'}
+            <div class="settings-pane stack">
+              <section class="hp-card flush">
+                <div class="card-bar between">
+                  <div class="flex">
+                    <Router size={15} />
+                    <span class="section-title">Параметры ядра сервера (sing-box)</span>
+                  </div>
+                  <small class="muted">Применяются на лету с проверкой <code class="mono">sing-box check</code></small>
                 </div>
-                <button
-                  type="button"
-                  class="hp-toggle"
-                  role="switch"
-                  aria-checked={coreTcpFastOpen}
-                  aria-label="TCP Fast Open сервера"
-                  disabled={busy}
-                  onclick={() => coreTcpFastOpen = !coreTcpFastOpen}
-                ><span class="hp-toggle-thumb"></span></button>
-              </div>
+                <div class="list-divide">
+                  <div class="pad stack net-card-body">
+                    <span class="section-label">Логи и транспорт</span>
+                    <div class="net-fields">
+                      <label>Уровень логов ядра
+                        <select bind:value={coreLogLevel}>
+                          <option value="disabled">Отключено (disabled)</option>
+                          <option value="error">Ошибки (error)</option>
+                          <option value="warn">Предупреждения (warn)</option>
+                          <option value="info">Подробно (info)</option>
+                          <option value="debug">Отладка (debug)</option>
+                        </select>
+                      </label>
+                      <label>Размер DNS-кэша (512–16384)
+                        <input type="number" min="512" max="16384" class="mono" bind:value={coreDnsCache} />
+                      </label>
+                      <label>Connect timeout (с)
+                        <input type="number" min="2" max="30" class="mono" bind:value={coreConnectTimeout} />
+                      </label>
+                      <label>TCP Keep-Alive (с)
+                        <input type="number" min="5" max="120" class="mono" bind:value={coreKeepAlive} />
+                      </label>
+                      <label>Интервал Keep-Alive (с)
+                        <input type="number" min="5" max="60" class="mono" bind:value={coreKeepAliveInterval} />
+                      </label>
+                    </div>
 
-              <div class="flex between">
-                <button type="button" class="small ghost" disabled={busy} onclick={resetServerCoreDefaults}>
-                  По умолчанию
-                </button>
-                <button type="button" class="primary small" disabled={busy || !serverCore} onclick={saveServerCoreSettings}>
-                  Сохранить и применить
-                </button>
-              </div>
-            </div>
-          </section>
+                    <div class="device-row between flat-row">
+                      <div class="card-head">
+                        <span>Пропускать UDP-трафик через сервер</span>
+                        <small class="muted">По умолчанию выключено: снижает джиттер и утечки QUIC на нестабильных каналах</small>
+                      </div>
+                      <button
+                        type="button"
+                        class="hp-toggle"
+                        role="switch"
+                        aria-checked={coreAllowUdp}
+                        aria-label="Пропускать UDP через сервер"
+                        disabled={busy}
+                        onclick={() => coreAllowUdp = !coreAllowUdp}
+                      ><span class="hp-toggle-thumb"></span></button>
+                    </div>
 
-          <section class="hp-card flush">
-            <div class="card-bar between">
-              <div class="flex">
-                <DatabaseBackup size={15} />
-                <span class="section-title">Перенос и резервные копии (.hpbackup)</span>
-              </div>
+                    <div class="device-row between flat-row">
+                      <div class="card-head">
+                        <span>TCP Fast Open (TFO)</span>
+                        <small class="muted">Ускоряет повторные TCP-соединения до апстримов</small>
+                      </div>
+                      <button
+                        type="button"
+                        class="hp-toggle"
+                        role="switch"
+                        aria-checked={coreTcpFastOpen}
+                        aria-label="TCP Fast Open сервера"
+                        disabled={busy}
+                        onclick={() => coreTcpFastOpen = !coreTcpFastOpen}
+                      ><span class="hp-toggle-thumb"></span></button>
+                    </div>
+                  </div>
+
+                  <div class="pad stack net-card-body">
+                    <span class="section-label">DNS, Reality и проверка узлов</span>
+                    <div class="net-fields">
+                      <label>Исходящий DNS сервера (DoH)
+                        <select value={coreDnsPreset} onchange={e => selectCoreDnsPreset(e.currentTarget.value as typeof coreDnsPreset)} disabled={Boolean(serverCore?.loopbackDev)}>
+                          <option value="system">Системный резолвер ОС</option>
+                          <option value="cloudflare">Cloudflare (1.1.1.1)</option>
+                          <option value="quad9">Quad9 (9.9.9.9)</option>
+                          <option value="google">Google (8.8.8.8)</option>
+                          <option value="custom">Свой DoH-сервер</option>
+                        </select>
+                      </label>
+                      <label>URL проверки узлов (probeUrl)
+                        <input class="mono" bind:value={coreProbeUrl} placeholder="https://cp.cloudflare.com/generate_204" />
+                      </label>
+                      {#if coreDnsPreset !== 'system'}
+                        <label>IP-адрес DoH-резолвера
+                          <input class="mono" bind:value={coreDnsAddress} placeholder="1.1.1.1" disabled={coreDnsPreset !== 'custom' || Boolean(serverCore?.loopbackDev)} />
+                        </label>
+                        <label>TLS-имя DoH-резолвера
+                          <input class="mono" bind:value={coreDnsServerName} placeholder="cloudflare-dns.com" disabled={coreDnsPreset !== 'custom' || Boolean(serverCore?.loopbackDev)} />
+                        </label>
+                      {/if}
+                      <label>Reality SNI (serverName)
+                        <input class="mono" bind:value={coreServerName} placeholder="www.cloudflare.com" />
+                      </label>
+                      <label>Handshake хост (VLESS Reality)
+                        <input class="mono" bind:value={coreHandshakeHost} placeholder="www.cloudflare.com" />
+                      </label>
+                      <label>Handshake порт (TCP)
+                        <input type="number" min="1" max="65535" class="mono" bind:value={coreHandshakePort} />
+                      </label>
+                    </div>
+
+                    <div class="flex between">
+                      <button type="button" class="small ghost" disabled={busy} onclick={resetServerCoreDefaults}>
+                        По умолчанию
+                      </button>
+                      <button type="button" class="primary small" disabled={busy || !serverCore} onclick={saveServerCoreSettings}>
+                        Сохранить и применить
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              </section>
             </div>
-            <div class="list-divide">
+
+          {:else if serverSettingsTab === 'backup'}
+            <div class="settings-pane stack">
+              <section class="hp-card flush">
+                <div class="card-bar between">
+                  <div class="flex">
+                    <DatabaseBackup size={15} />
+                    <span class="section-title">Перенос и резервные копии</span>
+                  </div>
+                </div>
+                <div class="list-divide">
+                  <div class="device-row between">
+                    <div class="card-head">
+                      <span>Резервная копия базы SQLite</span>
+                      <small class="muted">Сохраняет профили, правила, узлы и активные ссылки</small>
+                    </div>
+                    <button type="button" class="small" disabled={busy} onclick={backup}>
+                      <DatabaseBackup size={14} /> Создать копию SQLite
+                    </button>
+                  </div>
               <div class="device-row between">
                 <div class="card-head">
                   <span>Полный файл переноса (.hpbackup)</span>
@@ -3061,31 +3130,6 @@
           </section>
 
           <details class="hp-card sys-details">
-            <summary>Версии клиентских устройств ({data.devices.length})</summary>
-            <div class="sys-body">
-              {#if !data.devices.length}
-                <p class="empty">Устройств пока нет.</p>
-              {:else}
-                <div class="table-scroll">
-                  <table>
-                    <thead><tr><th>Устройство</th><th>Платформа</th><th>Версия</th><th>Отчёт</th></tr></thead>
-                    <tbody>
-                      {#each data.devices as device (device.id)}
-                        <tr>
-                          <td data-label="Устройство">{device.label}{#if device.status === 'revoked'} <span class="badge bad">Закрыта</span>{/if}</td>
-                          <td data-label="Платформа">{platformLabel(device)}</td>
-                          <td data-label="Версия" class="mono">{device.installedVersion || 'Нет данных'}</td>
-                          <td data-label="Отчёт">{stamp(device.reportedAt ?? 0)}</td>
-                        </tr>
-                      {/each}
-                    </tbody>
-                  </table>
-                </div>
-              {/if}
-            </div>
-          </details>
-
-          <details class="hp-card sys-details">
             <summary>История обновлений сервера</summary>
             <div class="sys-body">
               {#await updateHistory}
@@ -3146,6 +3190,8 @@
               {/if}
             </div>
           </details>
+            </div>
+          {/if}
         {/if}
   {/snippet}
 
@@ -3843,6 +3889,35 @@
     gap: 12px;
   }
   .field-row.single-col { grid-template-columns: 1fr; }
+  .settings-tabs {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    padding-bottom: 12px;
+    border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+  }
+  .settings-tabs button {
+    min-height: 36px;
+    padding: 8px 14px;
+    border-radius: 10px;
+    font-size: .82rem;
+    font-weight: 500;
+    color: #A1A1AA;
+    background: transparent;
+    border: 1px solid transparent;
+    gap: 8px;
+  }
+  .settings-tabs button:hover {
+    color: #FFFFFF;
+    background: rgba(255, 255, 255, 0.05);
+  }
+  .settings-tabs button.active {
+    color: #FFFFFF;
+    background: rgba(255, 255, 255, 0.1);
+    border-color: rgba(255, 255, 255, 0.14);
+  }
+  .settings-pane { width: min(100%, 760px); gap: 16px; }
+  .section-label { font-size: .72rem; font-weight: 600; text-transform: uppercase; letter-spacing: .04em; color: #A1A1AA; }
   dialog { width: min(94vw, 560px); max-height: 90vh; overflow: auto; }
   dialog.wide { width: min(94vw, 760px); }
   .bulk-editor {
@@ -3871,6 +3946,8 @@
   @media (max-width: 600px) {
     .quick-res-bar { grid-template-columns: 1fr; }
     .net-summary, .net-fields, .net-sub-fields { grid-template-columns: 1fr; }
+    .net-card-body .hp-segmented.two-cols { grid-template-columns: 1fr; }
+    .net-card-body .hp-segmented > button { white-space: normal; text-align: center; }
   }
   @media (max-width: 560px) {
     .metrics { grid-template-columns: 1fr; }

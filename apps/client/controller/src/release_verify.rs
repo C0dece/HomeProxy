@@ -164,7 +164,9 @@ fn build_blocking_https_client(timeout: Duration) -> Result<Client, String> {
     });
     Client::builder()
         .redirect(policy)
+        .connect_timeout(Duration::from_secs(15))
         .timeout(timeout)
+        .tcp_keepalive(Duration::from_secs(20))
         .user_agent("HomeProxy-Agent")
         .build()
         .map_err(|_| "Не удалось создать HTTP-клиент обновлений".into())

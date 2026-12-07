@@ -765,8 +765,12 @@ impl Controller {
                     ),
                 );
                 if self.options.tun && (restarted || !was_alive) {
-                    windows_tun::flush_dns_cache();
-                    self.tun_conflict = windows_tun::detect_conflicting_tun();
+                    let _ = std::thread::Builder::new()
+                        .name("hp-flush-dns".into())
+                        .spawn(windows_tun::flush_dns_cache);
+                    if !was_alive {
+                        self.tun_conflict = windows_tun::detect_conflicting_tun();
+                    }
                 }
             } else {
                 self.engine.clear();
@@ -774,7 +778,9 @@ impl Controller {
                     .record_agent("AGENT", "apply mode=custom enabled=false");
                 if self.options.tun && was_alive {
                     self.tun_conflict = None;
-                    windows_tun::flush_dns_cache();
+                    let _ = std::thread::Builder::new()
+                        .name("hp-flush-dns".into())
+                        .spawn(windows_tun::flush_dns_cache);
                 }
             }
         } else if let Some(remote) = state.remote.as_ref().filter(|_| state.enabled) {
@@ -819,8 +825,12 @@ impl Controller {
                 ),
             );
             if self.options.tun && (restarted || !was_alive) {
-                windows_tun::flush_dns_cache();
-                self.tun_conflict = windows_tun::detect_conflicting_tun();
+                let _ = std::thread::Builder::new()
+                    .name("hp-flush-dns".into())
+                    .spawn(windows_tun::flush_dns_cache);
+                if !was_alive {
+                    self.tun_conflict = windows_tun::detect_conflicting_tun();
+                }
             }
         } else {
             self.engine.clear();
@@ -834,7 +844,9 @@ impl Controller {
             );
             if self.options.tun && was_alive {
                 self.tun_conflict = None;
-                windows_tun::flush_dns_cache();
+                let _ = std::thread::Builder::new()
+                    .name("hp-flush-dns".into())
+                    .spawn(windows_tun::flush_dns_cache);
             }
         }
         self.ports = ports;

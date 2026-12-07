@@ -195,9 +195,9 @@ function scheduleStartupReconnect() {
   }, delay)
 }
 
-async function persistSnapshot(state: BrowserState, agent: AgentStatus | null) {
+function persistSnapshot(state: BrowserState, agent: AgentStatus | null) {
   runtimeSnapshot = { state, agent }
-  await storage.set({ cachedAgent: state.mode === 'agent' ? agent : null })
+  void storage.set({ cachedAgent: state.mode === 'agent' ? agent : null })
 }
 
 async function ensureRuntimeSnapshot(): Promise<{ state: BrowserState; agent: AgentStatus | null }> {
@@ -460,7 +460,7 @@ async function postAgentBridge<T>(port: number, command: string, data: unknown =
   if (!Number.isInteger(port) || port < 1024 || port > 65531) {
     throw new Error('Порт контроллера агента должен быть от 1024 до 65531')
   }
-  const timeoutMs = command === 'install-browser-update' ? 30000 : 2500
+  const timeoutMs = command === 'install-browser-update' ? 30000 : command === 'status' ? 1500 : 8000
   const res = await fetch(`http://127.0.0.1:${port}/browser`, {
     method: 'POST',
     headers: {
@@ -602,7 +602,7 @@ async function clearBrowserProxy() {
 }
 
 async function apply(state: BrowserState, agent: AgentStatus | null) {
-  await persistSnapshot(state, agent)
+  persistSnapshot(state, agent)
   const policy = orderedForState(state, agent)
   const effectiveEnabled = state.mode === 'agent'
     ? Boolean(agent?.enabled && agent.routingMode !== 'off')
@@ -904,14 +904,25 @@ function findSharedGroupForHost(groups: ServiceGroup[], host: string): ServiceGr
   ))
 }
 
+const LOCAL_ONLY_COMMANDS = new Set(['set-preferred-scope', 'toggle-auto-capture', 'dismiss-update', 'check-update'])
+const FAST_AGENT_COMMANDS = new Set(['set-routing-mode', 'set-site-route', 'rule', 'cycle-rule', 'toggle-rule', 'delete-rule', 'sync'])
+
 async function handle(input: Incoming) {
   let state = await load()
-  const initialProbe = state.mode === 'agent'
-    ? await probeAgentBridge(state.agentControlPort)
-    : { agent: null, controlPort: state.agentControlPort, outdated: false }
-  let agent: AgentStatus | null = initialProbe.agent
-  let resolvedControlPort = initialProbe.controlPort
-  let agentOutdated = initialProbe.outdated
+  let agent: AgentStatus | null = null
+  let resolvedControlPort = state.agentControlPort
+  let agentOutdated = false
+  if (state.mode === 'agent' && !LOCAL_ONLY_COMMANDS.has(input.command)) {
+    const cached = FAST_AGENT_COMMANDS.has(input.command) ? runtimeSnapshot?.agent : null
+    if (cached) {
+      agent = cached
+    } else {
+      const probe = await probeAgentBridge(state.agentControlPort)
+      agent = probe.agent
+      resolvedControlPort = probe.controlPort
+      agentOutdated = probe.outdated
+    }
+  }
   if (agent && resolvedControlPort !== state.agentControlPort) {
     state.agentControlPort = resolvedControlPort
     await save(state)
@@ -1007,8 +1018,10 @@ async function handle(input: Incoming) {
 
     if (state.mode === 'agent') {
       if (!agent) throw new Error(missingAgentMessage())
-      agent = await callAgentBridge(resolvedControlPort, 'quick-mode', { mode: nextRouting, baseRoute: nextBase })
-      await apply(state, agent)
+      if (nextRouting !== agent.routingMode || nextBase !== agent.autoBaseRoute) {
+        agent = await callAgentBridge(resolvedControlPort, 'quick-mode', { mode: nextRouting, baseRoute: nextBase })
+        await apply(state, agent)
+      }
     } else {
       const enabling = nextRouting !== 'off'
       if (enabling) {
@@ -1174,14 +1187,6 @@ async function handle(input: Incoming) {
           for (const item of matching) {
             agent = await callAgentBridge(resolvedControlPort, 'local-rule', {
               kind: item.kind,
-              pattern: host,
-              action: 'INHERIT',
-              enabled: true
-            })
-          }
-          if (!matching.length) {
-            agent = await callAgentBridge(resolvedControlPort, 'local-rule', {
-              kind: 'suffix',
               pattern: host,
               action: 'INHERIT',
               enabled: true
@@ -1530,7 +1535,7 @@ async function handle(input: Incoming) {
   const cachedUpdate = await readUpdateCache()
   const update = buildUpdateInfo(cachedUpdate)
   syncActionBadge(update, state.dismissedUpdateVersion)
-  await persistSnapshot(state, agent)
+  persistSnapshot(state, agent)
 
   const routingMode = state.mode === 'agent' ? (agent?.routingMode ?? 'off') : state.routingMode
   const autoBaseRoute = state.mode === 'agent' ? (agent?.autoBaseRoute ?? 'direct') : state.autoBaseRoute

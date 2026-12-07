@@ -2858,12 +2858,12 @@
                             <Copy size={13} /> Копировать
                           </button>
                           <button type="button" class="small ghost" onclick={() => void openBrowserExtensionFolder()}>
-                            <FolderOpen size={13} /> Папка (.crx)
+                            <FolderOpen size={13} /> Открыть папку
                           </button>
                         </div>
                       </div>
                       <small class="muted">
-                        Для Яндекс Браузера перетащите <code class="mono">homeproxy-browser.crx</code> на <code class="mono">browser://extensions</code> — так расширение не отключается при перезапуске.
+                        Для Яндекс Браузера и Chrome откройте <code class="mono">browser://extensions</code> (или <code class="mono">chrome://extensions</code>), включите «Режим разработчика», удалите старый <code class="mono">.crx</code> (браузер отключает сторонний <code class="mono">.crx</code> при перезапуске) и нажмите «Загрузить распакованное расширение» → выберите эту папку.
                       </small>
                     </div>
                   {/if}

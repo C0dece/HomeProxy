@@ -131,11 +131,23 @@ type Status = {
 }
 
 let current: Status | undefined
+let confirmed: Status | undefined
 let tabId: number | undefined
 let host: string | undefined
 let view: 'home' | 'settings' = 'home'
 let showPass = false
 let busy = false
+let latestSeq = 0
+let sendChain: Promise<void> = Promise.resolve()
+
+const OPTIMISTIC_COMMANDS = new Set([
+  'set-routing-mode',
+  'set-preferred-scope',
+  'set-site-route',
+  'toggle-rule',
+  'cycle-rule',
+  'delete-rule'
+])
 
 function svgIcon(kind: 'gear' | 'back' | 'eye' | 'eye-off'): SVGSVGElement {
   const ns = 'http://www.w3.org/2000/svg'
@@ -482,24 +494,112 @@ function render(state: Status) {
   alertMsg(infoMsg)
 }
 
+function matchesManagedTarget(item: ManagedRuleItem, values: Record<string, unknown>): boolean {
+  if (item.scope !== values.itemScope || item.kind !== values.kind || item.pattern !== values.pattern) {
+    return false
+  }
+  if (values.id && item.id !== values.id) return false
+  if (values.groupId && (item.groupId ?? item.groupName) !== values.groupId) return false
+  return true
+}
+
+function applyOptimistic(state: Status, command: string, values: Record<string, unknown>): Status {
+  const next = structuredClone(state)
+  if (command === 'set-routing-mode') {
+    if (typeof values.routingMode === 'string') {
+      next.routingMode = values.routingMode as RoutingMode
+    }
+    if (typeof values.autoBaseRoute === 'string') {
+      next.autoBaseRoute = values.autoBaseRoute as AutoBaseRoute
+    }
+    next.enabled = next.routingMode !== 'off'
+  } else if (command === 'set-preferred-scope') {
+    next.preferredScope = values.preferredScope === 'server' ? 'server' : 'local'
+  } else if (command === 'set-site-route') {
+    const route = values.siteRoute as SiteRoute
+    const scope: RuleScope = next.mode === 'standalone'
+      ? 'local'
+      : ((values.ruleScope as RuleScope | undefined) ?? next.preferredScope)
+    next.preferredScope = scope
+    next.siteRoute = route
+    if (route !== 'proxy') {
+      next.siteAutoProxied = false
+    }
+    if (route === 'auto') {
+      next.siteRuleSource = 'auto'
+    } else if (next.mode === 'standalone' || scope === 'local') {
+      next.siteRuleSource = 'local'
+    } else {
+      next.siteRuleSource = next.canEditGlobal ? 'shared' : 'personal'
+    }
+  } else if (command === 'delete-rule') {
+    next.managedRules = next.managedRules.filter(item => !matchesManagedTarget(item, values))
+  } else if (command === 'toggle-rule') {
+    for (const item of next.managedRules) {
+      if (matchesManagedTarget(item, values)) {
+        item.enabled = !item.enabled
+      }
+    }
+  } else if (command === 'cycle-rule') {
+    const order = ['PROXY', 'LOCAL_DIRECT', 'BLOCK'] as const
+    for (const item of next.managedRules) {
+      if (matchesManagedTarget(item, values)) {
+        const idx = order.indexOf(item.action as typeof order[number])
+        item.action = order[(idx + 1) % order.length]
+      }
+    }
+  }
+  return next
+}
+
 async function send(command: string, values: Record<string, unknown> = {}) {
+  if (OPTIMISTIC_COMMANDS.has(command) && current && !busy) {
+    const optimistic = applyOptimistic(current, command, values)
+    render(optimistic)
+    const mySeq = ++latestSeq
+    sendChain = sendChain.then(async () => {
+      try {
+        const result = await chrome.runtime.sendMessage({ command, tabId, host, ...values })
+        if (!result || result.error) throw new Error(result?.error ?? 'Нет ответа от расширения')
+        confirmed = result.value
+        if (mySeq === latestSeq) {
+          render(result.value)
+        }
+      } catch (e) {
+        if (mySeq === latestSeq) {
+          if (confirmed) {
+            render(confirmed)
+          }
+          alertMsg(e instanceof Error ? e.message : 'Ошибка расширения')
+        }
+      }
+    })
+    return
+  }
+
   if (busy) return
   busy = true
+  const mySeq = ++latestSeq
   const buttons = [...document.querySelectorAll('button')]
+  const enabledButtons = buttons.filter(button => !button.disabled)
   buttons.forEach(button => button.disabled = true)
   try {
+    await sendChain
     const result = await chrome.runtime.sendMessage({ command, tabId, host, ...values })
     if (!result || result.error) throw new Error(result?.error ?? 'Нет ответа от расширения')
     if (command === 'connect') {
       link.value = ''
       settingsLink.value = ''
     }
-    render(result.value)
+    confirmed = result.value
+    if (mySeq === latestSeq) {
+      render(result.value)
+    }
   } catch (e) {
     alertMsg(e instanceof Error ? e.message : 'Ошибка расширения')
   } finally {
     busy = false
-    buttons.forEach(button => button.disabled = false)
+    enabledButtons.forEach(button => button.disabled = false)
     if (current) {
       const ctrlDisabled = current.mode === 'agent' && !current.agentConnected
       elements.rmOff.disabled = ctrlDisabled
@@ -508,6 +608,9 @@ async function send(command: string, values: Record<string, unknown> = {}) {
       elements.baseAuto.disabled = ctrlDisabled
       elements.baseDirect.disabled = ctrlDisabled
       elements.baseProxy.disabled = ctrlDisabled
+      if (mySeq === latestSeq) {
+        render(current)
+      }
     }
   }
 }

@@ -317,7 +317,9 @@ impl Engine {
         {
             return Ok(false);
         }
-        self.validate(&generated.config)?;
+        if require_route {
+            self.validate(&generated.config)?;
+        }
         let old_candidates: Vec<String> = self
             .installed
             .as_ref()

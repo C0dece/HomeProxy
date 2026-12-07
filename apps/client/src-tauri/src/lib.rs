@@ -119,14 +119,9 @@ async fn open_browser_extension_folder() -> Result<(), String> {
     let dir = default_dir()?.join("browser-extension");
     std::fs::create_dir_all(&dir)
         .map_err(|_| "Не удалось создать папку расширения браузера".to_string())?;
-    let crx = dir.join("homeproxy-browser.crx");
-    let mut cmd = std::process::Command::new("explorer.exe");
-    if crx.is_file() {
-        cmd.arg(format!("/select,{}", crx.display()));
-    } else {
-        cmd.arg(&dir);
-    }
-    cmd.spawn()
+    std::process::Command::new("explorer.exe")
+        .arg(&dir)
+        .spawn()
         .map_err(|_| "Не удалось открыть папку расширения браузера".to_string())?;
     Ok(())
 }

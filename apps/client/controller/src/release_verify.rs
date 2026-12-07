@@ -288,6 +288,24 @@ fn read_manifest_version(dir: &Path) -> Option<String> {
     val["version"].as_str().map(str::to_string)
 }
 
+fn strip_manifest_update_url(dir: &Path) {
+    let path = dir.join("manifest.json");
+    let Ok(raw) = fs::read(&path) else {
+        return;
+    };
+    let Ok(mut val) = serde_json::from_slice::<Value>(&raw) else {
+        return;
+    };
+    if val
+        .as_object_mut()
+        .is_some_and(|obj| obj.remove("update_url").is_some())
+    {
+        if let Ok(pretty) = serde_json::to_vec_pretty(&val) {
+            let _ = fs::write(&path, pretty);
+        }
+    }
+}
+
 pub fn managed_browser_extension_dir(data_dir: &Path) -> PathBuf {
     data_dir.join("browser-extension")
 }
@@ -386,6 +404,7 @@ pub fn install_browser_extension_update(
         if !dest.join("manifest.json").is_file() {
             return Err("Распакованный архив не содержит manifest.json".into());
         }
+        strip_manifest_update_url(&dest);
         did_update_zip = true;
 
         // If a sibling browser-extension directory exists next to the executable (e.g. portable layout), keep it synced too.
@@ -393,7 +412,9 @@ pub fn install_browser_extension_update(
             if let Some(exe_dir) = exe.parent() {
                 let sibling = exe_dir.join("browser-extension");
                 if sibling != dest && sibling.is_dir() {
-                    let _ = extract_zip_safely(&zip_bytes, &sibling);
+                    if extract_zip_safely(&zip_bytes, &sibling).is_ok() {
+                        strip_manifest_update_url(&sibling);
+                    }
                 }
             }
         }
@@ -555,5 +576,23 @@ mod tests {
         }
         assert!(extract_zip_safely(evil.get_ref(), &dest).is_err());
         assert!(!dir.path().join("escape.txt").exists());
+    }
+
+    #[test]
+    fn strips_update_url_while_preserving_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let manifest_path = dir.path().join("manifest.json");
+        fs::write(
+            &manifest_path,
+            br#"{"manifest_version":3,"version":"0.3.14","key":"PUBKEY","update_url":"https://example.com/update.xml"}"#,
+        )
+        .unwrap();
+
+        strip_manifest_update_url(dir.path());
+
+        let parsed: Value = serde_json::from_slice(&fs::read(&manifest_path).unwrap()).unwrap();
+        assert!(parsed.get("update_url").is_none());
+        assert_eq!(parsed["key"].as_str(), Some("PUBKEY"));
+        assert_eq!(parsed["version"].as_str(), Some("0.3.14"));
     }
 }

@@ -1,7 +1,9 @@
 # HomeProxy — Living Handoff
 
 ## Актуальное состояние
-- Текущая версия в [VERSION](VERSION): `0.3.15` (релиз [`v0.3.15`](https://github.com/C0dece/HomeProxy/releases/tag/v0.3.15), публикация локально через `scripts/Publish-LocalRelease.ps1`).
+- Текущая версия в [VERSION](VERSION): `0.3.16` (релиз [`v0.3.16`](https://github.com/C0dece/HomeProxy/releases/tag/v0.3.16), публикация локально через `scripts/Publish-LocalRelease.ps1`).
+- Релиз `0.3.16`:
+  - **Фикс вёрстки попапа расширения** ([popup.css](apps/browser-extension/popup.css)): зафиксирована ширина `360px` (`overflow-x: hidden`), добавлено `grid-template-columns: minmax(0, 1fr)` для `.stack`, `overflow: hidden` для `.hp-card` и `.ext-dir-row`, запрещён перенос строк внутри строк правил (`.local-rule-item`), длинные пути и домены обрезаются с `ellipsis` на одной линии.
 - Релиз `0.3.15`:
   - **Фикс автоотключения расширения в Яндекс Браузере при перезапуске** ([release_verify.rs](apps/client/controller/src/release_verify.rs), [lib.rs](apps/client/src-tauri/src/lib.rs), [App.svelte](apps/client/src/App.svelte)): для распакованной установки в `install_browser_extension_update` удаляется `update_url` из `manifest.json` (`strip_manifest_update_url`, сохраняя `key`), кнопка `Открыть папку` открывает саму папку `browser-extension`, а подсказка переведена на установку распакованного расширения через `browser://extensions` (вместо `.crx`, который Яндекс Браузер отключает с `disable_reasons: [2048]` при каждом перезапуске).
   - **Быстрое переключение тумблеров и маршрутов в расширении** ([popup.ts](apps/browser-extension/popup.ts), [background.ts](apps/browser-extension/background.ts), [engine.rs](apps/client/controller/src/engine.rs), [controller.rs](apps/client/controller/src/controller.rs)): добавлен оптимистичный UI и неблокирующая очередь `sendChain` в `popup.ts`, убран лишний `probeAgentBridge` перед мутирующими/локальными командами и no-op запросы к агенту в `background.ts`, убран лишний `sing-box check` (`validate`) при `!require_route` в `Engine::replace`, `flush_dns_cache` вынесен в фоновый поток, а `detect_conflicting_tun` вызывается только при первом запуске TUN (`!was_alive`).

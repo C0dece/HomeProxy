@@ -93,7 +93,8 @@ class HomeProxyPlugin(private val activity: Activity) : Plugin(activity) {
             return
         }
         val app = activity.applicationContext
-        AndroidUpdates.worker.execute {
+        val executor = if (command == "update-status" || command == "update-cancel") AndroidUpdates.statusWorker else AndroidUpdates.worker
+        executor.execute {
             try {
                 val result = when (command) {
                     "update-status" -> AndroidUpdates.status(app)

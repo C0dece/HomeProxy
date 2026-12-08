@@ -1,7 +1,14 @@
 # HomeProxy — Living Handoff
 
 ## Актуальное состояние
-- Текущая версия в [VERSION](VERSION): `0.3.17` (релиз [`v0.3.17`](https://github.com/C0dece/HomeProxy/releases/tag/v0.3.17), публикация локально через `scripts/Publish-LocalRelease.ps1`).
+- Текущая версия в [VERSION](VERSION): `0.3.18` ([VERSIONS.json](VERSIONS.json): `windows` `0.3.18`, `server` `0.3.18`, `android` `0.3.18`, `browser` `0.3.17`; релиз [`v0.3.18`](https://github.com/C0dece/HomeProxy/releases/tag/v0.3.18), публикация локально через `scripts/Publish-LocalRelease.ps1 -Components ...`).
+- Релиз `0.3.18`:
+  - **Повторный вход и несколько устройств по личной ссылке на сервере** ([device_reports.go](apps/server/device_reports.go), [main.go](apps/server/main.go), [api.go](apps/server/api.go), [sub_singbox_test.go](apps/server/sub_singbox_test.go)):
+    - Добавлена обратная-совместимая таблица `device_tokens`, позволяющая подключать дополнительные устройства (`agent` и `browser`) по личной ссылке (`sub_token_hash` / `sing-box://...` / `/api/sub/singbox?token=...`) без вытеснения уже подключённых клиентов и даже при просроченном invite-`expires` (пока активно `access_enabled=1` и `access_expires`), с блокировкой повтора одного и того же `deviceKey` и отзывом всех токенов при `revoke`.
+  - **Исправление автообновления Android APK** ([AndroidUpdates.kt](native/android/kotlin/AndroidUpdates.kt), [HomeProxyPlugin.kt](native/android/kotlin/HomeProxyPlugin.kt), [App.svelte](apps/client/src/App.svelte)):
+    - Убран жёсткий `.callTimeout(3, MINUTES)`, добавлены докачка по HTTP `Range` (до 4 попыток), потоковое обновление `progress` (`downloaded`/`total`/`percent`/`message`), неблокирующий `statusWorker` для `update-status`/`update-cancel`, автосброс зависших сессий `PackageInstaller`, ожидание callback-диалога через `CountDownLatch`, поллинг прогресса каждые 400 мс, автооткрытие `update-confirm` и кнопки отмены/сброса установки.
+  - **Раздельные версии компонентов и частичные релизы** ([VERSIONS.json](VERSIONS.json), [Build.ps1](scripts/Build.ps1), [Package-Release.ps1](scripts/Package-Release.ps1), [Publish-LocalRelease.ps1](scripts/Publish-LocalRelease.ps1), [AGENTS.md](AGENTS.md)):
+    - Добавлены `VERSIONS.json` и параметр `-Components` (например `windows,server,android`): неизменённые компоненты наследуют версию и GitHub-ссылки из предыдущего подписанного `release.json` (plus `browser-update.xml`/`windows-stable.json`) без лишней пересборки и обновления клиентов.
 - Релиз `0.3.17`:
   - **Вход по ссылке любого формата в Android APK** ([controller.rs](apps/client/controller/src/controller.rs), [mobile.rs](apps/client/src-tauri/src/mobile.rs), [MobileRuntime.kt](native/android/kotlin/MobileRuntime.kt), [App.svelte](apps/client/src/App.svelte)):
     - Экспортирован единый парсер `parse_connect_link` из `controller.rs` через JNI `NativePlan.parseLink`: теперь Android поддерживает `sing-box://import-remote-profile?url=...#...` (включая пробелы/кириллицу во фрагменте), прямые ссылки `/api/sub/singbox?token=...` и `/connect#<token>`.

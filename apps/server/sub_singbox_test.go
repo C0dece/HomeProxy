@@ -446,3 +446,88 @@ func TestEnsureDeviceSubLinkBackfillsLegacyDevice(t *testing.T) {
 		t.Fatalf("GET backfilled sub: %d %s", subRec.Code, subRec.Body.String())
 	}
 }
+
+func TestPersonalSubLinkSupportsMultipleDevicesAndRevokesAll(t *testing.T) {
+	s, adminToken := testServer(t, "http://127.0.0.1:80/probe")
+	h := s.handler()
+
+	invRec := doJSON(t, h, "POST", "/api/v1/admin/invites", adminToken, map[string]any{
+		"label": "Personal", "linkType": "permanent", "universal": true,
+	})
+	if invRec.Code != 201 {
+		t.Fatalf("create invite: %d %s", invRec.Code, invRec.Body.String())
+	}
+	var inv struct {
+		ID     string `json:"id"`
+		SubURL string `json:"subUrl"`
+	}
+	_ = json.Unmarshal(invRec.Body.Bytes(), &inv)
+	subToken := extractSubToken(t, inv.SubURL)
+
+	// First device connects as browser.
+	key1 := randomToken()
+	if rec := doJSON(t, h, "POST", "/api/v1/connect", "", map[string]any{
+		"token": subToken, "deviceKey": key1, "transport": "browser",
+	}); rec.Code != 201 {
+		t.Fatalf("first connect: %d %s", rec.Code, rec.Body.String())
+	}
+	// Exact same deviceKey replay must be rejected.
+	if rec := doJSON(t, h, "POST", "/api/v1/connect", "", map[string]any{
+		"token": subToken, "deviceKey": key1, "transport": "browser",
+	}); rec.Code != 401 {
+		t.Fatalf("same key replay should return 401, got %d", rec.Code)
+	}
+
+	// Second device (Android agent) connects using the same personal subToken.
+	key2 := randomToken()
+	if rec := doJSON(t, h, "POST", "/api/v1/connect", "", map[string]any{
+		"token": subToken, "deviceKey": key2, "transport": "agent",
+	}); rec.Code != 201 {
+		t.Fatalf("second connect with same subToken: %d %s", rec.Code, rec.Body.String())
+	}
+	// Duplicate replay of key2 must also be rejected.
+	if rec := doJSON(t, h, "POST", "/api/v1/connect", "", map[string]any{
+		"token": subToken, "deviceKey": key2, "transport": "agent",
+	}); rec.Code != 401 {
+		t.Fatalf("second key replay should return 401, got %d", rec.Code)
+	}
+
+	// Both devices keep working with transport-appropriate configs.
+	if rec := doJSON(t, h, "GET", "/api/v1/config", key1, nil); rec.Code != 200 {
+		t.Fatalf("key1 config: %d %s", rec.Code, rec.Body.String())
+	}
+	cfg2 := doJSON(t, h, "GET", "/api/v1/config", key2, nil)
+	if cfg2.Code != 200 || !strings.Contains(cfg2.Body.String(), `"proxies"`) {
+		t.Fatalf("key2 config should include proxies: %d %s", cfg2.Code, cfg2.Body.String())
+	}
+
+	// Even if invite-side expires is in the past while access_expires=0, an active device's personal link still enrolls a third device.
+	if _, err := s.db.Exec("UPDATE devices SET expires=? WHERE id=?", time.Now().Unix()-3600, inv.ID); err != nil {
+		t.Fatal(err)
+	}
+	keyExtra := randomToken()
+	if rec := doJSON(t, h, "POST", "/api/v1/connect", "", map[string]any{
+		"token": subToken, "deviceKey": keyExtra, "transport": "agent",
+	}); rec.Code != 201 {
+		t.Fatalf("third connect after invite expires with active access: %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := doJSON(t, h, "GET", "/api/v1/config", keyExtra, nil); rec.Code != 200 {
+		t.Fatalf("keyExtra config: %d %s", rec.Code, rec.Body.String())
+	}
+
+	// Revoking the device disconnects both primary and enrolled tokens.
+	if rec := doJSON(t, h, "DELETE", "/api/v1/admin/devices/"+inv.ID, adminToken, nil); rec.Code != 204 {
+		t.Fatalf("revoke: %d", rec.Code)
+	}
+	for name, k := range map[string]string{"key1": key1, "key2": key2, "keyExtra": keyExtra} {
+		if rec := doJSON(t, h, "GET", "/api/v1/config", k, nil); rec.Code != 401 {
+			t.Fatalf("%s expected 401 after revoke, got %d", name, rec.Code)
+		}
+	}
+	key3 := randomToken()
+	if rec := doJSON(t, h, "POST", "/api/v1/connect", "", map[string]any{
+		"token": subToken, "deviceKey": key3, "transport": "agent",
+	}); rec.Code != 401 {
+		t.Fatalf("connect with revoked personal link: expected 401, got %d", rec.Code)
+	}
+}

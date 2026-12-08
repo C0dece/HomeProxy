@@ -413,21 +413,33 @@
       }
     }
     error = ''
+    let pollTimer: ReturnType<typeof setInterval> | null = null
+    let resultUpdate: Update | null = null
+    if (android && command === 'update-install') {
+      pollTimer = setInterval(() => {
+        void talk<Update>('update-status').then(applyUpdateStatus).catch(() => {})
+      }, 400)
+    }
     try {
       if (command === 'update-permission' || command === 'update-confirm') {
         await talk(command)
       } else {
-        applyUpdateStatus(await talk<Update>(command, payload))
+        resultUpdate = await talk<Update>(command, payload)
+        applyUpdateStatus(resultUpdate)
       }
     } catch (failure) {
       error = String(failure)
     } finally {
+      if (pollTimer) clearInterval(pollTimer)
       updateBusy = false
       updateProgress = null
       if (command === 'update-confirm') {
         busy = false
         busyLabel = ''
       }
+    }
+    if (android && command === 'update-install' && resultUpdate?.confirm) {
+      void runUpdate('update-confirm')
     }
   }
 
@@ -1167,7 +1179,7 @@
           if (!busy && pendingQuick === 0 && (data?.linked || android)) error = 'Локальный агент недоступен'
         })
       }
-      if (!busy && !updateBusy && tab === 'settings') {
+      if (!busy && !updateBusy && (tab === 'settings' || needsSetup || update?.active || update?.confirm)) {
         void talk<Update>('update-status').then(applyUpdateStatus).catch(() => {})
       }
       if (!busy && !android && tab === 'logs') {
@@ -1265,9 +1277,16 @@
       <p class="muted">{update.notice}</p>
     {/if}
     {#if update?.confirm}
-      <button type="button" class="primary small" disabled={updateBusy || busy} onclick={() => runUpdate('update-confirm')}>
-        {updateBusy ? 'Установка…' : 'Подтвердить установку'}
-      </button>
+      <div class="flex wrap">
+        <button type="button" class="primary small" disabled={updateBusy || busy} onclick={() => runUpdate('update-confirm')}>
+          {updateBusy ? 'Установка…' : 'Подтвердить установку'}
+        </button>
+        {#if android}
+          <button type="button" class="small" disabled={updateBusy || busy} onclick={() => runUpdate('update-cancel')}>Отменить</button>
+        {/if}
+      </div>
+    {:else if update?.active && android}
+      <button type="button" class="small" disabled={updateBusy || busy} onclick={() => runUpdate('update-cancel')}>Сбросить установку</button>
     {:else if update?.offer?.channel === channel}
       <div class="between">
         <span>Доступна v{update.offer.version}</span>

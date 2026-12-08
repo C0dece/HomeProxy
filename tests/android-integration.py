@@ -417,7 +417,8 @@ def test(args, root):
         assert legacy_tag != android_tag
         assert {rule["id"] for rule in legacy["rules"]} == {"old-site", "old-exe"}
         assert {rule["id"] for rule in android["rules"]} == {"old-site", global_rule["id"]}
-        assert ctl("sync")["route"]["selected"] == "direct-0"
+        ctl("sync")
+        loopback.eventual(lambda: ctl("status")["route"]["selected"] == "direct-0", "Android direct-0 after sync", 25)
         assert not network(PROBE_APP), "GLOBAL package BLOCK did not block its app"
         assert proxied(), "GLOBAL package BLOCK affected another UID"
         exclusion = {"package": PROBE_APP, "excluded": True}

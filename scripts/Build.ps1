@@ -5,7 +5,8 @@ param(
     [ValidatePattern('^\d+\.\d+\.\d+$')][string]$Version,
     [string]$WindowsUpdateEndpoint,
     [string]$WindowsUpdatePublicKey,
-    [string]$ReleasePublicKey
+    [string]$ReleasePublicKey,
+    [switch]$ServerOnly
 )
 
 $ErrorActionPreference = 'Stop'
@@ -72,10 +73,16 @@ try {
         Remove-Item -LiteralPath $overlay -ErrorAction SilentlyContinue
     }
     Invoke-BuildStep { & $Go build -mod=readonly -trimpath -o dist/homeproxy-verify-release.exe ./updater/server }
-    Invoke-BuildStep { cargo build --release --locked -p homeproxy-agent -p homeproxy-desktop }
     New-Item -ItemType Directory -Path $WindowsDirectory -Force | Out-Null
-    Copy-Item -LiteralPath 'target/release/homeproxy-agent.exe','target/release/homeproxy-desktop.exe','dist/homeproxy-server.exe','dist/homeproxy-verify-release.exe' -Destination $WindowsDirectory -Force
     $core = (Resolve-Path '.tools/sing-box-1.14.4-windows-amd64').Path
+    if ($ServerOnly) {
+        Copy-Item -LiteralPath 'dist/homeproxy-server.exe','dist/homeproxy-verify-release.exe' -Destination $WindowsDirectory -Force
+        Copy-Item -LiteralPath (Join-Path $core 'sing-box.exe') -Destination $WindowsDirectory -Force
+        Copy-Item -LiteralPath (Join-Path $core 'LICENSE') -Destination (Join-Path $WindowsDirectory 'sing-box-license.txt') -Force
+        return
+    }
+    Invoke-BuildStep { cargo build --release --locked -p homeproxy-agent -p homeproxy-desktop }
+    Copy-Item -LiteralPath 'target/release/homeproxy-agent.exe','target/release/homeproxy-desktop.exe','dist/homeproxy-server.exe','dist/homeproxy-verify-release.exe' -Destination $WindowsDirectory -Force
     Copy-Item -LiteralPath (Join-Path $core 'sing-box.exe') -Destination $WindowsDirectory -Force
     Copy-Item -LiteralPath (Join-Path $core 'LICENSE') -Destination (Join-Path $WindowsDirectory 'sing-box-license.txt') -Force
 

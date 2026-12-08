@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"encoding/base64"
@@ -463,16 +464,50 @@ func (s *server) connect(w http.ResponseWriter, r *http.Request) {
 	}
 	var id string
 	err := s.mutate("device.connected", in.Transport == "agent", func(tx *sql.Tx, _ int64) error {
+		now := time.Now().Unix()
 		tokDigest := digest(in.Token)
-		err := tx.QueryRow(`SELECT id FROM devices WHERE (invite_hash=? OR sub_token_hash=?) AND (transport=? OR universal=1) AND revoked=0
-			AND access_enabled=1 AND token_hash IS NULL AND (expires=0 OR expires>?)`, tokDigest, tokDigest, in.Transport, time.Now().Unix()).Scan(&id)
+		var inviteHash, subHash, existingKey []byte
+		var devTransport string
+		var universal bool
+		var expires int64
+		err := tx.QueryRow(`SELECT id, invite_hash, sub_token_hash, token_hash, transport, universal=1, expires FROM devices
+			WHERE (invite_hash=? OR sub_token_hash=?) AND revoked=0 AND access_enabled=1
+			AND (access_expires=0 OR access_expires>?)`,
+			tokDigest, tokDigest, now).Scan(&id, &inviteHash, &subHash, &existingKey, &devTransport, &universal, &expires)
 		if errors.Is(err, sql.ErrNoRows) {
 			return apiError{401, "invalid_or_expired_link"}
 		}
 		if err != nil {
 			return err
 		}
-		_, err = tx.Exec("UPDATE devices SET transport=?,universal=0,invite_hash=NULL,token_hash=?,seen=? WHERE id=?", in.Transport, digest(in.DeviceKey), time.Now().Unix(), id)
+		keyDigest := digest(in.DeviceKey)
+		isInvite := bytes.Equal(inviteHash, tokDigest)
+		isSub := bytes.Equal(subHash, tokDigest)
+		if len(existingKey) == 0 {
+			if isInvite && expires > 0 && expires <= now {
+				return apiError{401, "invalid_or_expired_link"}
+			}
+			if !isSub && devTransport != in.Transport && !universal {
+				return apiError{401, "invalid_or_expired_link"}
+			}
+			_, err = tx.Exec("UPDATE devices SET transport=?,universal=0,invite_hash=NULL,token_hash=?,sub_active=1,seen=? WHERE id=?",
+				in.Transport, keyDigest, now, id)
+			return err
+		}
+		if !isSub || bytes.Equal(existingKey, keyDigest) {
+			return apiError{401, "invalid_or_expired_link"}
+		}
+		var dup int
+		if err := tx.QueryRow("SELECT 1 FROM device_tokens WHERE token_hash=?", keyDigest).Scan(&dup); err == nil {
+			return apiError{401, "invalid_or_expired_link"}
+		} else if !errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
+		if _, err := tx.Exec("INSERT INTO device_tokens(token_hash,device_id,transport,created_at) VALUES(?,?,?,?)",
+			keyDigest, id, in.Transport, now); err != nil {
+			return err
+		}
+		_, err = tx.Exec("UPDATE devices SET sub_active=1,seen=? WHERE id=?", now, id)
 		return err
 	})
 	if !report(w, err) {
@@ -491,10 +526,20 @@ func identity(q queryer, r *http.Request) (device, error) {
 	if token == "" {
 		return d, apiError{401, "device_unauthorized"}
 	}
+	now := time.Now().Unix()
+	tokDigest := digest(token)
 	err := q.QueryRow(`SELECT d.id,d.user_id,d.transport,d.primary_id,d.direct_id,(d.can_edit_global=1 OR u.can_edit_global=1)
 		FROM devices d JOIN users u ON u.id=d.user_id
 		WHERE d.token_hash=? AND d.revoked=0 AND d.access_enabled=1 AND (d.access_expires=0 OR d.access_expires>?)`,
-		digest(token), time.Now().Unix()).Scan(&d.id, &d.userID, &d.transport, &d.primary, &d.direct, &d.canEditGlobal)
+		tokDigest, now).Scan(&d.id, &d.userID, &d.transport, &d.primary, &d.direct, &d.canEditGlobal)
+	if errors.Is(err, sql.ErrNoRows) {
+		err = q.QueryRow(`SELECT d.id,d.user_id,dt.transport,d.primary_id,d.direct_id,(d.can_edit_global=1 OR u.can_edit_global=1)
+			FROM device_tokens dt
+			JOIN devices d ON d.id=dt.device_id
+			JOIN users u ON u.id=d.user_id
+			WHERE dt.token_hash=? AND d.revoked=0 AND d.access_enabled=1 AND (d.access_expires=0 OR d.access_expires>?)`,
+			tokDigest, now).Scan(&d.id, &d.userID, &d.transport, &d.primary, &d.direct, &d.canEditGlobal)
+	}
 	if errors.Is(err, sql.ErrNoRows) {
 		err = apiError{401, "device_unauthorized"}
 	}
@@ -503,8 +548,12 @@ func identity(q queryer, r *http.Request) (device, error) {
 
 func (s *server) revoke(w http.ResponseWriter, r *http.Request) {
 	err := s.mutate("device.revoked", true, func(tx *sql.Tx, _ int64) error {
-		return affected(tx.Exec("UPDATE devices SET revoked=1,invite_hash=NULL,token_hash=NULL,sub_token_hash=NULL,sub_token_enc=NULL,sub_active=0,closed_reason='Ссылка закрыта',closed_at=? WHERE id=? AND revoked=0",
-			time.Now().Unix(), r.PathValue("id")))
+		if err := affected(tx.Exec("UPDATE devices SET revoked=1,invite_hash=NULL,token_hash=NULL,sub_token_hash=NULL,sub_token_enc=NULL,sub_active=0,closed_reason='Ссылка закрыта',closed_at=? WHERE id=? AND revoked=0",
+			time.Now().Unix(), r.PathValue("id"))); err != nil {
+			return err
+		}
+		_, err := tx.Exec("DELETE FROM device_tokens WHERE device_id=?", r.PathValue("id"))
+		return err
 	})
 	if !report(w, err) {
 		w.WriteHeader(204)

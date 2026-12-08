@@ -15,6 +15,16 @@ CREATE TABLE IF NOT EXISTS device_reports (
 	reported_at INTEGER NOT NULL
 )`
 
+// This optional table lets a device's personal sub_token_hash enroll additional
+// clients while leaving the devices schema readable by older releases.
+const createDeviceTokens = `
+CREATE TABLE IF NOT EXISTS device_tokens (
+	token_hash BLOB PRIMARY KEY,
+	device_id TEXT NOT NULL REFERENCES devices(id) ON DELETE CASCADE,
+	transport TEXT NOT NULL CHECK(transport IN ('agent','browser')),
+	created_at INTEGER NOT NULL
+)`
+
 func (s *server) recordDeviceRelease(r *http.Request, d device, android bool) {
 	version := r.Header.Get("X-HomeProxy-Version")
 	if len(version) > 32 || !updateVersion.MatchString(version) {

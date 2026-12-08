@@ -64,7 +64,7 @@ async function invoke({ command, data }) {
   if (command === 'ui-package') {
     const items = document.querySelectorAll('.app-pick')
     const item = [...items].find(button => button.querySelector('.app-path')?.textContent === data.package)
-    if (!item?.querySelector('img')?.naturalWidth) return false
+    if (!item || item.disabled || !item.querySelector('img')?.naturalWidth) return false
     const text = item.innerText
     item.click()
     await settle(150)

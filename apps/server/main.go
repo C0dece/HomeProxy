@@ -276,6 +276,9 @@ func migrate(db *sql.DB) error {
 	if _, err = tx.Exec(createClientUpdatePolicy); err != nil {
 		return err
 	}
+	if _, err = tx.Exec(createDeviceTokens); err != nil {
+		return err
+	}
 	return tx.Commit()
 }
 

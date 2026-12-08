@@ -16,12 +16,15 @@ import okhttp3.Request
 import org.json.JSONObject
 import java.io.File
 import java.io.FileNotFoundException
+import java.io.FileOutputStream
+import java.io.IOException
 import java.io.InputStream
 import java.net.ConnectException
 import java.net.NoRouteToHostException
 import java.net.SocketTimeoutException
 import java.net.UnknownHostException
 import java.security.MessageDigest
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 
@@ -30,10 +33,10 @@ internal object AndroidUpdates {
     private const val MAX_APK = 1L shl 30
     private class RateLimitException : Exception()
     val worker = Executors.newSingleThreadExecutor()
+    val statusWorker = Executors.newCachedThreadPool()
     private val client = OkHttpClient.Builder().followRedirects(false).followSslRedirects(false)
         .connectTimeout(15, TimeUnit.SECONDS)
-        .readTimeout(30, TimeUnit.SECONDS)
-        .callTimeout(3, TimeUnit.MINUTES).build()
+        .readTimeout(30, TimeUnit.SECONDS).build()
     private val channels = setOf("dev", "beta", "stable")
     private val versionFormat = Regex("v?(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)")
     private val shaFormat = Regex("[a-fA-F0-9]{64}")
@@ -42,6 +45,9 @@ internal object AndroidUpdates {
     private var offer: Offer? = null
     @Volatile private var confirmation: Intent? = null
     @Volatile private var notice: String? = null
+    @Volatile private var progress: JSONObject? = null
+    @Volatile private var resultLatch: CountDownLatch? = null
+    @Volatile private var cancelled = false
 
     @JvmStatic private external fun verify(key: ByteArray, payload: ByteArray, signature: ByteArray): Boolean
 
@@ -75,6 +81,7 @@ internal object AndroidUpdates {
         .put("active", sessions(context).isNotEmpty())
         .put("confirm", confirmation != null)
         .put("notice", notice ?: JSONObject.NULL)
+        .put("progress", progress ?: JSONObject.NULL)
         .put("offer", offer?.let {
             JSONObject().put("channel", it.channel).put("version", it.version).put("size", it.size).put("notes", it.notes)
         } ?: JSONObject.NULL)
@@ -199,37 +206,133 @@ internal object AndroidUpdates {
         }
     }
 
+    private fun setProgress(stage: String, downloaded: Long = 0, total: Long? = null, message: String) {
+        val pct = if (total != null && total > 0) ((downloaded * 100L) / total).toInt().coerceIn(0, 100) else null
+        progress = JSONObject()
+            .put("stage", stage)
+            .put("percent", pct ?: JSONObject.NULL)
+            .put("downloaded", downloaded)
+            .put("total", total ?: JSONObject.NULL)
+            .put("message", message)
+    }
+
+    private fun cleanupCachedApks(context: Context, keep: File? = null) {
+        context.cacheDir.listFiles()?.forEach { file ->
+            if (file.name.startsWith("homeproxy-update") && file.name.endsWith(".apk") && file != keep) {
+                file.delete()
+            }
+        }
+    }
+
+    private fun downloadApkWithResume(context: Context, address: String, cache: File, expectedSize: Long) {
+        for (attempt in 0..3) {
+            if (cancelled) throw MobileFailure("Установка отменена")
+            if (cache.exists() && cache.length() > expectedSize) cache.delete()
+            var written = if (cache.exists()) cache.length() else 0L
+            if (written == expectedSize) return
+            setProgress("downloading", written, expectedSize, "Загрузка обновления…")
+            try {
+                var next = url(context, address)
+                var fetched = false
+                for (hop in 0 until 6) {
+                    val reqBuilder = Request.Builder().url(next).header("User-Agent", "HomeProxy-Android")
+                    if (written > 0L) reqBuilder.header("Range", "bytes=$written-")
+                    client.newCall(reqBuilder.build()).execute().use { response ->
+                        if (response.isRedirect) {
+                            val location = response.header("Location")?.let(next::resolve)
+                                ?: throw MobileFailure("Некорректный адрес перенаправления")
+                            next = url(context, location.toString())
+                        } else if (response.code == 416) {
+                            cache.delete()
+                            written = 0L
+                            fetched = true
+                            break
+                        } else {
+                            if (response.code == 429 || (response.code == 403 && response.header("X-RateLimit-Remaining") == "0")) {
+                                throw RateLimitException()
+                            }
+                            if (!response.isSuccessful) throw MobileFailure("Источник обновлений недоступен")
+                            val append = written > 0L && response.code == 206
+                            if (!append) written = 0L
+                            val body = response.body?.byteStream() ?: throw MobileFailure("Пустой ответ источника")
+                            body.use { input ->
+                                FileOutputStream(cache, append).use { output ->
+                                    val buffer = ByteArray(65_536)
+                                    var lastUpdate = System.currentTimeMillis()
+                                    while (true) {
+                                        if (cancelled) throw MobileFailure("Установка отменена")
+                                        val count = input.read(buffer)
+                                        if (count < 0) break
+                                        written += count
+                                        if (written > expectedSize) throw MobileFailure("Размер APK не совпадает")
+                                        output.write(buffer, 0, count)
+                                        val now = System.currentTimeMillis()
+                                        if (now - lastUpdate >= 250L) {
+                                            lastUpdate = now
+                                            setProgress("downloading", written, expectedSize, "Загрузка обновления…")
+                                        }
+                                    }
+                                }
+                            }
+                            setProgress("downloading", written, expectedSize, "Загрузка обновления…")
+                            fetched = true
+                            break
+                        }
+                    }
+                }
+                if (!fetched) throw MobileFailure("Слишком много перенаправлений")
+                if (cache.exists() && cache.length() == expectedSize) return
+            } catch (error: MobileFailure) {
+                throw error
+            } catch (error: RateLimitException) {
+                throw error
+            } catch (error: IOException) {
+                if (attempt == 3) throw error
+                Thread.sleep(800L)
+            }
+        }
+        if (!cache.exists() || cache.length() != expectedSize) throw MobileFailure("Не удалось полностью загрузить APK")
+    }
+
     fun install(context: Context, channel: String, version: String): JSONObject {
         requireUpdatesAllowed(context)
         val next = offer?.takeIf { it.channel == channel && it.version == version }
             ?: throw MobileFailure("Сначала проверьте обновления")
         if (!context.packageManager.canRequestPackageInstalls()) throw MobileFailure("Разрешите установки в настройках Android")
-        if (sessions(context).isNotEmpty()) throw MobileFailure("Сначала завершите предыдущую установку")
-        val cache = File(context.cacheDir, "homeproxy-update.apk")
+        val existingSessions = sessions(context)
+        if (existingSessions.isNotEmpty()) {
+            if (confirmation != null) return status(context)
+            val installer = context.packageManager.packageInstaller
+            existingSessions.forEach { runCatching { installer.abandonSession(it.sessionId) } }
+            confirmation = null
+            notice = null
+        }
+        cancelled = false
+        val cache = File(context.cacheDir, "homeproxy-update-${next.hash.take(12)}.apk")
+        cleanupCachedApks(context, keep = cache)
         try {
+            downloadApkWithResume(context, next.url, cache, next.size)
+            setProgress("verifying", next.size, next.size, "Проверка APK…")
             val digest = MessageDigest.getInstance("SHA-256")
-            var written = 0L
-            request(context, next.url) { input ->
-                cache.outputStream().use { output ->
-                    val buffer = ByteArray(65_536)
-                    while (true) {
-                        val count = input.read(buffer)
-                        if (count < 0) break
-                        written += count
-                        if (written > next.size) throw MobileFailure("Размер APK не совпадает")
-                        digest.update(buffer, 0, count)
-                        output.write(buffer, 0, count)
-                    }
+            cache.inputStream().use { input ->
+                val buffer = ByteArray(65_536)
+                while (true) {
+                    val count = input.read(buffer)
+                    if (count < 0) break
+                    digest.update(buffer, 0, count)
                 }
             }
-            if (written != next.size || !digest.digest().joinToString("") { "%02x".format(it) }.equals(next.hash, true)) {
+            if (cache.length() != next.size || !digest.digest().joinToString("") { "%02x".format(it) }.equals(next.hash, true)) {
+                cache.delete()
                 throw MobileFailure("Контрольная сумма APK не совпадает")
             }
             verifyApk(context, cache, next)
             requireUpdatesAllowed(context)
+            setProgress("installing", next.size, next.size, "Подготовка установки Android…")
             stage(context, cache, next.size)
-        } finally {
             cache.delete()
+        } finally {
+            progress = null
         }
         return status(context)
     }
@@ -256,6 +359,8 @@ internal object AndroidUpdates {
             if (Build.VERSION.SDK_INT >= 31) setRequireUserAction(PackageInstaller.SessionParams.USER_ACTION_REQUIRED)
         }
         val sessionId = installer.createSession(params)
+        val latch = CountDownLatch(1)
+        resultLatch = latch
         try {
             installer.openSession(sessionId).use { session ->
                 session.openWrite("base.apk", 0, size).use { output ->
@@ -265,9 +370,11 @@ internal object AndroidUpdates {
                 val result = Intent(context, AndroidUpdateResult::class.java).setAction(RESULT)
                 val callback = PendingIntent.getBroadcast(context, sessionId, result,
                     PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_MUTABLE)
+                confirmation = null
                 notice = "Ожидание подтверждения Android"
                 session.commit(callback.intentSender)
             }
+            latch.await(4, TimeUnit.SECONDS)
         } catch (error: Exception) {
             installer.abandonSession(sessionId)
             throw error
@@ -280,10 +387,14 @@ internal object AndroidUpdates {
     }
 
     fun cancel(context: Context): JSONObject {
+        cancelled = true
+        progress = null
         val installer = context.packageManager.packageInstaller
-        sessions(context).forEach { installer.abandonSession(it.sessionId) }
+        sessions(context).forEach { runCatching { installer.abandonSession(it.sessionId) } }
+        cleanupCachedApks(context)
         confirmation = null
         notice = "Установка отменена"
+        resultLatch?.countDown()
         return status(context)
     }
 
@@ -298,6 +409,7 @@ internal object AndroidUpdates {
             PackageInstaller.STATUS_FAILURE_ABORTED -> "Установка отменена"
             else -> "Android отклонил установку"
         }
+        resultLatch?.countDown()
     }
 }
 

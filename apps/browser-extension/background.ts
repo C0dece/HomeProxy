@@ -168,8 +168,18 @@ let lastAppliedDnr: string | null = null
 let runtimeSnapshot: { state: BrowserState; agent: AgentStatus | null } | null = null
 let hydratePromise: Promise<{ state: BrowserState; agent: AgentStatus | null }> | null = null
 const STARTUP_RECONNECT_DELAYS_MS = [2000, 4000, 8000, 15000, 25000]
+const swStartedAt = Date.now()
 let reconnectAttemptIndex = 0
 let reconnectTimer: ReturnType<typeof setTimeout> | null = null
+
+async function getInstallType(): Promise<string> {
+  try {
+    const info = await chrome.management.getSelf()
+    return info?.installType || 'unknown'
+  } catch {
+    return 'unknown'
+  }
+}
 
 function stopStartupReconnect() {
   reconnectAttemptIndex = 0
@@ -386,10 +396,12 @@ async function applyExtensionUpdate(
   cached: UpdateCache | undefined,
   state: BrowserState,
   controlPort: number,
-  agentConnected: boolean
-): Promise<{ action: 'reloading' | 'download' | 'current'; message: string; path?: string }> {
+  agentConnected: boolean,
+  installType: string
+): Promise<{ action: 'reloading' | 'download' | 'current' | 'reinstall-unpacked'; message: string; path?: string }> {
   const info = buildUpdateInfo(cached)
-  if (typeof chrome.runtime.requestUpdateCheck === 'function') {
+  const unpackedRequired = installType === 'normal' || installType === 'sideload' || installType === 'other'
+  if (installType === 'admin' && typeof chrome.runtime.requestUpdateCheck === 'function') {
     try {
       const check = await new Promise<{ status: string }>((resolve) => {
         chrome.runtime.requestUpdateCheck((status) => resolve({ status }))
@@ -399,7 +411,7 @@ async function applyExtensionUpdate(
         return { action: 'reloading', message: 'Обновление загружено, перезапуск расширения…' }
       }
     } catch {
-      // Unpacked / non-CRX installs fall back to agent installer or ZIP download.
+      // Fall back to agent installer or ZIP download.
     }
   }
   if (state.mode === 'agent' && agentConnected) {
@@ -412,6 +424,13 @@ async function applyExtensionUpdate(
       if (res.path) {
         state.browserExtensionDir = res.path
         await save(state)
+      }
+      if (unpackedRequired) {
+        return {
+          action: 'reinstall-unpacked',
+          path: res.path,
+          message: `Файлы v${res.version ?? (info.latest || info.installed)} готовы в ${res.path ?? 'папке агента'}. Удалите .crx в browser://extensions и загрузите эту папку через «Загрузить распакованное», чтобы браузер не отключал расширение при перезапуске.`
+        }
       }
       if (res.updated || (res.version && compareVersions(res.version, info.installed) > 0)) {
         setTimeout(() => chrome.runtime.reload(), 350)
@@ -934,7 +953,8 @@ async function handle(input: Incoming) {
   const missingAgentMessage = () => agentOutdated
     ? 'ПК-агент запущен, но его версия устарела — обновите HomeProxy на ПК'
     : 'Локальный ПК-агент не запущен'
-  let updateActionResult: { action: 'reloading' | 'download' | 'current'; message: string; path?: string } | undefined
+  const installType = await getInstallType()
+  let updateActionResult: { action: 'reloading' | 'download' | 'current' | 'reinstall-unpacked'; message: string; path?: string } | undefined
 
   if (input.command === 'check-update') {
     await checkExtensionUpdate(true)
@@ -948,7 +968,7 @@ async function handle(input: Incoming) {
     syncActionBadge(info, state.dismissedUpdateVersion)
   } else if (input.command === 'apply-update') {
     const cached = await checkExtensionUpdate(false)
-    updateActionResult = await applyExtensionUpdate(cached, state, resolvedControlPort, Boolean(agent))
+    updateActionResult = await applyExtensionUpdate(cached, state, resolvedControlPort, Boolean(agent), installType)
   } else if (input.command === 'connect') {
     const parsed = parseConnectLink(input.link ?? '')
     const candidate: BrowserState = {
@@ -1513,10 +1533,12 @@ async function handle(input: Incoming) {
   } else if (input.command === 'status') {
     if (state.mode === 'agent') {
       await apply(state, agent)
-      if (agent) {
+      if (agent?.enabled) {
         stopStartupReconnect()
-      } else {
+      } else if (!agent || Date.now() - swStartedAt < 35_000) {
         scheduleStartupReconnect()
+      } else {
+        stopStartupReconnect()
       }
     } else {
       await apply(state, null)
@@ -1565,6 +1587,8 @@ async function handle(input: Incoming) {
     agentControlPort: state.agentControlPort,
     agentPort: agent?.proxyPort ?? state.agentPort,
     agentTun: Boolean(agent?.tun),
+    installType,
+    crxInstallWarning: installType === 'normal' || installType === 'sideload',
     browserExtensionDir: agent?.browserExtensionDir || state.browserExtensionDir,
     dismissedUpdateVersion: state.dismissedUpdateVersion,
     autoCaptureActive: Boolean(reqHost && state.autoCaptureSites[reqHost]),
@@ -1629,6 +1653,7 @@ chrome.runtime.onInstalled.addListener(() => {
 })
 
 chrome.runtime.onStartup.addListener(() => {
+  reconnectAttemptIndex = 0
   void chrome.alarms.create('sync', { periodInMinutes: 1 })
   void serialize(() => handle({ command: 'status' }))
   void checkExtensionUpdate(false)

@@ -306,6 +306,20 @@ fn strip_manifest_update_url(dir: &Path) {
     }
 }
 
+fn sanitize_unpacked_extension_dir(dir: &Path) {
+    strip_manifest_update_url(dir);
+    let _ = fs::remove_file(dir.join("homeproxy-browser.crx"));
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(exe_dir) = exe.parent() {
+            let sibling = exe_dir.join("browser-extension");
+            if sibling != dir && sibling.is_dir() {
+                strip_manifest_update_url(&sibling);
+                let _ = fs::remove_file(sibling.join("homeproxy-browser.crx"));
+            }
+        }
+    }
+}
+
 pub fn managed_browser_extension_dir(data_dir: &Path) -> PathBuf {
     data_dir.join("browser-extension")
 }
@@ -349,24 +363,7 @@ pub fn install_browser_extension_update(
     )?
     .ok_or_else(|| "В релизе отсутствует пакет браузерного расширения".to_string())?;
 
-    let latest_crx = verify_and_select_artifact(
-        &manifest_bytes,
-        &sig_text,
-        pub_key_pem,
-        &ArtifactQuery {
-            installed_version: "0.0.0",
-            component: "browser-crx",
-            channel: "stable",
-            platform: "chromium",
-            arch: "any",
-            max_package_bytes: MAX_BROWSER_PACKAGE_BYTES,
-        },
-    )
-    .ok()
-    .flatten();
-
     let dest = managed_browser_extension_dir(data_dir);
-    let dest_crx = dest.join("homeproxy-browser.crx");
     let dest_ver = read_manifest_version(&dest);
     let current_ver = current_version.and_then(|v| parse_semver3(v).map(|t| (v, t)));
     let latest_ver = parse_semver3(&latest.version).ok_or("Некорректная версия расширения")?;
@@ -376,15 +373,15 @@ pub fn install_browser_extension_update(
         .and_then(parse_semver3)
         .is_some_and(|v| v >= latest_ver);
     let current_up_to_date = current_ver.is_some_and(|(_, v)| v >= latest_ver);
-    let crx_missing = latest_crx.is_some() && !dest_crx.is_file();
 
-    if dest_up_to_date && current_up_to_date && !crx_missing {
+    if dest_up_to_date && current_up_to_date {
+        sanitize_unpacked_extension_dir(&dest);
         return Ok(json!({
             "updated": false,
             "alreadyLatest": true,
             "version": latest.version,
             "path": dest.to_string_lossy(),
-            "crxPath": dest_crx.is_file().then(|| dest_crx.to_string_lossy().into_owned()),
+            "crxPath": Value::Null,
         }));
     }
 
@@ -404,31 +401,14 @@ pub fn install_browser_extension_update(
         if !dest.join("manifest.json").is_file() {
             return Err("Распакованный архив не содержит manifest.json".into());
         }
-        strip_manifest_update_url(&dest);
+        sanitize_unpacked_extension_dir(&dest);
         did_update_zip = true;
 
-        // If a sibling browser-extension directory exists next to the executable (e.g. portable layout), keep it synced too.
         if let Ok(exe) = std::env::current_exe() {
             if let Some(exe_dir) = exe.parent() {
                 let sibling = exe_dir.join("browser-extension");
-                if sibling != dest && sibling.is_dir() {
-                    if extract_zip_safely(&zip_bytes, &sibling).is_ok() {
-                        strip_manifest_update_url(&sibling);
-                    }
-                }
-            }
-        }
-    }
-
-    if let Some(crx) = latest_crx {
-        if let Ok(dl_client) = build_blocking_https_client(Duration::from_secs(90)) {
-            if let Ok(crx_bytes) = fetch_limited_blocking(&dl_client, &crx.url, crx.size as usize) {
-                if crx_bytes.len() as u64 == crx.size
-                    && format!("{:x}", Sha256::digest(&crx_bytes))
-                        .eq_ignore_ascii_case(crx.sha256.trim())
-                {
-                    let _ = fs::create_dir_all(&dest);
-                    let _ = fs::write(&dest_crx, &crx_bytes);
+                if sibling != dest && sibling.is_dir() && extract_zip_safely(&zip_bytes, &sibling).is_ok() {
+                    sanitize_unpacked_extension_dir(&sibling);
                 }
             }
         }
@@ -439,7 +419,7 @@ pub fn install_browser_extension_update(
         "alreadyLatest": !did_update_zip,
         "version": latest.version,
         "path": dest.to_string_lossy(),
-        "crxPath": dest_crx.is_file().then(|| dest_crx.to_string_lossy().into_owned()),
+        "crxPath": Value::Null,
     }))
 }
 
@@ -579,20 +559,23 @@ mod tests {
     }
 
     #[test]
-    fn strips_update_url_while_preserving_key() {
+    fn strips_update_url_and_legacy_crx_while_preserving_key() {
         let dir = tempfile::tempdir().unwrap();
         let manifest_path = dir.path().join("manifest.json");
+        let crx_path = dir.path().join("homeproxy-browser.crx");
         fs::write(
             &manifest_path,
             br#"{"manifest_version":3,"version":"0.3.14","key":"PUBKEY","update_url":"https://example.com/update.xml"}"#,
         )
         .unwrap();
+        fs::write(&crx_path, b"old-crx").unwrap();
 
-        strip_manifest_update_url(dir.path());
+        sanitize_unpacked_extension_dir(dir.path());
 
         let parsed: Value = serde_json::from_slice(&fs::read(&manifest_path).unwrap()).unwrap();
         assert!(parsed.get("update_url").is_none());
         assert_eq!(parsed["key"].as_str(), Some("PUBKEY"));
         assert_eq!(parsed["version"].as_str(), Some("0.3.14"));
+        assert!(!crx_path.exists());
     }
 }

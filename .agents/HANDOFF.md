@@ -1,7 +1,13 @@
 # HomeProxy — Living Handoff
 
 ## Актуальное состояние
-- Текущая версия в [VERSION](VERSION): `0.3.18` ([VERSIONS.json](VERSIONS.json): `windows` `0.3.18`, `server` `0.3.18`, `android` `0.3.18`, `browser` `0.3.17`; релиз [`v0.3.18`](https://github.com/C0dece/HomeProxy/releases/tag/v0.3.18), публикация локально через `scripts/Publish-LocalRelease.ps1 -Components ...`).
+- Текущая версия в [VERSION](VERSION): `0.3.19` ([VERSIONS.json](VERSIONS.json): `windows` `0.3.19`, `browser` `0.3.19`, `server` `0.3.18`, `android` `0.3.18`; релиз [`v0.3.19`](https://github.com/C0dece/HomeProxy/releases/tag/v0.3.19), публикация локально через `scripts/Publish-LocalRelease.ps1 -Components windows,browser`).
+- Релиз `0.3.19`:
+  - **Исключение самоотключения расширения браузера при перезапуске и перезагрузке ПК** ([Package-Release.ps1](scripts/Package-Release.ps1), [release_verify.rs](apps/client/controller/src/release_verify.rs), [background.ts](apps/browser-extension/background.ts), [popup.html](apps/browser-extension/popup.html), [popup.css](apps/browser-extension/popup.css), [popup.ts](apps/browser-extension/popup.ts)):
+    - В `Package-Release.ps1` `homeproxy-browser.zip` теперь собирается без `update_url` (`homeproxy-browser.crx` генерируется во временной копии).
+    - В `release_verify.rs` (`install_browser_extension_update`) добавлен `sanitize_unpacked_extension_dir`: прекращена загрузка `homeproxy-browser.crx` в папку `browser-extension`, удаляется устаревший `.crx` и вырезается `update_url` из `manifest.json` даже в ветке `alreadyLatest`.
+    - В `background.ts`: добавлено определение `chrome.management.getSelf().installType`, в `applyExtensionUpdate` отключён `chrome.runtime.requestUpdateCheck()` для не-enterprise установок (чтобы `.crx` не обновлялся снова в `.crx`), в статусе возвращается `crxInstallWarning`, а при старте Service Worker `startupReconnect` не сбрасывается первые 35 с, пока ПК-агент завершает `autoConnect`.
+    - В попапе (`popup.html`, `popup.css`, `popup.ts`) при `.crx`-установке (`installType` `normal`/`sideload`) отображается предупреждение `#crx-warning` с кнопкой быстрого копирования пути распакованной папки.
 - Релиз `0.3.18`:
   - **Повторный вход и несколько устройств по личной ссылке на сервере** ([device_reports.go](apps/server/device_reports.go), [main.go](apps/server/main.go), [api.go](apps/server/api.go), [sub_singbox_test.go](apps/server/sub_singbox_test.go)):
     - Добавлена обратная-совместимая таблица `device_tokens`, позволяющая подключать дополнительные устройства (`agent` и `browser`) по личной ссылке (`sub_token_hash` / `sing-box://...` / `/api/sub/singbox?token=...`) без вытеснения уже подключённых клиентов и даже при просроченном invite-`expires` (пока активно `access_enabled=1` и `access_expires`), с блокировкой повтора одного и того же `deviceKey` и отзывом всех токенов при `revoke`.

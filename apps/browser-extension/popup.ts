@@ -15,6 +15,9 @@ const elements = {
   updateBannerText: get('update-banner-text'),
   bannerApplyUpdate: get<HTMLButtonElement>('banner-apply-update'),
   bannerDismissUpdate: get<HTMLButtonElement>('banner-dismiss-update'),
+  crxWarning: get('crx-warning'),
+  crxDirPreview: get('crx-dir-preview'),
+  crxCopyDir: get<HTMLButtonElement>('crx-copy-dir'),
   viewHome: get('view-home'),
   viewSettings: get('view-settings'),
   rmOff: get<HTMLButtonElement>('rm-off'),
@@ -96,6 +99,8 @@ type Status = {
   agentControlPort: number
   agentPort: number
   agentTun: boolean
+  installType?: string
+  crxInstallWarning?: boolean
   browserExtensionDir?: string
   dismissedUpdateVersion?: string
   autoCaptureActive?: boolean
@@ -127,7 +132,7 @@ type Status = {
   managedRules: ManagedRuleItem[]
   resources: Observed[]
   update: ExtensionUpdateInfo
-  updateActionResult?: { action: 'reloading' | 'download' | 'current'; message: string; path?: string }
+  updateActionResult?: { action: 'reloading' | 'download' | 'current' | 'reinstall-unpacked'; message: string; path?: string }
 }
 
 let current: Status | undefined
@@ -463,6 +468,12 @@ function render(state: Status) {
   elements.extVersion.textContent = `v${upd.installed}`
   elements.updateGithubLink.href = upd.releaseUrl
   const dir = state.browserExtensionDir || state.updateActionResult?.path || ''
+  elements.crxWarning.hidden = !state.crxInstallWarning
+  if (state.crxInstallWarning) {
+    elements.crxDirPreview.textContent = dir
+    elements.crxDirPreview.title = dir
+    elements.crxDirPreview.hidden = !dir
+  }
   if (isAgent && dir) {
     elements.extDirPath.textContent = dir
     elements.extDirPath.title = `Папка расширения: ${dir}`
@@ -713,6 +724,21 @@ elements.copyExtDir.addEventListener('click', () => {
   void navigator.clipboard.writeText(path).then(() => {
     alertMsg('Путь к папке расширения скопирован. В chrome://extensions выберите «Загрузить распакованное расширение» и укажите эту папку для автообновлений.')
   }).catch(() => {})
+})
+elements.crxCopyDir.addEventListener('click', () => {
+  void (async () => {
+    let dir = current?.browserExtensionDir || current?.updateActionResult?.path || ''
+    if (!dir && current?.mode === 'agent' && current.agentConnected) {
+      await send('apply-update')
+      dir = current?.browserExtensionDir || current?.updateActionResult?.path || ''
+    }
+    if (!dir) {
+      alertMsg('Запустите HomeProxy на ПК или откройте Настройки агента, чтобы подготовить папку расширения.')
+      return
+    }
+    await navigator.clipboard.writeText(dir).catch(() => {})
+    alertMsg(`Путь ${dir} скопирован. Откройте browser://extensions → «Загрузить распакованное» и удалите .crx.`)
+  })()
 })
 
 async function initPopup() {

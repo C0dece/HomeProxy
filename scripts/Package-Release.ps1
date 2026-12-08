@@ -176,7 +176,7 @@ if ($includeBrowser) {
     $oldBrowserUrl = $env:HOMEPROXY_BROWSER_UPDATE_URL
     try {
         $env:HOMEPROXY_RELEASE_VERSION = $brwVer
-        $env:HOMEPROXY_BROWSER_UPDATE_URL = "https://github.com/$Repository/releases/latest/download/browser-update.xml"
+        $env:HOMEPROXY_BROWSER_UPDATE_URL = $null
         npm.cmd run build:browser
     } finally {
         $env:HOMEPROXY_RELEASE_VERSION = $oldVersion
@@ -184,8 +184,23 @@ if ($includeBrowser) {
     }
     $browserZip = Join-Path $out 'homeproxy-browser.zip'
     Compress-Archive -Path 'dist/browser/*' -DestinationPath $browserZip
-    node scripts/pack-browser.mjs $browserZip $BrowserPrivateKey (Join-Path $out 'homeproxy-browser.crx') `
-        (Join-Path $out 'browser-update.xml') $brwVer "$assets/homeproxy-browser.crx"
+
+    $crxTmp = Join-Path ([IO.Path]::GetTempPath()) ("hp-crx-" + [guid]::NewGuid())
+    try {
+        $crxSrc = Join-Path $crxTmp 'src'
+        New-Item -ItemType Directory -Path $crxSrc -Force | Out-Null
+        Copy-Item -Path 'dist/browser/*' -Destination $crxSrc -Recurse -Force
+        $crxManifestPath = Join-Path $crxSrc 'manifest.json'
+        $crxManifest = Get-Content -LiteralPath $crxManifestPath -Raw | ConvertFrom-Json
+        $crxManifest | Add-Member -NotePropertyName update_url -NotePropertyValue "https://github.com/$Repository/releases/latest/download/browser-update.xml" -Force
+        $crxManifest | ConvertTo-Json -Depth 10 | Set-Content -LiteralPath $crxManifestPath -Encoding utf8NoBOM
+        $crxZip = Join-Path $crxTmp 'crx-src.zip'
+        Compress-Archive -Path "$crxSrc/*" -DestinationPath $crxZip
+        node scripts/pack-browser.mjs $crxZip $BrowserPrivateKey (Join-Path $out 'homeproxy-browser.crx') `
+            (Join-Path $out 'browser-update.xml') $brwVer "$assets/homeproxy-browser.crx"
+    } finally {
+        Remove-Item -LiteralPath $crxTmp -Recurse -Force -ErrorAction SilentlyContinue
+    }
     $artifacts += (New-ReleaseArtifact 'homeproxy-browser.zip' 'browser' 'chromium' 'any' $brwVer)
     [void]$builtFiles.Add('homeproxy-browser.zip')
     if (Test-Path -LiteralPath (Join-Path $out 'homeproxy-browser.crx')) {

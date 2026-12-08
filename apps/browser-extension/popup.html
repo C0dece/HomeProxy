@@ -40,6 +40,16 @@
         </div>
       </div>
 
+      <div class="crx-warning stack" id="crx-warning" role="alert" hidden>
+        <p class="crx-warning-text">
+          Установлен <code class="mono">.crx</code> — браузер отключает его при перезапуске. Удалите его в <code class="mono">browser://extensions</code> и выберите распакованную папку из агента.
+        </p>
+        <div class="crx-warning-actions between">
+          <span class="mono crx-dir-preview" id="crx-dir-preview" hidden></span>
+          <button type="button" class="small crx-copy-btn" id="crx-copy-dir">Скопировать путь</button>
+        </div>
+      </div>
+
       <!-- Экран 1: Главный экран -->
       <section id="view-home" class="stack">
         <div class="stack mode-wrap">

@@ -1,6 +1,6 @@
 {
-  "windows": "0.3.19",
+  "windows": "0.3.20",
   "server": "0.3.18",
-  "android": "0.3.18",
+  "android": "0.3.20",
   "browser": "0.3.19"
 }

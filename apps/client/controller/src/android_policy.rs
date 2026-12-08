@@ -110,27 +110,182 @@ pub fn render(raw: &str) -> Result<Value, String> {
         .ok_or("Отсутствуют входы")?;
     inbounds.retain(|item| item["tag"] == "probe");
     inbounds.push(tun);
-    let rules = config["route"]["rules"]
+
+    let default_action = match input.profile {
+        Profile::DirectInternet => Action::LocalDirect,
+        Profile::Custom => input.custom,
+        _ => Action::Proxy,
+    };
+
+    let mut direct_hosts: Vec<String> = Vec::new();
+    for outbound in config["outbounds"]
         .as_array_mut()
-        .ok_or("Отсутствуют правила")?;
-    rules.retain(|rule| {
-        !rule["inbound"]
+        .ok_or("Отсутствуют выходы ядра")?
+    {
+        if !matches!(outbound["type"].as_str(), Some("vless" | "http" | "socks")) {
+            continue;
+        }
+        if let Some(server) = outbound["server"]
+            .as_str()
+            .filter(|host| !host.is_empty() && host.parse::<std::net::IpAddr>().is_err())
+        {
+            let host = server.to_string();
+            outbound["domain_resolver"] = json!("system");
+            if !direct_hosts.contains(&host) {
+                direct_hosts.push(host);
+            }
+        }
+    }
+
+    let orig_rules = config["route"]["rules"]
+        .as_array()
+        .ok_or("Отсутствуют правила")?
+        .clone();
+    let mut rules: Vec<Value> = vec![
+        json!({"inbound": "vpn", "action": "sniff", "timeout": format!("{}ms", core.sniff_timeout_ms)}),
+        json!({"inbound": "vpn", "protocol": "dns", "action": "hijack-dns"}),
+        json!({"inbound": "vpn", "port": 853, "action": "reject"}),
+    ];
+    if core.block_browser_doh {
+        rules.push(json!({
+            "inbound": "vpn",
+            "domain": crate::windows_tun::BROWSER_DOH_HOSTS,
+            "port": 443,
+            "action": "reject"
+        }));
+    }
+
+    for rule in orig_rules {
+        if rule["inbound"]
             .as_str()
             .is_some_and(|tag| tag.starts_with("browser-"))
-            && rule["action"] != "sniff"
-    });
-    rules.splice(
-        0..0,
-        [
-            json!({"inbound": "vpn", "action": "sniff", "timeout": format!("{}ms", core.sniff_timeout_ms)}),
-            json!({"inbound": "vpn", "protocol": "dns", "action": "hijack-dns"}),
-        ],
-    );
-    config["dns"] = tun_dns(input.profile, input.custom, &core);
+            || rule["action"] == "sniff"
+            || (rule["network"] == "udp"
+                && rule["action"] == "reject"
+                && rule.get("inbound").is_none()
+                && rule.get("port").is_none()
+                && rule.get("domain").is_none()
+                && rule.get("domain_suffix").is_none()
+                && rule.get("package_name").is_none()
+                && rule.get("ip_cidr").is_none())
+        {
+            continue;
+        }
+        let has_selectors = rule.get("domain").is_some()
+            || rule.get("domain_suffix").is_some()
+            || rule.get("package_name").is_some()
+            || rule.get("ip_cidr").is_some();
+        let is_fallback = rule.get("inbound").is_none()
+            && !has_selectors
+            && rule.get("network").is_none()
+            && rule.get("protocol").is_none()
+            && rule.get("port").is_none();
+
+        if core.block_quic
+            && rule["inbound"].is_null()
+            && rule["action"] == "route"
+            && rule["outbound"] == "selected-proxy"
+            && has_selectors
+        {
+            let mut quic_block = json!({"network": "udp", "port": 443, "action": "reject"});
+            for key in ["domain", "domain_suffix", "package_name", "ip_cidr"] {
+                if let Some(val) = rule.get(key) {
+                    quic_block[key] = val.clone();
+                }
+            }
+            rules.push(quic_block);
+        }
+        if core.block_quic && is_fallback && default_action != Action::LocalDirect {
+            rules.push(json!({"network": "udp", "action": "reject"}));
+        }
+        rules.push(rule);
+    }
+
+    config["dns"] = build_android_tun_dns(&rules, &direct_hosts, input.profile, input.custom, &core);
+    config["route"]["rules"] = Value::Array(rules);
     Ok(
         json!({"config": config, "candidates": generated.candidates.iter()
         .map(|item| json!({"tag": item.tag, "name": item.name})).collect::<Vec<_>>()}),
     )
+}
+
+fn build_android_tun_dns(
+    route_rules: &[Value],
+    direct_hosts: &[String],
+    profile: Profile,
+    custom: Action,
+    core: &CoreSettings,
+) -> Value {
+    let mut base_dns = tun_dns(profile, custom, core);
+    let mut dns_rules = Vec::new();
+    if core.strip_https_dns {
+        dns_rules.push(json!({
+            "query_type": ["HTTPS", "SVCB"],
+            "action": "predefined",
+            "rcode": "NOERROR"
+        }));
+    }
+    if !direct_hosts.is_empty() {
+        dns_rules.push(json!({
+            "domain": direct_hosts,
+            "action": "route",
+            "server": "system"
+        }));
+    }
+    for rule in route_rules {
+        if rule.get("inbound").is_some()
+            || rule.get("ip_cidr").is_some()
+            || rule.get("port").is_some()
+            || rule.get("network").is_some()
+            || rule.get("protocol").is_some()
+        {
+            continue;
+        }
+        let has_selectors = rule.get("domain").is_some()
+            || rule.get("domain_suffix").is_some()
+            || rule.get("package_name").is_some();
+        if !has_selectors {
+            continue;
+        }
+        let mut entry = match rule["action"].as_str() {
+            Some("reject") => json!({"action": "reject"}),
+            Some("route") => match rule["outbound"].as_str() {
+                Some("local-direct") => json!({"action": "route", "server": "system"}),
+                Some("selected-proxy" | "server-direct") => json!({
+                    "query_type": ["A", "AAAA"],
+                    "action": "route",
+                    "server": "fake",
+                    "rewrite_ttl": 60
+                }),
+                _ => continue,
+            },
+            _ => continue,
+        };
+        for key in ["domain", "domain_suffix", "package_name"] {
+            if let Some(val) = rule.get(key) {
+                entry[key] = val.clone();
+            }
+        }
+        dns_rules.push(entry);
+    }
+
+    let direct_default = matches!(
+        (profile, custom),
+        (Profile::DirectInternet, _) | (Profile::Custom, Action::LocalDirect)
+    );
+    if !direct_default {
+        dns_rules.push(json!({
+            "query_type": ["A", "AAAA"],
+            "action": "route",
+            "server": "fake",
+            "rewrite_ttl": 60
+        }));
+    }
+
+    base_dns["rules"] = Value::Array(dns_rules);
+    base_dns["final"] = json!(if direct_default { "system" } else { "routed-dns" });
+    base_dns["reverse_mapping"] = json!(true);
+    base_dns
 }
 
 #[cfg(test)]
@@ -276,5 +431,101 @@ mod tests {
         assert_eq!(cfg["dns"]["cache_capacity"], 2048);
         assert_eq!(cfg["dns"]["strategy"], "prefer_ipv4");
         assert_eq!(cfg["log"]["level"], "warn");
+    }
+
+    #[test]
+    fn local_direct_domains_and_packages_bypass_fakeip_and_udp_block() {
+        let fixture = json!({
+            "remote": {
+                "api": 1, "deviceId": "emulator", "revision": 1,
+                "rules": [
+                    {"kind": "suffix", "pattern": "ozon.ru", "action": "LOCAL_DIRECT", "enabled": true}
+                ],
+                "groups": [{
+                    "id": "g-ozon",
+                    "name": "Ozon",
+                    "action": "LOCAL_DIRECT",
+                    "enabled": true,
+                    "entries": [
+                        {"kind": "package", "pattern": "ru.ozon.app.android", "enabled": true},
+                        {"kind": "domain", "pattern": "api.ozon.ru", "enabled": true}
+                    ]
+                }],
+                "home": {
+                    "host": "vpn.example.com", "port": 8443,
+                    "id": "fb95215d-f415-46ca-8989-1c4724c55f26",
+                    "directId": "58c5f58f-762f-4487-a009-dab50d15fa70",
+                    "serverName": "localhost",
+                    "publicKey": "jNXHt1yRo0vDuchQlIP6Z0ZvjT3KtzVI-T4E7RoLJS0",
+                    "shortId": "0123456789abcdef"
+                },
+                "proxies": [{"id": "p1", "name": "Proxy", "host": "proxy.example.com", "port": 8443, "tls": true}],
+                "probeUrl": "http://127.0.0.1:5950/probe"
+            },
+            "localGroups": [{
+                "id": "lg-proxy",
+                "name": "YouTube",
+                "action": "PROXY",
+                "enabled": true,
+                "entries": [{"kind": "suffix", "pattern": "youtube.com", "enabled": true}]
+            }],
+            "profile": "AUTO", "custom": "PROXY", "probePort": 5977, "controlPort": 5978,
+            "secret": "fixture", "debugLoopback": true
+        });
+        let result = render(&fixture.to_string()).unwrap();
+        let cfg = &result["config"];
+        let route_rules = cfg["route"]["rules"].as_array().unwrap();
+
+        let ozon_pkg_idx = route_rules
+            .iter()
+            .position(|r| r["package_name"] == json!(["ru.ozon.app.android"]) && r["outbound"] == "local-direct")
+            .expect("missing Ozon package local-direct rule");
+        let global_udp_reject_idx = route_rules
+            .iter()
+            .position(|r| {
+                r["network"] == "udp"
+                    && r["action"] == "reject"
+                    && r.get("port").is_none()
+                    && r.get("domain").is_none()
+                    && r.get("package_name").is_none()
+            })
+            .expect("missing fallback UDP reject");
+        assert!(ozon_pkg_idx < global_udp_reject_idx);
+
+        assert!(route_rules.iter().any(|r| {
+            r["domain_suffix"] == json!(["youtube.com"]) && r["network"] == "udp" && r["port"] == 443 && r["action"] == "reject"
+        }));
+
+        let dns_rules = cfg["dns"]["rules"].as_array().unwrap();
+        assert!(dns_rules.iter().any(|r| {
+            r["domain_suffix"] == json!(["ozon.ru"]) && r["server"] == "system"
+        }));
+        assert!(dns_rules.iter().any(|r| {
+            r["package_name"] == json!(["ru.ozon.app.android"]) && r["server"] == "system"
+        }));
+        assert_eq!(cfg["dns"]["reverse_mapping"], true);
+
+        let binary = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../.tools/sing-box-1.14.4-windows-amd64/sing-box.exe");
+        if cfg!(windows) && binary.exists() {
+            use std::{
+                io::Write,
+                process::{Command, Stdio},
+            };
+            let mut child = Command::new(&binary)
+                .args(["check", "-c", "stdin"])
+                .stdin(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            child
+                .stdin
+                .take()
+                .unwrap()
+                .write_all(cfg.to_string().as_bytes())
+                .unwrap();
+            let out = child.wait_with_output().unwrap();
+            assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        }
     }
 }

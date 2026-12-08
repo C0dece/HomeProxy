@@ -6,7 +6,7 @@ use url::{Host, Url};
 pub(crate) const DOH_NAME: &str = "dns.quad9.net";
 pub(crate) const DOH_ADDRESSES: [&str; 4] =
     ["9.9.9.9", "149.112.112.112", "2620:fe::fe", "2620:fe::9"];
-const BROWSER_DOH_HOSTS: [&str; 12] = [
+pub(crate) const BROWSER_DOH_HOSTS: [&str; 12] = [
     "dns.google",
     "dns.google.com",
     "cloudflare-dns.com",

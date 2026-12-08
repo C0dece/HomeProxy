@@ -1,7 +1,10 @@
 # HomeProxy — Living Handoff
 
 ## Актуальное состояние
-- Текущая версия в [VERSION](VERSION): `0.3.19` ([VERSIONS.json](VERSIONS.json): `windows` `0.3.19`, `browser` `0.3.19`, `server` `0.3.18`, `android` `0.3.18`; релиз [`v0.3.19`](https://github.com/C0dece/HomeProxy/releases/tag/v0.3.19), публикация локально через `scripts/Publish-LocalRelease.ps1 -Components windows,browser`).
+- Текущая версия в [VERSION](VERSION): `0.3.20` ([VERSIONS.json](VERSIONS.json): `windows` `0.3.20`, `android` `0.3.20`, `server` `0.3.18`, `browser` `0.3.19`; релиз `v0.3.20`, публикация локально через `scripts/Publish-LocalRelease.ps1 -Components windows,android`).
+- Релиз `0.3.20`:
+  - **Android: `LOCAL_DIRECT` (Ozon и др.) и DNS** ([VpnPlatform.kt](native/android/kotlin/VpnPlatform.kt), [android_policy.rs](apps/client/controller/src/android_policy.rs), [windows_tun.rs](apps/client/controller/src/windows_tun.rs)): добавлен системный `LocalDNSTransport` через `DnsResolver.rawQuery` по физической сети (раньше возвращал `null`, и прямой резолв в `local-direct` не работал); DNS-правила для `LOCAL_DIRECT` доменов/пакетов идут в `system` без FakeIP, fakeip только для прокси-маршрутов, `reverse_mapping`; глобальный `udp reject` (block_quic) перенесён после `LOCAL_DIRECT` правил (для прокси-правил — `udp:443 reject`); блок DoT/браузерных DoH на `vpn`-входе.
+  - **UI списка приложений** ([App.svelte](apps/client/src/App.svelte)): строки `.app-pick` больше не наезжают друг на друга (nowrap, ellipsis, фикс. высота).
 - Релиз `0.3.19`:
   - **Исключение самоотключения расширения браузера при перезапуске и перезагрузке ПК** ([Package-Release.ps1](scripts/Package-Release.ps1), [release_verify.rs](apps/client/controller/src/release_verify.rs), [background.ts](apps/browser-extension/background.ts), [popup.html](apps/browser-extension/popup.html), [popup.css](apps/browser-extension/popup.css), [popup.ts](apps/browser-extension/popup.ts)):
     - В `Package-Release.ps1` `homeproxy-browser.zip` теперь собирается без `update_url` (`homeproxy-browser.crx` генерируется во временной копии).

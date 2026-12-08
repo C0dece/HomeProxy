@@ -3679,10 +3679,15 @@
   .modal-section { gap: 8px; }
   .modal-label { font-size: .74rem; font-weight: 500; color: #A1A1AA; }
   .bordered-top { padding-top: 12px; border-top: 1px solid rgba(255, 255, 255, 0.08); }
-  .app-scroll { display: flex; flex-direction: column; max-height: 165px; overflow-y: auto; gap: 2px; }
+  .app-scroll { display: flex; flex-direction: column; max-height: 210px; overflow-y: auto; gap: 2px; }
   .app-scroll.bordered { border: 1px solid rgba(255, 255, 255, 0.08); border-radius: 12px; background: #09090B; }
   .app-pick {
     width: 100%;
+    flex-shrink: 0;
+    flex-wrap: nowrap;
+    align-items: center;
+    gap: 10px;
+    min-height: 48px;
     padding: 8px 10px;
     border-radius: 0;
     border: 0;
@@ -3692,8 +3697,11 @@
   }
   .app-pick:last-child { border-bottom: 0; }
   .app-pick:hover:not(:disabled) { background: rgba(255, 255, 255, 0.05); border-color: rgba(255, 255, 255, 0.06); }
-  .app-pick-left { min-width: 0; flex: 1; }
-  .app-path { font-size: .68rem; max-width: 240px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .app-pick-left { min-width: 0; flex: 1; flex-wrap: nowrap; align-items: center; gap: 10px; overflow: hidden; }
+  .app-pick-left img { flex: none; width: 24px; height: 24px; border-radius: 6px; object-fit: contain; }
+  .app-pick-left .card-head { min-width: 0; flex: 1; }
+  .app-pick-left strong { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .app-path { display: block; font-size: .68rem; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .pick-cta { font-size: .7rem; color: #E4E4E7; flex: none; }
 
   .toast-float {

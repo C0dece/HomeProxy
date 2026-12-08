@@ -3,15 +3,21 @@ package app.homeproxy.agent
 import android.content.Context
 import android.content.pm.PackageManager
 import android.net.ConnectivityManager
+import android.net.DnsResolver
 import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.NetworkRequest
 import android.net.VpnService
+import android.os.CancellationSignal
 import android.os.ParcelFileDescriptor
+import android.system.ErrnoException
 import android.system.OsConstants
 import io.nekohasekai.libbox.ConnectionOwner
+import io.nekohasekai.libbox.ExchangeContext
+import io.nekohasekai.libbox.Func
 import io.nekohasekai.libbox.InterfaceUpdateListener
 import io.nekohasekai.libbox.Libbox
+import io.nekohasekai.libbox.LocalDNSTransport
 import io.nekohasekai.libbox.NetworkInterface
 import io.nekohasekai.libbox.NetworkInterfaceIterator
 import io.nekohasekai.libbox.PlatformInterface
@@ -22,11 +28,71 @@ import java.lang.reflect.Method
 import java.lang.reflect.Proxy
 import java.net.InetSocketAddress
 import java.net.NetworkInterface as JavaInterface
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 
 internal class VpnPlatform(private val vpn: VpnService) : InvocationHandler {
     private val connectivity = vpn.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+    private val dnsExecutor = Executors.newCachedThreadPool()
     private var tunnel: ParcelFileDescriptor? = null
     private var callback: ConnectivityManager.NetworkCallback? = null
+    private val localDns = object : LocalDNSTransport {
+        override fun raw(): Boolean = true
+
+        override fun lookup(ctx: ExchangeContext, network: String, domain: String) {
+            ctx.errorCode(2)
+        }
+
+        override fun exchange(ctx: ExchangeContext, message: ByteArray) {
+            val net = activePhysicalNetwork()
+            if (net == null) {
+                ctx.errorCode(2)
+                return
+            }
+            val signal = CancellationSignal()
+            val latch = CountDownLatch(1)
+            ctx.onCancel(Func {
+                signal.cancel()
+                latch.countDown()
+            })
+            try {
+                DnsResolver.getInstance().rawQuery(
+                    net,
+                    message,
+                    DnsResolver.FLAG_EMPTY,
+                    dnsExecutor,
+                    signal,
+                    object : DnsResolver.Callback<ByteArray> {
+                        override fun onAnswer(answer: ByteArray, rcode: Int) {
+                            try {
+                                if (rcode == 0 && answer.isNotEmpty()) ctx.rawSuccess(answer)
+                                else ctx.errorCode(if (rcode != 0) rcode else 2)
+                            } finally {
+                                latch.countDown()
+                            }
+                        }
+
+                        override fun onError(error: DnsResolver.DnsException) {
+                            try {
+                                val cause = error.cause
+                                if (cause is ErrnoException) ctx.errnoCode(cause.errno)
+                                else ctx.errorCode(2)
+                            } finally {
+                                latch.countDown()
+                            }
+                        }
+                    }
+                )
+                if (!latch.await(10, TimeUnit.SECONDS)) {
+                    signal.cancel()
+                    ctx.errorCode(2)
+                }
+            } catch (_: Exception) {
+                ctx.errorCode(2)
+            }
+        }
+    }
     val platform: PlatformInterface = Proxy.newProxyInstance(
         PlatformInterface::class.java.classLoader, arrayOf(PlatformInterface::class.java), this
     ) as PlatformInterface
@@ -44,7 +110,8 @@ internal class VpnPlatform(private val vpn: VpnService) : InvocationHandler {
             "closeDefaultInterfaceMonitor" -> unmonitor()
             "getInterfaces" -> interfaces()
             "findConnectionOwner" -> connectionOwner(args)
-            "localDNSTransport", "readWIFIState", "clearDNSCache", "sendNotification",
+            "localDNSTransport" -> localDns
+            "readWIFIState", "clearDNSCache", "sendNotification",
             "cancelNotification", "startNeighborMonitor", "closeNeighborMonitor", "registerMyInterface" -> null
             "underNetworkExtension", "includeAllNetworks", "usePlatformShell", "usePlatformBridge" -> false
             "tailscaleHostname" -> "homeproxy-android"
@@ -91,11 +158,15 @@ internal class VpnPlatform(private val vpn: VpnService) : InvocationHandler {
         capabilities?.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN) == true
     }
 
+    private fun activePhysicalNetwork(): Network? {
+        val actual = physical()
+        return connectivity.activeNetwork?.takeIf { it in actual } ?: actual.firstOrNull()
+    }
+
     private fun monitor(listener: InterfaceUpdateListener): Any? {
         unmonitor()
         fun publish() {
-            val actual = physical()
-            val best = connectivity.activeNetwork?.takeIf { it in actual } ?: actual.firstOrNull()
+            val best = activePhysicalNetwork()
             val name = best?.let { connectivity.getLinkProperties(it)?.interfaceName }
             if (best != null && name != null) {
                 val index = JavaInterface.getByName(name)?.index ?: return

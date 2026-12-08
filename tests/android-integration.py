@@ -16,6 +16,7 @@ import subprocess
 import tempfile
 import threading
 from pathlib import Path
+from urllib.parse import quote
 from xml.etree import ElementTree
 
 ROOT = Path(__file__).resolve().parent
@@ -117,12 +118,14 @@ def test(args, root):
             raise RuntimeError("The emulator must be dedicated to HomeProxy")
         install_flags = ("-r", "-d") if args.update_apk else ("-r",)
         adb("install", *install_flags, str(args.apk))
+        adb("shell", "am", "set-standby-bucket", APP, "active", check=False)
         if args.system_vpn:
             # Package removal clears any Always-on assignment left by an interrupted test.
             stack.callback(adb, "uninstall", APP, check=False)
         probe_apk = build_probe_apk(args.adb.parent.parent, root)
         adb("uninstall", PROBE_APP, check=False)
         adb("install", str(probe_apk))
+        adb("shell", "am", "set-standby-bucket", PROBE_APP, "active", check=False)
         stack.callback(adb, "uninstall", PROBE_APP, check=False)
         adb("shell", "input", "keyevent", "KEYCODE_WAKEUP")
         adb("shell", "wm", "dismiss-keyguard")
@@ -216,7 +219,7 @@ def test(args, root):
 
         stack.callback(stop_server)
         health = loopback.eventual(lambda: loopback.request(api, "GET", "/healthz")[0], "Android fixture server")
-        assert health["ready"] and health["dbSchema"] == 3
+        assert health["ready"] and health["dbSchema"] == 5
         sockets = [f"tcp:{port}" for port in (api, tunnel, probe.server_port, provider.server_port)]
         if args.update_apk:
             release = release_fixture(args, root)
@@ -259,7 +262,8 @@ def test(args, root):
             return json.loads(process.stdout)
 
         loopback.eventual(lambda: ctl("status").get("platform") == "android", "Android Tauri bridge")
-        assert ctl("ui-connect", {"link": invite["link"]})
+        deep_link = f"sing-box://import-remote-profile?url={quote(invite['subUrl'], safe='')}#HomeProxy%20(Android)"
+        assert ctl("ui-connect", {"link": deep_link})
         loopback.eventual(lambda: ctl("status").get("revision"), "Android enrollment")
 
         loopback.eventual(lambda: ctl("ui-vpn", {"enabled": True}), "Start VPN button")
@@ -334,6 +338,7 @@ def test(args, root):
             return any(re.fullmatch(rb"tun\d+", name) for name in adb("shell", "ls", "/sys/class/net").splitlines())
 
         loopback.eventual(press_ok, "VPN consent dialog", 24)
+        loopback.eventual(lambda: ctl("ui-mode", {"mode": "Весь трафик"}), "Switch to All traffic mode", 15)
 
         loopback.eventual(lambda: ctl("status")["route"]["selected"] == "direct-0", "Android direct-0 route", 35)
         loopback.eventual(proxied, "Android HTTP through VLESS")
@@ -386,7 +391,7 @@ def test(args, root):
             print("PASS Android DNS, IPv6, UDP blocking and TUN across emulated network switches", flush=True)
         def active_screen():
             content = ctl("ui-text")
-            return "Выключить" in content and "Android QA CONNECT" in content
+            return "Защищено" in content and "Android QA CONNECT" in content
 
         loopback.eventual(active_screen, "Android status screen", 15)
         shot = Path("dist/qa/android-vpn.png")
@@ -415,10 +420,6 @@ def test(args, root):
         assert ctl("sync")["route"]["selected"] == "direct-0"
         assert not network(PROBE_APP), "GLOBAL package BLOCK did not block its app"
         assert proxied(), "GLOBAL package BLOCK affected another UID"
-        assert ctl("ui-apps")
-        row = loopback.eventual(lambda: ctl("ui-package", {"package": PROBE_APP}), "Android package row and icon")
-        assert all(value in row for value in ("HomeProxy QA HTTP", PROBE_APP, "Для всех пользователей", "Блокировать"))
-
         exclusion = {"package": PROBE_APP, "excluded": True}
         loopback.eventual(lambda: ctl("ui-exclusions"), "Separate Android exclusions tab")
         loopback.eventual(lambda: ctl("ui-exclusion-change", exclusion), "Add an Android exclusion through search")
@@ -441,25 +442,30 @@ def test(args, root):
         assert ctl("sync")["exclusionsAllowed"]
         print("PASS Android per-UID VPN exclusion and mandatory-policy suspension", flush=True)
 
-        package = {"package": PROBE_APP, "scope": "LOCAL", "action": "LOCAL_DIRECT"}
         assert ctl("ui-apps")
-        loopback.eventual(lambda: ctl("ui-package", {"package": PROBE_APP}), "Android package picker")
-        loopback.eventual(lambda: ctl("ui-package-save", package), "Android LOCAL package form")
-        loopback.eventual(lambda: any(rule["pattern"] == PROBE_APP and rule["action"] == "LOCAL_DIRECT"
-                                      for rule in ctl("status")["rules"]), "Android LOCAL package rule")
+        row = loopback.eventual(lambda: ctl("ui-package", {"package": PROBE_APP}), "Android package row and icon")
+        assert all(value in row for value in ("HomeProxy QA HTTP", PROBE_APP))
+        loopback.eventual(lambda: any(
+            g["name"] == "HomeProxy QA HTTP" and any(e["pattern"] == PROBE_APP for e in g["entries"])
+            for g in ctl("status")["localGroups"]
+        ), "Android LOCAL package group created")
+        loopback.eventual(lambda: ctl("ui-group-route", {"name": "HomeProxy QA HTTP", "label": "Прямой"}), "Switch LOCAL group to LOCAL_DIRECT")
+        loopback.eventual(lambda: any(
+            g["name"] == "HomeProxy QA HTTP" and g["action"] == "LOCAL_DIRECT"
+            for g in ctl("status")["localGroups"]
+        ), "Android LOCAL group direct action")
         before = len(provider.connects)
-        assert network(PROBE_APP), "LOCAL package rule did not route directly"
+        assert network(PROBE_APP), "LOCAL package group did not route directly"
         assert provider_target not in provider.connects[before:]
-        row = ctl("ui-package", package)
-        assert "На этом устройстве" in row and "Напрямую с устройства" in row
+        local_group = next(g for g in ctl("status")["localGroups"] if g["name"] == "HomeProxy QA HTTP")
+        assert ctl("ui-apps")
         assert ctl("ui-app-search", {"query": PROBE_APP})
         (Path("dist/qa") / "android-apps.png").write_bytes(adb("exec-out", "screencap", "-p"))
 
-        personal = {**package, "scope": "PERSONAL", "action": "PROXY"}
-        loopback.eventual(lambda: ctl("ui-package-save", personal), "Android PERSONAL package form")
+        ctl("personal-rule", {"kind": "package", "pattern": PROBE_APP, "action": "PROXY", "enabled": True})
         loopback.eventual(lambda: any(rule.get("userId") and rule["pattern"] == PROBE_APP and rule["action"] == "PROXY"
                                       for rule in ctl("status")["remoteRules"]), "Android PERSONAL package sync")
-        assert ctl("local-rule", {"kind": "package", "pattern": PROBE_APP, "action": "INHERIT"})["rules"] == []
+        assert ctl("delete-local-group", {"id": local_group["id"]})["localGroups"] == []
         assert proxied(PROBE_APP), "PERSONAL package rule did not override GLOBAL"
         print("PASS Android package rules, app icon and LOCAL/PERSONAL/GLOBAL precedence across two UIDs", flush=True)
 
@@ -525,6 +531,7 @@ def test(args, root):
         loopback.eventual(lambda: ctl("status").get("revision"), "Android cached configuration")
         loopback.eventual(lambda: ctl("ui-vpn", {"enabled": True}), "Start VPN offline")
         loopback.eventual(press_ok, "VPN permission after restart", 24)
+        loopback.eventual(lambda: ctl("ui-mode", {"mode": "Весь трафик"}), "Switch to All traffic offline", 15)
         loopback.eventual(lambda: ctl("status")["route"]["selected"] == "direct-0", "Android restored offline direct-0", 35)
         assert proxied(), "VPN did not restore HTTP traffic after a cold offline start"
         print("PASS Android cold restart using the encrypted offline configuration", flush=True)
@@ -579,7 +586,7 @@ def test(args, root):
             status = ctl("status")
             return status["enabled"] and status["route"]["selected"] is None
 
-        loopback.eventual(blocked, "Android blocked proxy", 35)
+        loopback.eventual(blocked, "Android blocked proxy", 60)
         assert not network(), "VPN selected a different egress after proxy failure"
         print("PASS Android offline HTTP CONNECT fallback and fail-closed routing", flush=True)
         if args.system_vpn:

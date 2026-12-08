@@ -3,6 +3,7 @@ package app.homeproxy.agent
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ApplicationInfo
+import android.net.InetAddresses
 import android.os.SystemClock
 import android.util.Base64
 import okhttp3.Credentials
@@ -14,14 +15,18 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
 import java.io.IOException
-import java.net.InetAddress
+import java.net.Inet6Address
 import java.net.InetSocketAddress
 import java.net.Proxy
 import java.net.ServerSocket
 import java.net.URI
 import java.security.SecureRandom
+import java.security.cert.X509Certificate
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import javax.net.ssl.SSLContext
+import javax.net.ssl.SSLException
+import javax.net.ssl.X509TrustManager
 
 internal class MobileFailure(message: String) : Exception(message)
 
@@ -30,14 +35,32 @@ private data class Reply(val code: Int, val body: String, val etag: String?)
 internal object NativePlan {
     init { System.loadLibrary("homeproxy_desktop_lib") }
     @JvmStatic external fun render(payload: String): String
+    @JvmStatic external fun parseLink(link: String, allowLoopbackHttp: Boolean): String
 }
+
+internal fun JSONObject.str(key: String, fallback: String = ""): String =
+    if (isNull(key)) fallback else optString(key, fallback)
 
 internal object MobileRuntime {
     val worker = Executors.newSingleThreadScheduledExecutor()
     private val http = OkHttpClient.Builder().proxy(Proxy.NO_PROXY)
-        .callTimeout(5, TimeUnit.SECONDS).followRedirects(false).followSslRedirects(false).build()
+        .connectTimeout(8, TimeUnit.SECONDS)
+        .readTimeout(12, TimeUnit.SECONDS)
+        .callTimeout(15, TimeUnit.SECONDS)
+        .followRedirects(false).followSslRedirects(false).build()
+    private val httpLocalTls: OkHttpClient by lazy {
+        val trustAll = object : X509TrustManager {
+            override fun checkClientTrusted(chain: Array<X509Certificate>, authType: String) {}
+            override fun checkServerTrusted(chain: Array<X509Certificate>, authType: String) {}
+            override fun getAcceptedIssuers(): Array<X509Certificate> = emptyArray()
+        }
+        val ssl = SSLContext.getInstance("TLS").apply { init(null, arrayOf(trustAll), SecureRandom()) }
+        http.newBuilder()
+            .sslSocketFactory(ssl.socketFactory, trustAll)
+            .hostnameVerifier { _, _ -> true }
+            .build()
+    }
     private val jsonType = "application/json; charset=utf-8".toMediaType()
-    private val tokenFormat = Regex("[A-Za-z0-9_-]{43}")
     private val packageName = Regex("[A-Za-z][A-Za-z0-9_]*(\\.[A-Za-z][A-Za-z0-9_]*)+")
     private val profiles = setOf("AUTO", "HOME_SERVER", "DIRECT_HTTP", "DIRECT_INTERNET", "CUSTOM")
     private val actions = setOf("PROXY", "LOCAL_DIRECT", "SERVER_DIRECT", "BLOCK", "AUTO", "INHERIT")
@@ -59,8 +82,12 @@ internal object MobileRuntime {
     private fun exclusions(current: JSONObject): JSONArray = current.optJSONArray("excludedApps") ?: JSONArray()
 
     private fun exclusionsAllowed(current: JSONObject): Boolean {
-        val rules = current.optJSONObject("remote")?.optJSONArray("rules") ?: return false
-        return (0 until rules.length()).none { rules.getJSONObject(it).optBoolean("locked") }
+        if (current.str("configMode", "subscription") == "custom") return true
+        val remote = current.optJSONObject("remote") ?: return false
+        val rules = remote.optJSONArray("rules") ?: JSONArray()
+        if ((0 until rules.length()).any { rules.getJSONObject(it).optBoolean("locked") }) return false
+        val groups = remote.optJSONArray("groups") ?: JSONArray()
+        return (0 until groups.length()).none { groups.getJSONObject(it).optBoolean("locked") }
     }
 
     internal fun defaultCoreSettings(): JSONObject = JSONObject()
@@ -111,14 +138,14 @@ internal object MobileRuntime {
         if (connectTimeout !in 2..30) throw MobileFailure("Таймаут подключения должен быть от 2 до 30 с")
         val dnsStrategy = normalized.optString("dnsStrategy", "ipv4_only").trim().lowercase()
         if (dnsStrategy !in setOf("ipv4_only", "prefer_ipv4", "prefer_ipv6", "auto")) throw MobileFailure("Недопустимая стратегия DNS")
-        val bootstrap = normalized.optString("bootstrapDns", "8.8.8.8").trim()
-        val ipOk = try { InetAddress.getByName(bootstrap).hostAddress == bootstrap || bootstrap.contains(':') } catch (_: Exception) { false }
+        val bootstrap = normalized.str("bootstrapDns", "8.8.8.8").trim()
+        val ipOk = InetAddresses.isNumericAddress(bootstrap)
         if (bootstrap.isEmpty() || !ipOk) throw MobileFailure("Bootstrap DNS должен быть корректным IP-адресом")
-        val dnsPreset = normalized.optString("proxyDnsPreset", "cloudflare").trim().lowercase()
+        val dnsPreset = normalized.str("proxyDnsPreset", "cloudflare").trim().lowercase()
         if (dnsPreset !in setOf("cloudflare", "quad9", "google")) throw MobileFailure("Пресет DNS должен быть cloudflare, quad9 или google")
         val cacheCap = normalized.optInt("dnsCacheCapacity", 4096)
         if (cacheCap !in 512..16384) throw MobileFailure("Размер DNS-кэша должен быть от 512 до 16384")
-        val logLevel = normalized.optString("logLevel", "info").trim().lowercase()
+        val logLevel = normalized.str("logLevel", "info").trim().lowercase()
         if (logLevel !in setOf("error", "warn", "info", "debug")) throw MobileFailure("Уровень логов должен быть error, warn, info или debug")
         val probeInterval = normalized.optInt("probeIntervalSec", 20)
         if (probeInterval !in 5..120) throw MobileFailure("Интервал проверки узлов должен быть от 5 до 120 с")
@@ -128,7 +155,7 @@ internal object MobileRuntime {
         if (threshold !in 1..10) throw MobileFailure("Порог отказов должен быть от 1 до 10")
         val syncSec = normalized.optInt("syncIntervalSec", 10)
         if (syncSec !in 5..300) throw MobileFailure("Интервал синхронизации должен быть от 5 до 300 с")
-        val probeUrl = normalized.optString("probeUrl", "").trim()
+        val probeUrl = normalized.str("probeUrl", "").trim()
         if (probeUrl.isNotEmpty()) {
             val uri = try { URI(probeUrl) } catch (_: Exception) { null }
             if (uri == null || uri.host == null || (uri.scheme != "https" && !(debug(context) && uri.scheme == "http" && uri.host == "127.0.0.1"))) {
@@ -176,7 +203,7 @@ internal object MobileRuntime {
         Base64.encodeToString(it, Base64.URL_SAFE or Base64.NO_PADDING or Base64.NO_WRAP)
     }
 
-    fun port(): Int = ServerSocket(0, 1, InetAddress.getByName("127.0.0.1")).use { it.localPort }
+    fun port(): Int = ServerSocket(0, 1, java.net.InetAddress.getByName("127.0.0.1")).use { it.localPort }
 
     fun hasRemote(context: Context): Boolean = try {
         isReady(state(context))
@@ -276,7 +303,7 @@ internal object MobileRuntime {
             "sync" -> sync(context)
             "probe" -> engine?.probe()
             "vpn-exclusion" -> {
-                requireLinked(context)
+                requireReady(context)
                 val name = args.getString("package").trim()
                 val excluded = args.getBoolean("excluded")
                 if (!packageName.matches(name) || name.length > 255) throw MobileFailure("Недопустимое имя пакета")
@@ -309,10 +336,10 @@ internal object MobileRuntime {
                 val host = args.optString("host", "").trim()
                 val port = args.optInt("port", 0)
                 if (host.isEmpty() || port !in 1..65535) throw MobileFailure("Укажите адрес и порт прокси")
-                val username = args.optString("username", "").trim()
+                val username = args.str("username", "").trim()
                 val keepPassword = args.optBoolean("keepPassword", false)
-                val prevPass = current.optJSONObject("customProxy")?.optString("password", "") ?: ""
-                val inputPass = args.optString("password", "")
+                val prevPass = current.optJSONObject("customProxy")?.str("password", "") ?: ""
+                val inputPass = args.str("password", "")
                 val password = if (inputPass.isNotEmpty() || !keepPassword) inputPass else prevPass
                 if (proto == "VLESS" && username.isEmpty()) throw MobileFailure("Для VLESS укажите UUID в поле логина")
                 if (proto != "VLESS" && password.isNotEmpty() && username.isEmpty()) throw MobileFailure("Укажите логин для пароля прокси")
@@ -323,7 +350,7 @@ internal object MobileRuntime {
                     .put("username", username)
                     .put("password", password)
                     .put("tls", args.optBoolean("tls", proto == "VLESS"))
-                    .put("serverName", args.optString("serverName", "").trim())
+                    .put("serverName", args.str("serverName", "").trim())
                 val next = JSONObject(current.toString()).put("customProxy", cp).put("configMode", "custom")
                 apply(context, next)
             }
@@ -341,7 +368,7 @@ internal object MobileRuntime {
                 val name = args.optString("name", "").trim()
                 val action = args.optString("action", "PROXY")
                 if (name.isEmpty() || name.length > 100 || action !in actions) throw MobileFailure("Проверьте название и маршрут ресурса")
-                val groupId = args.optString("id", "").trim().ifEmpty { randomToken() }
+                val groupId = args.str("id", "").trim().ifEmpty { randomToken() }
                 val group = JSONObject(args.toString()).put("id", groupId).put("name", name).put("locked", false)
                 val old = current.optJSONArray("localGroups") ?: JSONArray()
                 val next = JSONArray()
@@ -388,7 +415,8 @@ internal object MobileRuntime {
                 val pattern = args.getString("pattern").trim()
                 val destination = when (kind) {
                     "package" -> pattern.takeIf { it.length <= 255 && packageName.matches(it) }
-                    "domain", "suffix" -> pattern.lowercase().trimEnd('.').takeIf { it.length <= 253 }
+                    "domain", "suffix" -> pattern.lowercase().trimEnd('.').takeIf { it.isNotEmpty() && it.length <= 253 }
+                    "ip_cidr" -> pattern.takeIf { it.isNotEmpty() && it.length <= 64 }
                     else -> null
                 } ?: throw MobileFailure("Недопустимое значение правила")
                 val action = args.getString("action")
@@ -486,19 +514,34 @@ internal object MobileRuntime {
 
     private fun connect(context: Context, link: String, current: JSONObject) {
         if (current.has("key")) throw MobileFailure("Устройство уже подключено")
-        val url = try { URI(link.trim()) } catch (_: Exception) { throw MobileFailure("Неверная ссылка") }
-        val httpAllowed = debug(context) && url.scheme == "http" && url.host == "127.0.0.1"
-        if (!(url.scheme == "https" || httpAllowed) || url.path != "/connect" || url.host == null ||
-            url.userInfo != null || url.query != null || !tokenFormat.matches(url.fragment ?: ""))
-            throw MobileFailure("Укажите персональную HTTPS-ссылку")
+        val parsed = JSONObject(NativePlan.parseLink(link, debug(context)))
+        if (parsed.has("error")) throw MobileFailure(parsed.getString("error"))
         val pending = JSONObject(current.toString())
-            .put("origin", URI(url.scheme, null, url.host, url.port, null, null, null).toString())
+            .put("origin", parsed.getString("origin"))
             .put("key", randomToken())
         val result = try {
-            request(pending, "/connect", "POST",
-                JSONObject().put("token", url.fragment).put("deviceKey", pending.getString("key")).put("transport", "agent"))
-        } catch (_: IOException) { throw MobileFailure("Сервер подключения недоступен") }
-        if (result.code != 201) throw MobileFailure("Ссылка просрочена или использована")
+            request(
+                pending,
+                "/connect",
+                "POST",
+                JSONObject()
+                    .put("token", parsed.getString("token"))
+                    .put("deviceKey", pending.getString("key"))
+                    .put("transport", "agent")
+            )
+        } catch (_: IOException) {
+            null
+        }
+        if (result == null || result.code >= 500) {
+            val confirmed = try {
+                request(pending, "/config?platform=android", "GET").code == 200
+            } catch (_: IOException) {
+                false
+            }
+            if (!confirmed) throw MobileFailure("Сервер подключения недоступен")
+        } else if (result.code != 201) {
+            throw MobileFailure("Ссылка недействительна, просрочена или использована")
+        }
         persist(context, pending.put("configMode", "subscription"))
         sync(context)
     }
@@ -507,7 +550,7 @@ internal object MobileRuntime {
         val current = state(context)
         if (!current.has("key")) return
         val remote = current.optJSONObject("remote")
-        val tag = current.optString("etag").takeIf { it.isNotEmpty() }
+        val tag = current.str("etag").takeIf { it.isNotEmpty() }
         try {
             val (code, body, nextTag) = request(current, "/config?platform=android", "GET", etag = tag,
                 version = AndroidUpdates.installedVersion(context))
@@ -545,14 +588,24 @@ internal object MobileRuntime {
         nextSync = SystemClock.elapsedRealtime() + syncInterval
     }
 
-    private fun request(account: JSONObject, path: String, method: String, body: JSONObject? = null,
-                        etag: String? = null, version: String? = null): Reply {
-        val builder = Request.Builder().url(account.getString("origin") + "/api/v1" + path)
-        if (path != "/connect") builder.header("Authorization", "Bearer " + account.getString("key"))
-        if (etag != null) builder.header("If-None-Match", etag)
-        if (!version.isNullOrEmpty()) builder.header("X-HomeProxy-Version", version)
-        builder.method(method, body?.toString()?.toRequestBody(jsonType))
-        http.newCall(builder.build()).execute().use { response ->
+    private fun isLocalOrPrivateHost(origin: String): Boolean {
+        val uri = try { URI(origin) } catch (_: Exception) { return false }
+        val raw = uri.host ?: return false
+        val host = raw.trimStart('[').trimEnd(']').lowercase()
+        if (host == "localhost" || host.endsWith(".local")) return true
+        if (!InetAddresses.isNumericAddress(host)) return false
+        val ip = try { InetAddresses.parseNumericAddress(host) } catch (_: Exception) { return false }
+        if (ip.isLoopbackAddress || ip.isSiteLocalAddress || ip.isLinkLocalAddress) return true
+        if (ip is Inet6Address) {
+            val b = ip.address
+            val firstWord = ((b[0].toInt() and 0xff) shl 8) or (b[1].toInt() and 0xff)
+            return (firstWord and 0xfe00) == 0xfc00 || (firstWord and 0xffc0) == 0xfe80
+        }
+        return false
+    }
+
+    private fun executeCall(client: OkHttpClient, req: Request): Reply {
+        client.newCall(req).execute().use { response ->
             val output = ByteArrayOutputStream()
             response.body?.byteStream()?.use { stream ->
                 val buffer = ByteArray(8192)
@@ -564,6 +617,26 @@ internal object MobileRuntime {
                 }
             }
             return Reply(response.code, output.toString("UTF-8"), response.header("ETag"))
+        }
+    }
+
+    private fun request(account: JSONObject, path: String, method: String, body: JSONObject? = null,
+                        etag: String? = null, version: String? = null): Reply {
+        val origin = account.getString("origin")
+        val builder = Request.Builder().url(origin + "/api/v1" + path)
+        if (path != "/connect") builder.header("Authorization", "Bearer " + account.getString("key"))
+        if (etag != null) builder.header("If-None-Match", etag)
+        if (!version.isNullOrEmpty()) builder.header("X-HomeProxy-Version", version)
+        builder.method(method, body?.toString()?.toRequestBody(jsonType))
+        val req = builder.build()
+        return try {
+            executeCall(http, req)
+        } catch (sslErr: SSLException) {
+            if (origin.startsWith("https://", ignoreCase = true) && isLocalOrPrivateHost(origin)) {
+                executeCall(httpLocalTls, req)
+            } else {
+                throw sslErr
+            }
         }
     }
 

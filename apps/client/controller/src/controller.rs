@@ -864,7 +864,7 @@ impl Controller {
     }
 
     fn parse_link(&self, value: &str) -> Result<(Url, String), String> {
-        parse_connect_link(value, self.options.allow_loopback_http, false)
+        parse_connect_link(value, self.options.allow_loopback_http)
     }
 
     fn endpoint(e: &Enrollment, endpoint: &str) -> Result<Url, String> {
@@ -1780,7 +1780,11 @@ fn valid_connect_token(token: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
-fn parse_connect_link(
+pub fn parse_connect_link(value: &str, allow_loopback_http: bool) -> Result<(Url, String), String> {
+    parse_connect_link_inner(value, allow_loopback_http, false)
+}
+
+fn parse_connect_link_inner(
     value: &str,
     allow_loopback_http: bool,
     nested: bool,
@@ -1796,7 +1800,7 @@ fn parse_connect_link(
                     .find(|(k, _)| k == "url")
                     .map(|(_, v)| v.into_owned())
                     .ok_or("В ссылке sing-box отсутствует параметр url")?;
-                return parse_connect_link(&inner, allow_loopback_http, true);
+                return parse_connect_link_inner(&inner, allow_loopback_http, true);
             }
         }
     }
@@ -1836,27 +1840,46 @@ mod link_tests {
     #[test]
     fn parses_native_singbox_sub_and_deep_links() {
         let native = format!("https://hp.example.com/connect#{SAMPLE_TOKEN}");
-        let (u1, t1) = parse_connect_link(&native, false, false).unwrap();
+        let (u1, t1) = parse_connect_link(&native, false).unwrap();
         assert_eq!(u1.as_str(), "https://hp.example.com/");
         assert_eq!(t1, SAMPLE_TOKEN);
 
         let sub =
             format!("https://hp.example.com/api/sub/singbox?final=proxy&token={SAMPLE_TOKEN}");
-        let (u2, t2) = parse_connect_link(&sub, false, false).unwrap();
+        let (u2, t2) = parse_connect_link(&sub, false).unwrap();
         assert_eq!(u2.as_str(), "https://hp.example.com/");
         assert_eq!(t2, SAMPLE_TOKEN);
 
         let encoded = format!(
             "sing-box://import-remote-profile?url=https%3A%2F%2Fhp.example.com%2Fapi%2Fsub%2Fsingbox%3Ftoken%3D{SAMPLE_TOKEN}#HomeProxy"
         );
-        let (u3, t3) = parse_connect_link(&encoded, false, false).unwrap();
+        let (u3, t3) = parse_connect_link(&encoded, false).unwrap();
         assert_eq!(u3.as_str(), "https://hp.example.com/");
         assert_eq!(t3, SAMPLE_TOKEN);
 
-        assert!(parse_connect_link("https://hp.example.com/other#abc", false, false).is_err());
+        let with_space_and_cyrillic = format!(
+            "sing-box://import-remote-profile?url=https%3A%2F%2Fhp.example.com%2Fapi%2Fsub%2Fsingbox%3Ftoken%3D{SAMPLE_TOKEN}#HomeProxy (Телефон)"
+        );
+        let (u4, t4) = parse_connect_link(&with_space_and_cyrillic, false).unwrap();
+        assert_eq!(u4.as_str(), "https://hp.example.com/");
+        assert_eq!(t4, SAMPLE_TOKEN);
+
+        let lan_ip = format!("https://192.168.1.10:8443/api/sub/singbox?token={SAMPLE_TOKEN}");
+        let (u5, t5) = parse_connect_link(&lan_ip, false).unwrap();
+        assert_eq!(u5.as_str(), "https://192.168.1.10:8443/");
+        assert_eq!(t5, SAMPLE_TOKEN);
+
+        let loopback_deep = format!(
+            "sing-box://import-remote-profile?url=http%3A%2F%2F127.0.0.1%3A8080%2Fapi%2Fsub%2Fsingbox%3Ftoken%3D{SAMPLE_TOKEN}#QA"
+        );
+        assert!(parse_connect_link(&loopback_deep, false).is_err());
+        let (u6, t6) = parse_connect_link(&loopback_deep, true).unwrap();
+        assert_eq!(u6.as_str(), "http://127.0.0.1:8080/");
+        assert_eq!(t6, SAMPLE_TOKEN);
+
+        assert!(parse_connect_link("https://hp.example.com/other#abc", false).is_err());
         assert!(parse_connect_link(
             "sing-box://import-remote-profile?url=sing-box%3A%2F%2Fimport-remote-profile",
-            false,
             false
         )
         .is_err());

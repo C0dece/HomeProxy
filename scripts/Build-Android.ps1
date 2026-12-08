@@ -125,6 +125,49 @@ dependencies {
     Get-ChildItem -LiteralPath 'native/android/kotlin' -Filter '*.kt' | Copy-Item -Destination $kotlin -Force
     $resources = (New-Item -ItemType Directory -Force -Path (Join-Path $main 'res/xml')).FullName
     Copy-Item -LiteralPath 'native/android/network_security_config.xml' -Destination $resources -Force
+    $resRoot = Join-Path $main 'res'
+    Get-ChildItem -LiteralPath 'native/android/res' -Directory | ForEach-Object {
+        $dstDir = (New-Item -ItemType Directory -Force -Path (Join-Path $resRoot $_.Name)).FullName
+        Get-ChildItem -LiteralPath $_.FullName -File | Copy-Item -Destination $dstDir -Force
+    }
+    Remove-Item -LiteralPath (Join-Path $resRoot 'drawable-v24/ic_launcher_foreground.xml') -ErrorAction SilentlyContinue
+    Get-ChildItem -Path $resRoot -Recurse -Filter 'ic_launcher_foreground.png' -File -ErrorAction SilentlyContinue |
+        Remove-Item -Force
+    Add-Type -AssemblyName System.Drawing
+    $iconSrcPath = (Resolve-Path 'apps/client/src-tauri/icons/icon.png').Path
+    $srcImg = [System.Drawing.Image]::FromFile($iconSrcPath)
+    try {
+        $densities = @{
+            'mipmap-mdpi' = 48
+            'mipmap-hdpi' = 72
+            'mipmap-xhdpi' = 96
+            'mipmap-xxhdpi' = 144
+            'mipmap-xxxhdpi' = 192
+        }
+        foreach ($entry in $densities.GetEnumerator()) {
+            $dir = (New-Item -ItemType Directory -Force -Path (Join-Path $resRoot $entry.Key)).FullName
+            $px = $entry.Value
+            $bmp = New-Object System.Drawing.Bitmap($px, $px, [System.Drawing.Imaging.PixelFormat]::Format32bppArgb)
+            $gfx = [System.Drawing.Graphics]::FromImage($bmp)
+            try {
+                $gfx.CompositingQuality = [System.Drawing.Drawing2D.CompositingQuality]::HighQuality
+                $gfx.InterpolationMode = [System.Drawing.Drawing2D.InterpolationMode]::HighQualityBicubic
+                $gfx.SmoothingMode = [System.Drawing.Drawing2D.SmoothingMode]::HighQuality
+                $gfx.PixelOffsetMode = [System.Drawing.Drawing2D.PixelOffsetMode]::HighQuality
+                $gfx.Clear([System.Drawing.Color]::Transparent)
+                $gfx.DrawImage($srcImg, 0, 0, $px, $px)
+                $launcherPath = Join-Path $dir 'ic_launcher.png'
+                $roundPath = Join-Path $dir 'ic_launcher_round.png'
+                $bmp.Save($launcherPath, [System.Drawing.Imaging.ImageFormat]::Png)
+                Copy-Item -LiteralPath $launcherPath -Destination $roundPath -Force
+            } finally {
+                $gfx.Dispose()
+                $bmp.Dispose()
+            }
+        }
+    } finally {
+        $srcImg.Dispose()
+    }
     $assets = (New-Item -ItemType Directory -Path (Join-Path $main 'assets') -Force).FullName
     $updateSource = @{ arch = $Target }
     if ($releaseKeyPem) {
@@ -165,6 +208,7 @@ dependencies {
     $app = $manifest.manifest.application
     [void]$app.SetAttribute('networkSecurityConfig', $ns, '@xml/network_security_config')
     [void]$app.SetAttribute('allowBackup', $ns, 'false')
+    [void]$app.SetAttribute('roundIcon', $ns, '@mipmap/ic_launcher_round')
     $service = $app.service | Where-Object { $_ -and $_.GetAttribute('name', $ns) -eq '.HomeProxyVpnService' }
     if (!$service) {
         $service = $manifest.CreateElement('service')
@@ -198,12 +242,12 @@ dependencies {
         [void]$receiver.SetAttribute('exported', $ns, 'false')
         [void]$app.AppendChild($receiver)
     }
-    if (!($app.service | Where-Object { $_ -and $_.GetAttribute('name', $ns) -eq '.HomeProxyTileService' })) {
+    $tile = $app.service | Where-Object { $_ -and $_.GetAttribute('name', $ns) -eq '.HomeProxyTileService' }
+    if (!$tile) {
         $tile = $manifest.CreateElement('service')
         [void]$tile.SetAttribute('name', $ns, '.HomeProxyTileService')
         [void]$tile.SetAttribute('exported', $ns, 'true')
         [void]$tile.SetAttribute('label', $ns, 'HomeProxy')
-        [void]$tile.SetAttribute('icon', $ns, '@mipmap/ic_launcher')
         [void]$tile.SetAttribute('permission', $ns, 'android.permission.BIND_QUICK_SETTINGS_TILE')
         $tileFilter = $manifest.CreateElement('intent-filter')
         $tileAction = $manifest.CreateElement('action')
@@ -212,6 +256,7 @@ dependencies {
         [void]$tile.AppendChild($tileFilter)
         [void]$app.AppendChild($tile)
     }
+    [void]$tile.SetAttribute('icon', $ns, '@drawable/ic_stat_homeproxy')
     if (!($app.receiver | Where-Object { $_ -and $_.GetAttribute('name', $ns) -eq '.BootReceiver' })) {
         $boot = $manifest.CreateElement('receiver')
         [void]$boot.SetAttribute('name', $ns, '.BootReceiver')

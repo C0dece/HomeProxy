@@ -88,3 +88,26 @@ pub extern "system" fn Java_app_homeproxy_agent_NativePlan_render(
         .map(|value| value.into_raw())
         .unwrap_or(std::ptr::null_mut())
 }
+
+#[no_mangle]
+pub extern "system" fn Java_app_homeproxy_agent_NativePlan_parseLink(
+    mut env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    link: JString<'_>,
+    allow_loopback_http: jboolean,
+) -> jstring {
+    let raw = env.get_string(&link).map(|s| String::from(s));
+    let result = match raw {
+        Ok(raw) => match homeproxy_agent::controller::parse_connect_link(&raw, allow_loopback_http != 0) {
+            Ok((url, token)) => json!({
+                "origin": url.as_str().trim_end_matches('/'),
+                "token": token,
+            }),
+            Err(error) => json!({"error": error}),
+        },
+        Err(_) => json!({"error": "Неверная персональная ссылка"}),
+    };
+    env.new_string(result.to_string())
+        .map(|value| value.into_raw())
+        .unwrap_or(std::ptr::null_mut())
+}

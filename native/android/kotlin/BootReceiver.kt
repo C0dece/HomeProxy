@@ -13,7 +13,7 @@ class BootReceiver : BroadcastReceiver() {
             try {
                 val saved = HomeStore(context).read()
                 if (saved.optBoolean("autoStart", false) &&
-                    saved.has("remote") &&
+                    MobileRuntime.isReady(saved) &&
                     VpnService.prepare(context) == null
                 ) {
                     context.startForegroundService(Intent(context, HomeProxyVpnService::class.java))

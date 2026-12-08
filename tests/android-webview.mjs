@@ -6,17 +6,22 @@ const pages = await (await fetch('http://127.0.0.1:' + port + '/json/list')).jso
 const app = pages.find(page => page.type === 'page' && page.webSocketDebuggerUrl)
 if (!app) throw new Error('HomeProxy WebView is not visible')
 
-function invoke({ command, data }) {
+async function invoke({ command, data }) {
+  const settle = (ms = 80) => new Promise(resolve => setTimeout(resolve, ms))
   if (command === 'ui-connect') {
     let field = document.querySelector('input[type=password]')
     if (!field) {
       const subBtn = [...document.querySelectorAll('button')].find(item => item.textContent.includes('По подписке'))
       subBtn?.click()
-      field = document.querySelector('input[type=password]')
+      for (let i = 0; i < 20 && !field; i++) {
+        await settle(50)
+        field = document.querySelector('input[type=password]')
+      }
     }
     if (!(field instanceof HTMLInputElement) || !field.form) throw new Error('Pairing screen is missing')
     field.value = data.link
     field.dispatchEvent(new Event('input', { bubbles: true }))
+    await settle(30)
     field.form.requestSubmit()
     return true
   }
@@ -25,16 +30,22 @@ function invoke({ command, data }) {
     const tab = [...document.querySelectorAll('nav button')].find(item => item.textContent.includes('Настройки'))
     if (!tab || tab.disabled) return false
     tab.click()
+    await settle()
+    const sub = [...document.querySelectorAll('[role="tab"]')].find(item => item.textContent.includes('Обновления'))
+    sub?.click()
+    await settle()
     return true
   }
   if (command === 'ui-vpn-policy') {
     const tab = [...document.querySelectorAll('nav button')].find(item => item.textContent.includes('Настройки'))
     tab?.click()
+    await settle()
     return document.body.innerText
   }
   if (command === 'ui-vpn-settings') {
     const tab = [...document.querySelectorAll('nav button')].find(item => item.textContent.includes('Настройки'))
     tab?.click()
+    await settle()
     const button = [...document.querySelectorAll('button')].find(item => item.textContent.includes('Настройки VPN'))
     if (!button || button.disabled) return false
     button.click()
@@ -44,16 +55,47 @@ function invoke({ command, data }) {
     const tab = [...document.querySelectorAll('nav button')].find(item => item.textContent.includes('Ресурсы'))
     if (!tab) return false
     tab.click()
+    await settle()
     const addBtn = [...document.querySelectorAll('button')].find(item => item.textContent.includes('Добавить ресурс'))
     addBtn?.click()
+    await settle()
     return true
   }
   if (command === 'ui-package') {
     const items = document.querySelectorAll('.app-pick')
     const item = [...items].find(button => button.querySelector('.app-path')?.textContent === data.package)
     if (!item?.querySelector('img')?.naturalWidth) return false
+    const text = item.innerText
     item.click()
-    return item.innerText
+    await settle(150)
+    return text
+  }
+  if (command === 'ui-group-route') {
+    const tab = [...document.querySelectorAll('nav button')].find(item => item.textContent.includes('Ресурсы'))
+    tab?.click()
+    await settle()
+    const trigger = [...document.querySelectorAll('.res-trigger')].find(el => el.innerText.includes(data.name))
+    if (!trigger) return false
+    if (!trigger.closest('div')?.parentElement?.querySelector('.res-body')) {
+      trigger.click()
+      await settle()
+    }
+    const body = trigger.closest('div')?.parentElement?.querySelector('.res-body')
+    const btn = [...(body?.querySelectorAll('button.route-choice') ?? [])].find(b => b.textContent.trim() === data.label)
+    if (!btn || btn.disabled) return false
+    btn.click()
+    await settle(100)
+    return true
+  }
+  if (command === 'ui-mode') {
+    const tab = [...document.querySelectorAll('nav button')].find(item => item.textContent.includes('Главная'))
+    tab?.click()
+    await settle()
+    const btn = [...document.querySelectorAll('.mode-box .hp-segmented button, .hero-mode button')].find(b => b.textContent.trim() === data.mode)
+    if (!btn || btn.disabled) return false
+    btn.click()
+    await settle(100)
+    return true
   }
   if (command === 'ui-app-search') {
     const field = document.querySelector('dialog input[type=search]')
@@ -65,9 +107,13 @@ function invoke({ command, data }) {
   if (command === 'ui-exclusions') {
     const tab = [...document.querySelectorAll('nav button')].find(item => item.textContent.includes('Настройки'))
     tab?.click()
+    await settle()
     const details = [...document.querySelectorAll('details')].find(d => d.textContent.includes('Исключения из VPN'))
     if (!details) return ''
-    if (!details.open) details.open = true
+    if (!details.open) {
+      details.open = true
+      await settle()
+    }
     return details.innerText
   }
   if (command === 'ui-exclusion-change') {

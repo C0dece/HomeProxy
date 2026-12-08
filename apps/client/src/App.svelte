@@ -247,7 +247,7 @@
   let availableExclusions = $derived(apps.filter(app => !excludedApps.includes(app.path) &&
     (app.name + ' ' + app.path).toLowerCase().includes(exclusionSearch.trim().toLowerCase())
   ))
-  let canExclude = $derived(!busy && Boolean(data?.revision) && Boolean(data?.exclusionsAllowed))
+  let canExclude = $derived(!busy && (Boolean(data?.revision) || configMode === 'custom') && Boolean(data?.exclusionsAllowed))
 
   function notify(msg: string, kind: 'info' | 'success' | 'warn' = 'info') {
     toast = { msg, kind }
@@ -1404,7 +1404,7 @@
             <input type="password" class="mono" bind:value={link} required autocomplete="off" placeholder="sing-box://import-remote-profile?..." />
             <div class="flex">
               <button type="button" onclick={() => onboardingStep = 'choose'}>Назад</button>
-              <button class="primary flex-1" disabled={busy || !link}>{busy ? 'Подключение…' : 'Подключить'}</button>
+              <button class="primary flex-1" disabled={busy || !link.trim()}>{busy ? 'Подключение…' : 'Подключить'}</button>
             </div>
           </form>
         {:else}
@@ -2546,7 +2546,9 @@
                       <button type="button" class="flex-1" disabled={busy || !data?.linked} onclick={() => run('sync').then(() => { if (!error) notify('Конфигурация обновлена', 'success') })}>
                         Обновить с сервера
                       </button>
-                      <button type="button" onclick={() => { showOnboarding = true; onboardingStep = 'sub' }}>Ссылка</button>
+                      {#if !data?.linked}
+                        <button type="button" onclick={() => { showOnboarding = true; onboardingStep = 'sub' }}>Ссылка</button>
+                      {/if}
                       {#if data?.linked}
                         <button
                           type="button"

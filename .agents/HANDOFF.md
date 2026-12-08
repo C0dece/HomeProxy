@@ -1,7 +1,14 @@
 # HomeProxy — Living Handoff
 
 ## Актуальное состояние
-- Текущая версия в [VERSION](VERSION): `0.3.16` (релиз [`v0.3.16`](https://github.com/C0dece/HomeProxy/releases/tag/v0.3.16), публикация локально через `scripts/Publish-LocalRelease.ps1`).
+- Текущая версия в [VERSION](VERSION): `0.3.17` (релиз [`v0.3.17`](https://github.com/C0dece/HomeProxy/releases/tag/v0.3.17), публикация локально через `scripts/Publish-LocalRelease.ps1`).
+- Релиз `0.3.17`:
+  - **Вход по ссылке любого формата в Android APK** ([controller.rs](apps/client/controller/src/controller.rs), [mobile.rs](apps/client/src-tauri/src/mobile.rs), [MobileRuntime.kt](native/android/kotlin/MobileRuntime.kt), [App.svelte](apps/client/src/App.svelte)):
+    - Экспортирован единый парсер `parse_connect_link` из `controller.rs` через JNI `NativePlan.parseLink`: теперь Android поддерживает `sing-box://import-remote-profile?url=...#...` (включая пробелы/кириллицу во фрагменте), прямые ссылки `/api/sub/singbox?token=...` и `/connect#<token>`.
+    - Добавлены `httpLocalTls` fallback при `SSLException` для локальных/приватных хостов (`isLocalOrPrivateHost`), увеличенные таймауты (8s/12s/15s), проверка подтверждения через `GET /config` при сетевом сбое `POST /connect`, null-safe `JSONObject.str()`, а также исправлены `BootReceiver.isReady`, `exclusionsAllowed`, `vpn-exclusion`, `ip_cidr` и UI-кнопки (`!link.trim()`, скрытие «Ссылка» при `data?.linked`).
+  - **Актуальная иконка HomeProxy для Android** ([native/android/res](native/android/res), [HomeProxyVpnService.kt](native/android/kotlin/HomeProxyVpnService.kt), [Build-Android.ps1](scripts/Build-Android.ps1)):
+    - Созданы векторные adaptive-ресурсы (`ic_launcher_background_hp.xml`, `ic_launcher_foreground_hp.xml`, `ic_launcher_monochrome_hp.xml`, `ic_stat_homeproxy.xml`, `mipmap-anydpi-v26/ic_launcher*.xml`) и генерация растровых `ic_launcher*.png` из `apps/client/src-tauri/icons/icon.png` с очисткой дефолтных Tauri `ic_launcher_foreground`.
+  - **Актуализация Android-тестов** ([tests/android-integration.py](tests/android-integration.py), [tests/android-webview.mjs](tests/android-webview.mjs)): обновлены проверка `dbSchema == 5`, `am set-standby-bucket active`, `async` ожидание рендера Svelte 5, проверка deep-link и селекторы после редизайна мобильного UI.
 - Релиз `0.3.16`:
   - **Фикс вёрстки попапа расширения** ([popup.css](apps/browser-extension/popup.css)): зафиксирована ширина `360px` (`overflow-x: hidden`), добавлено `grid-template-columns: minmax(0, 1fr)` для `.stack`, `overflow: hidden` для `.hp-card` и `.ext-dir-row`, запрещён перенос строк внутри строк правил (`.local-rule-item`), длинные пути и домены обрезаются с `ellipsis` на одной линии.
 - Релиз `0.3.15`:

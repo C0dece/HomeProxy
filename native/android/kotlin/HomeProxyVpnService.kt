@@ -115,7 +115,7 @@ class HomeProxyVpnService : VpnService(), CommandServerHandler {
         val pending = launch?.let { PendingIntent.getActivity(this, 0, it, PendingIntent.FLAG_IMMUTABLE) }
         val mode = MobileRuntime.currentModeLabel(this)
         val builder = Notification.Builder(this, "homeproxy.vpn")
-            .setSmallIcon(android.R.drawable.ic_lock_lock)
+            .setSmallIcon(R.drawable.ic_stat_homeproxy)
             .setContentTitle("HomeProxy VPN · $mode")
             .setContentText(if (connected) "Туннель активен" else "Подготовка подключения")
             .setContentIntent(pending)
@@ -143,9 +143,9 @@ class HomeProxyVpnService : VpnService(), CommandServerHandler {
         probeIntervalMs = coreSettings.optLong("probeIntervalSec", 20L).coerceIn(5L, 120L) * 1000L
         probeTimeoutMs = coreSettings.optLong("probeTimeoutMs", 4500L).coerceIn(1000L, 15_000L)
         probeThreshold = coreSettings.optInt("probeFailuresThreshold", 3).coerceIn(1, 10)
-        val customProbe = coreSettings.optString("probeUrl", "").trim()
+        val customProbe = coreSettings.str("probeUrl", "").trim()
         probeUrl = customProbe.ifEmpty {
-            state.optJSONObject("remote")?.optString("probeUrl")?.takeIf { it.isNotEmpty() }
+            state.optJSONObject("remote")?.str("probeUrl")?.takeIf { it.isNotEmpty() }
                 ?: "https://cp.cloudflare.com/generate_204"
         }
         health.clear()

@@ -229,6 +229,8 @@
   let dismissedUpdateVersion = $state('')
   let browserUpdateBusy = $state(false)
   let lastSilentSyncAt = 0
+  let lastAutoStartAt = 0
+  let agentUnreachable = $derived(/HomeProxy Agent недоступен|Локальный агент недоступен|Запустите HomeProxy Agent/i.test(error))
 
   let filteredLogLines = $derived((logsData?.lines ?? []).filter(line => {
     if (logsFilter === 'conn') return line.includes(' [CONN] ')
@@ -244,9 +246,10 @@
       || (appMode === 'agent' && (showOnboarding || (!data?.linked && configMode !== 'custom')))
   ))
 
-  let selectedCandidate = $derived(data?.route.candidates.find(c => c.tag === data?.route.selected) ?? data?.route.candidates[0])
-  let proxyCandidates = $derived((data?.route.candidates ?? []).filter(c => c.tag !== 'home'))
-  let selectedProxyCandidate = $derived(proxyCandidates.find(c => c.tag === data?.route.selected) ?? proxyCandidates[0])
+  let activeRouteCandidate = $derived(data?.route.candidates.find(c => c.tag === data?.route.selected) ?? null)
+  let selectedCandidate = $derived(activeRouteCandidate ?? data?.route.candidates[0])
+  let proxyCandidates = $derived((data?.route.candidates ?? []).filter(c => c.tag !== 'home' || data?.route.selected === 'home' || Boolean(data?.route.fallback)))
+  let selectedProxyCandidate = $derived(activeRouteCandidate ?? proxyCandidates[0])
   let filteredApps = $derived(apps.filter(app =>
     (app.name + ' ' + app.path).toLowerCase().includes(appSearch.trim().toLowerCase())
   ))
@@ -1264,6 +1267,7 @@
     let stopUpdateStatusListen: (() => void) | undefined
     void listen<Status>('agent-updated', event => {
       if (!busy && pendingQuick === 0 && event.payload) {
+        if (agentUnreachable) error = ''
         data = event.payload
         syncForms(event.payload)
       }
@@ -1288,15 +1292,29 @@
 
     function refresh() {
       if (starting) return
-      if (!busy && pendingQuick === 0 && (!data || data.linked || android || configMode === 'custom')) {
+      if (!busy && pendingQuick === 0 && (!data || data.linked || android || configMode === 'custom' || isServerMode)) {
         void talk<Status>('status').then(value => {
           if (busy || pendingQuick > 0) return
-          if (!data) error = ''
+          if (!data || agentUnreachable) error = ''
           data = value
           syncForms(value)
           if (value.windows && !desktop) void loadDesktopSettings()
         }).catch(() => {
-          if (!busy && pendingQuick === 0 && (data?.linked || android)) error = 'Локальный агент недоступен'
+          if (busy || pendingQuick > 0) return
+          if (!android && Date.now() - lastAutoStartAt >= 12_000) {
+            lastAutoStartAt = Date.now()
+            void invoke('start_agent').then(() => talk<Status>('status')).then(value => {
+              if (busy || pendingQuick > 0) return
+              error = ''
+              data = value
+              syncForms(value)
+              if (value.windows && !desktop) void loadDesktopSettings()
+            }).catch(() => {
+              if (data?.linked || isServerMode) error = 'Локальный агент недоступен'
+            })
+          } else if (data?.linked || android || isServerMode) {
+            error = 'Локальный агент недоступен'
+          }
         })
       }
       if (!busy && !updateBusy && (tab === 'settings' || needsSetup || update?.active || update?.confirm)) {
@@ -1709,7 +1727,12 @@
             </span>
           {/if}
           <span class="status-chip">
-            {#if configMode === 'custom'}
+            {#if agentUnreachable}
+              <span class="signal-bars offline">
+                <span class="signal-dot"></span>
+                <span>Агент недоступен</span>
+              </span>
+            {:else if configMode === 'custom'}
               <span class="signal-bars online">
                 <span class="signal-bars-graph"><span></span><span></span><span></span></span>
                 <span class="mono">{selectedCandidate?.latencyMs ? `Свой · ${selectedCandidate.latencyMs} ms` : 'Свой прокси'}</span>
@@ -1773,7 +1796,18 @@
           </div>
         {/if}
         {#if !isServerTab}
-          {#if error}<p class="notice error" role="alert">{error}</p>{/if}
+          {#if error}
+            {#if !android && agentUnreachable}
+              <div class="notice error between" role="alert">
+                <span>{error}</span>
+                <button type="button" class="small" disabled={busy || starting} onclick={() => void run('start')}>
+                  Запустить агент
+                </button>
+              </div>
+            {:else}
+              <p class="notice error" role="alert">{error}</p>
+            {/if}
+          {/if}
           {#if data.error}<p class="notice warning" role="status">{data.error}</p>{/if}
           {#if data.tun && data.tunConflict}
             <p class="notice warning" role="status">
@@ -1810,6 +1844,8 @@
                         {#if selectedCandidate?.latencyMs} · <span class="mono telemetry-txt">{selectedCandidate.latencyMs} ms</span>{/if}
                       {:else if proxyCandidates.length === 0}
                         <span class="warn-txt">Нет прокси-узлов</span>
+                      {:else if data.enabled && data.route.selected == null}
+                        <span class="warn-txt">Нет доступных узлов · проверка…</span>
                       {:else}
                         <span>{candidateTitle(selectedProxyCandidate)}</span>
                         {#if selectedProxyCandidate?.latencyMs} · <span class="mono telemetry-txt">{selectedProxyCandidate.latencyMs} ms</span>{/if}
@@ -1933,6 +1969,8 @@
                           {#if selectedCandidate?.latencyMs} · <span class="mono telemetry-txt">{selectedCandidate.latencyMs} ms</span>{/if}
                         {:else if proxyCandidates.length === 0}
                           <span class="warn-txt">{isServerMode ? 'Добавьте прокси-узел на сервере' : 'Нет прокси-узлов'}</span>
+                        {:else if data.enabled && data.route.selected == null}
+                          <span class="warn-txt">Нет доступных узлов · проверка…</span>
                         {:else}
                           <span>{candidateTitle(selectedProxyCandidate)}</span>
                           {#if selectedProxyCandidate?.latencyMs} · <span class="mono telemetry-txt">{selectedProxyCandidate.latencyMs} ms</span>{/if}

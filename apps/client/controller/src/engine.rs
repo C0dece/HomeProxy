@@ -431,7 +431,9 @@ impl Engine {
                     .and_then(|g| g.candidates.first())
                     .map(|c| c.tag.clone())
                 {
-                    let _ = self.select(&first_tag);
+                    if self.select(&first_tag).is_ok() {
+                        self.health.insert(first_tag, 1);
+                    }
                 }
                 self.needs_probe = true;
                 return Ok(());
@@ -623,6 +625,35 @@ impl Drop for Engine {
     }
 }
 
+const BUILTIN_PROBE_URLS: &[&str] = &[
+    "https://www.gstatic.com/generate_204",
+    "https://cp.cloudflare.com/generate_204",
+    "https://detectportal.firefox.com/canonical.txt",
+];
+
+fn probe_target_urls(primary: &str) -> Vec<&str> {
+    let trimmed = primary.trim();
+    if trimmed.is_empty() {
+        return BUILTIN_PROBE_URLS.to_vec();
+    }
+    let mut urls = vec![trimmed];
+    if BUILTIN_PROBE_URLS.contains(&trimmed) {
+        for &fallback in BUILTIN_PROBE_URLS {
+            if fallback != trimmed {
+                urls.push(fallback);
+            }
+        }
+    }
+    urls
+}
+
+fn send_probe(client: &Client, target: &str) -> bool {
+    let acceptable =
+        |r: reqwest::blocking::Response| r.status().is_success() || r.status().is_redirection();
+    client.head(target).send().is_ok_and(acceptable)
+        || client.get(target).send().is_ok_and(acceptable)
+}
+
 pub(crate) fn execute_probe_requests(
     probe_port: u16,
     token: &str,
@@ -631,25 +662,37 @@ pub(crate) fn execute_probe_requests(
     timeout_ms: u64,
 ) -> Vec<(String, bool, Option<u32>)> {
     let endpoint = format!("http://127.0.0.1:{probe_port}");
-    let test = |tag: &str| {
+    let targets = probe_target_urls(url);
+    let per_request_ms = if targets.len() > 1 {
+        (timeout_ms / 2).max(1500)
+    } else {
+        timeout_ms.max(1000)
+    };
+    let test = |tag: &str, targets: &[&str]| {
         let Ok(proxy) = reqwest::Proxy::all(&endpoint) else {
             return (false, None);
         };
-        let started = Instant::now();
-        let ok = Client::builder()
+        let Ok(client) = Client::builder()
             .proxy(proxy.basic_auth(tag, token))
             .redirect(reqwest::redirect::Policy::none())
-            .timeout(Duration::from_millis(timeout_ms))
+            .timeout(Duration::from_millis(per_request_ms))
             .build()
-            .and_then(|client| client.head(url).send())
-            .is_ok_and(|r| r.status().is_success() || r.status().is_redirection());
-        let latency = ok.then(|| started.elapsed().as_millis().max(1) as u32);
-        (ok, latency)
+        else {
+            return (false, None);
+        };
+        for &target in targets {
+            let started = Instant::now();
+            if send_probe(&client, target) {
+                let latency = started.elapsed().as_millis().max(1) as u32;
+                return (true, Some(latency));
+            }
+        }
+        (false, None)
     };
     std::thread::scope(|scope| {
         let tasks: Vec<_> = tags
             .iter()
-            .map(|tag| (tag.clone(), scope.spawn(move || test(tag))))
+            .map(|tag| (tag.clone(), scope.spawn(|| test(tag, &targets))))
             .collect();
         tasks
             .into_iter()
@@ -935,5 +978,49 @@ mod tests {
             .unwrap();
         assert!(engine.health.is_empty());
         assert!(engine.latencies.is_empty());
+    }
+
+    #[test]
+    fn probe_targets_keep_custom_and_loopback_urls_isolated() {
+        assert_eq!(
+            probe_target_urls("http://127.0.0.1:18080/probe"),
+            vec!["http://127.0.0.1:18080/probe"]
+        );
+        assert_eq!(
+            probe_target_urls("https://example.com/health"),
+            vec!["https://example.com/health"]
+        );
+        let public = probe_target_urls("https://www.gstatic.com/generate_204");
+        assert_eq!(public[0], "https://www.gstatic.com/generate_204");
+        assert!(public.contains(&"https://cp.cloudflare.com/generate_204"));
+        assert!(public.contains(&"https://detectportal.firefox.com/canonical.txt"));
+    }
+
+    #[test]
+    fn send_probe_falls_back_from_head_rejection_to_get() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            for idx in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut buf = [0u8; 512];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let resp = if idx == 0 && req.starts_with("HEAD ") {
+                    "HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                } else {
+                    "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                };
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+        let client = Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(2))
+            .build()
+            .unwrap();
+        assert!(send_probe(&client, &format!("http://{addr}/generate_204")));
+        server.join().unwrap();
     }
 }

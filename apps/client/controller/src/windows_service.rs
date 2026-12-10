@@ -169,6 +169,7 @@ unsafe extern "system" fn service_main(_argc: u32, _argv: *mut *mut u16) {
         (opts, guard.stop_signal.clone())
     };
 
+    let log_dir = options.directory.join("logs");
     options.service_mode = true;
     options.stop_signal = Some(stop_signal);
     options.on_ready = Some(Box::new(move || {
@@ -177,7 +178,22 @@ unsafe extern "system" fn service_main(_argc: u32, _argv: *mut *mut u16) {
 
     let exit_code = match serve(options) {
         Ok(()) => NO_ERROR,
-        Err(_) => 1,
+        Err(err) => {
+            let _ = std::fs::create_dir_all(&log_dir);
+            if let Ok(mut file) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(log_dir.join("service-boot.log"))
+            {
+                use std::io::Write;
+                let ts = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                let _ = writeln!(file, "[{ts}] service serve error: {err}");
+            }
+            1
+        }
     };
     report_status(handle, SERVICE_STOPPED, exit_code, 0);
 }

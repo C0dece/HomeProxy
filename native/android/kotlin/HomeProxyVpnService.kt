@@ -247,7 +247,7 @@ class HomeProxyVpnService : VpnService(), CommandServerHandler {
             val all = if (hasServerDirect) tags + "server-direct" else tags
             if (all.isEmpty()) return
             val threshold = probeThreshold.coerceIn(1, 10)
-            val waitMs = (probeTimeoutMs + 1500L).coerceAtLeast(3000L)
+            val waitMs = (probeTimeoutMs * 2 + 2500L).coerceAtLeast(5000L)
             val results = probes.invokeAll(all.map { tag ->
                 Callable {
                     val started = System.nanoTime()

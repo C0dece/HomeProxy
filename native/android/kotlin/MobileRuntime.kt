@@ -792,15 +792,40 @@ internal object MobileRuntime {
         if (engine?.isAlwaysOn == true) throw MobileFailure("Выключите Always-on VPN в настройках Android")
     }
 
+    private val builtinProbeUrls = listOf(
+        "https://www.gstatic.com/generate_204",
+        "https://cp.cloudflare.com/generate_204",
+        "https://detectportal.firefox.com/canonical.txt",
+    )
+
+    private fun probeTargets(primary: String): List<String> {
+        val trimmed = primary.trim()
+        if (trimmed.isEmpty()) return builtinProbeUrls
+        if (trimmed !in builtinProbeUrls) return listOf(trimmed)
+        return listOf(trimmed) + builtinProbeUrls.filter { it != trimmed }
+    }
+
+    private fun runSingleProbe(probe: OkHttpClient, target: String, useGet: Boolean): Boolean = try {
+        val builder = Request.Builder().url(target)
+        val req = if (useGet) builder.get().build() else builder.head().build()
+        probe.newCall(req).execute().use { it.isSuccessful || it.isRedirect }
+    } catch (_: Exception) {
+        false
+    }
+
     fun testRoute(url: String, port: Int, name: String, secret: String, timeoutMs: Long = 4500L): Boolean = try {
+        val targets = probeTargets(url)
+        val perAttemptMs = if (targets.size > 1) (timeoutMs / 2).coerceIn(1500L, 4500L) else timeoutMs.coerceIn(1000L, 15_000L)
         val probe = http.newBuilder()
-            .callTimeout(timeoutMs.coerceIn(1000L, 15_000L), TimeUnit.MILLISECONDS)
+            .callTimeout(perAttemptMs, TimeUnit.MILLISECONDS)
             .proxy(Proxy(Proxy.Type.HTTP, InetSocketAddress("127.0.0.1", port)))
             .proxyAuthenticator { _, response ->
                 if (response.request.header("Proxy-Authorization") != null) null
                 else response.request.newBuilder().header("Proxy-Authorization", Credentials.basic(name, secret)).build()
             }.build()
-        probe.newCall(Request.Builder().url(url).head().build()).execute().use { it.isSuccessful || it.isRedirect }
+        targets.any { target ->
+            runSingleProbe(probe, target, useGet = false) || runSingleProbe(probe, target, useGet = true)
+        }
     } catch (_: Exception) { false }
 
     fun applyQuickMode(context: Context, mode: String) {

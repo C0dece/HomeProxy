@@ -278,7 +278,7 @@ fn agent_binary() -> Result<std::path::PathBuf, String> {
 }
 
 #[cfg(not(target_os = "android"))]
-fn start_local_agent() -> Result<(), String> {
+pub(crate) fn start_local_agent() -> Result<(), String> {
     start_local_agent_inner(true)
 }
 

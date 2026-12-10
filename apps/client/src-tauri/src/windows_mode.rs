@@ -278,8 +278,17 @@ fn run_elevated_powershell(script: &str) -> Result<(), String> {
 }
 
 fn install_agent_service_inner(binary: &Path, directory: &Path) -> Result<(), String> {
+    let had_agent = listening();
     secure::migrate_dir_for_service(directory)
         .map_err(|_| "Не удалось подготовить защищённое хранилище для службы".to_string())?;
+    let restore_on_error = || {
+        if !agent_service_installed() {
+            let _ = secure::set_service_dpapi_marker(directory, false);
+        }
+        if had_agent && !listening() {
+            let _ = crate::start_local_agent_no_tun();
+        }
+    };
     if listening() {
         let _ = control(directory, CONTROL_PORT, "shutdown", &Value::Null);
         let stop_deadline = Instant::now() + Duration::from_secs(5);
@@ -299,37 +308,49 @@ fn install_agent_service_inner(binary: &Path, directory: &Path) -> Result<(), St
          $identity = [System.Security.Principal.WindowsIdentity]::GetCurrent()\n\
          $userSid = $identity.User.Value\n\
          New-Item -ItemType Directory -Path '{dir_esc}' -Force | Out-Null\n\
-         $acl = Get-Acl -LiteralPath '{dir_esc}'\n\
-         $acl.SetAccessRuleProtection($true, $false)\n\
-         $inherit = [System.Security.AccessControl.InheritanceFlags]'ContainerInherit,ObjectInherit'\n\
-         $prop = [System.Security.AccessControl.PropagationFlags]'None'\n\
-         $allow = [System.Security.AccessControl.AccessControlType]::Allow\n\
-         foreach ($sidStr in @('S-1-5-18', 'S-1-5-32-544', $userSid)) {{\n\
-           $sid = New-Object System.Security.Principal.SecurityIdentifier($sidStr)\n\
-           $rule = New-Object System.Security.AccessControl.FileSystemAccessRule($sid, 'FullControl', $inherit, $prop, $allow)\n\
-           $acl.AddAccessRule($rule)\n\
-         }}\n\
-         Set-Acl -LiteralPath '{dir_esc}' -AclObject $acl\n\
+         try {{\n\
+           $acl = Get-Acl -LiteralPath '{dir_esc}'\n\
+           $acl.SetAccessRuleProtection($true, $false)\n\
+           $inherit = [System.Security.AccessControl.InheritanceFlags]'ContainerInherit,ObjectInherit'\n\
+           $prop = [System.Security.AccessControl.PropagationFlags]'None'\n\
+           $allow = [System.Security.AccessControl.AccessControlType]::Allow\n\
+           foreach ($sidStr in @('S-1-5-18', 'S-1-5-32-544', $userSid)) {{\n\
+             $sid = New-Object System.Security.Principal.SecurityIdentifier($sidStr)\n\
+             $rule = New-Object System.Security.AccessControl.FileSystemAccessRule($sid, 'FullControl', $inherit, $prop, $allow)\n\
+             $acl.AddAccessRule($rule)\n\
+           }}\n\
+           Set-Acl -LiteralPath '{dir_esc}' -AclObject $acl\n\
+         }} catch {{}}\n\
          Unregister-ScheduledTask -TaskName '{TUN_TASK_NAME}' -Confirm:$false -ErrorAction SilentlyContinue\n\
          $svc = Get-Service -Name '{AGENT_SERVICE_NAME}' -ErrorAction SilentlyContinue\n\
          if ($svc) {{\n\
            if ($svc.Status -ne 'Stopped') {{\n\
              Stop-Service -Name '{AGENT_SERVICE_NAME}' -Force -ErrorAction SilentlyContinue\n\
-             $svc.WaitForStatus('Stopped', [TimeSpan]::FromSeconds(15))\n\
+             try {{ $svc.WaitForStatus('Stopped', [TimeSpan]::FromSeconds(15)) }} catch {{}}\n\
            }}\n\
-           & sc.exe config '{AGENT_SERVICE_NAME}' binPath= '{bin_path_esc}' start= auto depend= Nsi/Tcpip DisplayName= 'HomeProxy Agent' | Out-Null\n\
-           if ($LASTEXITCODE -ne 0) {{ throw \"sc.exe config failed ($LASTEXITCODE)\" }}\n\
-         }} else {{\n\
-           New-Service -Name '{AGENT_SERVICE_NAME}' -BinaryPathName '{bin_path_esc}' -DisplayName 'HomeProxy Agent' -Description 'HomeProxy early-boot VPN and proxy service' -StartupType Automatic -DependsOn @('Nsi', 'Tcpip') | Out-Null\n\
+           & sc.exe delete '{AGENT_SERVICE_NAME}' | Out-Null\n\
+           for ($i = 0; $i -lt 30; $i++) {{\n\
+             if (-not (Get-Service -Name '{AGENT_SERVICE_NAME}' -ErrorAction SilentlyContinue)) {{ break }}\n\
+             Start-Sleep -Milliseconds 150\n\
+           }}\n\
          }}\n\
+         New-Service -Name '{AGENT_SERVICE_NAME}' -BinaryPathName '{bin_path_esc}' -DisplayName 'HomeProxy Agent' -Description 'HomeProxy early-boot VPN and proxy service' -StartupType Automatic -DependsOn @('Nsi', 'Tcpip') | Out-Null\n\
          & sc.exe failure '{AGENT_SERVICE_NAME}' reset= 86400 actions= restart/3000/restart/5000/restart/10000 | Out-Null\n\
          $sddl = \"D:(A;;CCLCSWRPWPDTLOCRRC;;;SY)(A;;CCDCLCSWRPWPDTLOCRSDRCWDWO;;;BA)(A;;RPWPCCLCRCWPRC;;;$userSid)(A;;CCLCSWLOCRRC;;;IU)\"\n\
          & sc.exe sdset '{AGENT_SERVICE_NAME}' $sddl | Out-Null\n\
          Set-Location -LiteralPath '{work_esc}'\n\
-         Start-Service -Name '{AGENT_SERVICE_NAME}'\n"
+         Start-Service -Name '{AGENT_SERVICE_NAME}'\n\
+         $started = Get-Service -Name '{AGENT_SERVICE_NAME}' -ErrorAction SilentlyContinue\n\
+         if (-not $started -or $started.Status -ne 'Running') {{\n\
+           throw 'HomeProxyAgent service failed to enter Running state'\n\
+         }}\n"
     );
-    run_elevated_powershell(&script)?;
+    if let Err(err) = run_elevated_powershell(&script) {
+        restore_on_error();
+        return Err(err);
+    }
     if !agent_service_installed() {
+        restore_on_error();
         return Err("Служба HomeProxyAgent не найдена после регистрации".into());
     }
     Ok(())
@@ -441,7 +462,13 @@ pub fn switch(tun: bool) -> Result<Value, String> {
     let _guard = CHANGE.try_lock().map_err(|_| "Режим уже переключается")?;
     let directory = default_dir()?;
     let request = |name| control(&directory, CONTROL_PORT, name, &Value::Null);
-    let previous = request("status")?;
+    let previous = match request("status") {
+        Ok(status) => status,
+        Err(_) => {
+            crate::start_local_agent()?;
+            request("status")?
+        }
+    };
     if previous["strict"] == true {
         return Err("Отключите строгий режим из терминала администратора".into());
     }
@@ -486,7 +513,15 @@ pub fn switch(tun: bool) -> Result<Value, String> {
                 let _ = crate::start_local_agent_no_tun();
             }
         }
-        let child = elevate(&binary, &directory)?;
+        let child = match elevate(&binary, &directory) {
+            Ok(child) => child,
+            Err(err) => {
+                if !listening() {
+                    let _ = crate::start_local_agent_no_tun();
+                }
+                return Err(err);
+            }
+        };
         let deadline = Instant::now() + Duration::from_secs(35);
         while Instant::now() < deadline {
             if unsafe { WaitForSingleObject(child.0, 150) } == 0 {

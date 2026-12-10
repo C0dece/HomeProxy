@@ -38,7 +38,8 @@ if (!storeBuild) {
 } else {
   delete manifest.key
   delete manifest.update_url
-  manifest.icons = { ...(manifest.icons ?? {}), '128': 'icon.png' }
+  delete manifest.minimum_chrome_version
+  manifest.icons = { '64': 'icon-64.png', '128': 'icon-128.png' }
 }
 await writeFile(new URL('manifest.json', output), JSON.stringify(manifest, null, 2) + '\n')
 await copyFile(new URL('../packages/ui/theme.css', import.meta.url), new URL('theme.css', output))

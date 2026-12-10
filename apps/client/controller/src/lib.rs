@@ -12,6 +12,8 @@ pub mod secure;
 pub mod traffic_log;
 #[cfg(windows)]
 pub mod windows_firewall;
+#[cfg(windows)]
+pub mod windows_service;
 mod windows_tun;
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};

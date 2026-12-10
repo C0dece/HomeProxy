@@ -2,7 +2,10 @@ use std::{
     io::{ErrorKind, Read},
     net::{IpAddr, TcpListener},
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc, Arc,
+    },
     time::{Duration, Instant},
 };
 
@@ -16,10 +19,11 @@ use serde_json::{json, Value};
 use tiny_http::{Header, Request, Server};
 
 use crate::{
-    engine::Engine,
+    engine::{execute_probe_requests, Engine},
     policy::{
-        effective_rules, generate, generate_custom, parse_web, Action, Configuration, CoreSettings,
-        CustomProxy, Ports, Profile, ProxyListen, Rule, ServiceGroup, ServiceGroupEntry,
+        effective_rules, generate_custom_with_rule_sets, generate_with_rule_sets, parse_web,
+        Action, Configuration, CoreSettings, CustomProxy, Ports, Profile, ProxyListen, Rule,
+        ServiceGroup, ServiceGroupEntry,
     },
     random_token, secure,
     traffic_log::TrafficLog,
@@ -38,6 +42,9 @@ pub struct Options {
     pub tun: bool,
     pub strict: bool,
     pub handoff: bool,
+    pub service_mode: bool,
+    pub stop_signal: Option<Arc<AtomicBool>>,
+    pub on_ready: Option<Box<dyn FnOnce() + Send>>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -267,7 +274,7 @@ fn load_stored_or_reset(state_path: &Path) -> Result<Stored, String> {
     }
 }
 
-pub fn serve(options: Options) -> Result<(), String> {
+pub fn serve(mut options: Options) -> Result<(), String> {
     if options.tun {
         windows_tun::check_elevation()?;
     }
@@ -302,6 +309,26 @@ pub fn serve(options: Options) -> Result<(), String> {
     let mut state: Stored = load_stored_or_reset(&state_path)?;
     if state.proxy_listen.validate().is_err() {
         state.proxy_listen = ProxyListen::default();
+    }
+    if options.service_mode
+        && !state.enabled
+        && (state.remote.is_some() || state.custom_proxy.is_some())
+    {
+        if let Ok(raw_desktop) = std::fs::read(options.directory.join("desktop.json")) {
+            if let Ok(desktop_json) = serde_json::from_slice::<Value>(&raw_desktop) {
+                if desktop_json["autoConnect"].as_bool() == Some(true) {
+                    state.enabled = true;
+                    if state.routing_mode == "off" || state.routing_mode.is_empty() {
+                        state.routing_mode = "auto".into();
+                        state.profile = if state.auto_base_route == "proxy" {
+                            Profile::Auto
+                        } else {
+                            Profile::DirectInternet
+                        };
+                    }
+                }
+            }
+        }
     }
     let base = if options.proxy_port != crate::PROXY_PORT {
         state.proxy_listen.port = options.proxy_port;
@@ -351,6 +378,7 @@ pub fn serve(options: Options) -> Result<(), String> {
     } else {
         Instant::now()
     };
+    let on_ready = options.on_ready.take();
     let mut ctl = Controller {
         options,
         ports,
@@ -365,7 +393,7 @@ pub fn serve(options: Options) -> Result<(), String> {
         last_error: None,
         tun_conflict: None,
         next_sync: initial_sync,
-        sync_delay: Duration::from_secs(5),
+        sync_delay: Duration::from_secs(2),
         stopping: false,
     };
     if let Err(err) = ctl.apply(&ctl.state.clone(), false) {
@@ -374,8 +402,39 @@ pub fn serve(options: Options) -> Result<(), String> {
         }
         ctl.last_error = Some(err);
     }
-    let mut next_probe = Instant::now() + Duration::from_secs(ctl.options.probe_seconds);
+    if let Some(ready) = on_ready {
+        ready();
+    }
+    let (probe_tx, probe_rx) = mpsc::channel::<(u64, Vec<(String, bool, Option<u32>)>)>();
+    let mut probe_in_flight = false;
+    let mut next_probe = if ctl.engine.needs_probe {
+        ctl.engine.needs_probe = false;
+        Instant::now() + Duration::from_millis(50)
+    } else {
+        Instant::now() + Duration::from_secs(ctl.options.probe_seconds)
+    };
     loop {
+        if ctl
+            .options
+            .stop_signal
+            .as_ref()
+            .is_some_and(|sig| sig.load(Ordering::Relaxed))
+        {
+            ctl.stopping = true;
+        }
+        while let Ok((gen, results)) = probe_rx.try_recv() {
+            probe_in_flight = false;
+            if let Err(error) = ctl.engine.apply_probe_results(gen, results) {
+                ctl.last_error = Some(error);
+            }
+        }
+        if ctl.stopping {
+            if ctl.options.tun {
+                ctl.engine.clear();
+                windows_tun::flush_dns_cache();
+            }
+            return Ok(());
+        }
         if let Some(mut request) = server
             .recv_timeout(Duration::from_millis(120))
             .map_err(|_| "Ошибка локального контроллера")?
@@ -432,7 +491,7 @@ pub fn serve(options: Options) -> Result<(), String> {
                 }
                 if ctl.engine.needs_probe {
                     ctl.engine.needs_probe = false;
-                    next_probe = Instant::now() + Duration::from_millis(400);
+                    next_probe = Instant::now() + Duration::from_millis(50);
                 }
                 continue;
             }
@@ -470,19 +529,33 @@ pub fn serve(options: Options) -> Result<(), String> {
             }
             if ctl.engine.needs_probe {
                 ctl.engine.needs_probe = false;
-                next_probe = Instant::now() + Duration::from_millis(400);
+                next_probe = Instant::now() + Duration::from_millis(50);
             }
         }
         if Instant::now() >= next_probe {
             if ctl.state.enabled {
-                if let Some(probe_url) = ctl.active_probe_url() {
-                    let result = if ctl.engine.alive() {
-                        ctl.engine.probe(&probe_url)
-                    } else {
-                        ctl.apply(&ctl.state.clone(), false)
-                    };
-                    if let Err(error) = result {
+                if !ctl.engine.alive() {
+                    if let Err(error) = ctl.apply(&ctl.state.clone(), false) {
                         ctl.last_error = Some(error);
+                    }
+                } else if !probe_in_flight {
+                    if let (Some(probe_url), Some((gen, p_port, tok, tags, timeout_ms))) =
+                        (ctl.active_probe_url(), ctl.engine.probe_inputs())
+                    {
+                        probe_in_flight = true;
+                        let tx = probe_tx.clone();
+                        let spawned =
+                            std::thread::Builder::new()
+                                .name("hp-probe".into())
+                                .spawn(move || {
+                                    let res = execute_probe_requests(
+                                        p_port, &tok, &tags, &probe_url, timeout_ms,
+                                    );
+                                    let _ = tx.send((gen, res));
+                                });
+                        if spawned.is_err() {
+                            probe_in_flight = false;
+                        }
                     }
                 }
             }
@@ -498,7 +571,7 @@ pub fn serve(options: Options) -> Result<(), String> {
             } else {
                 u64::from(ctl.state.core_settings.probe_interval_sec.max(5))
             };
-            let interval = if ctl.engine.has_degraded_selected() {
+            let interval = if ctl.engine.has_degraded_selected() || !ctl.engine.has_selected() {
                 Duration::from_secs(3)
             } else {
                 Duration::from_secs(base_probe)
@@ -720,6 +793,13 @@ impl Controller {
         Self::active_probe_url_for(&self.state)
     }
 
+    fn rule_set_dir(&self) -> PathBuf {
+        self.state_path
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .join("rule-sets")
+    }
+
     fn apply(&mut self, state: &Stored, verify: bool) -> Result<(), String> {
         let was_alive = self.engine.alive();
         self.engine.set_core_settings(state.core_settings.clone());
@@ -728,7 +808,8 @@ impl Controller {
         ports.proxy = ports.listen.port;
         if state.enabled && state.config_mode == "custom" {
             if let Some(cp) = &state.custom_proxy {
-                let mut generated = generate_custom(
+                let rule_set_dir = self.rule_set_dir();
+                let mut generated = generate_custom_with_rule_sets(
                     cp,
                     &state.local_groups,
                     &state.local,
@@ -737,6 +818,7 @@ impl Controller {
                     &ports,
                     &self.engine_token,
                     &state.core_settings,
+                    Some(&rule_set_dir),
                 );
                 if self.options.tun {
                     let scheme = if cp.tls { "https" } else { "http" };
@@ -786,7 +868,8 @@ impl Controller {
         } else if let Some(remote) = state.remote.as_ref().filter(|_| state.enabled) {
             let effective_remote =
                 effective_remote_for_local_server(remote, state.enrollment.as_ref());
-            let mut generated = generate(
+            let rule_set_dir = self.rule_set_dir();
+            let mut generated = generate_with_rule_sets(
                 &effective_remote,
                 &state.local_groups,
                 &state.local,
@@ -795,6 +878,7 @@ impl Controller {
                 &ports,
                 &self.engine_token,
                 &state.core_settings,
+                Some(&rule_set_dir),
             );
             if self.options.tun {
                 let origin = &state
@@ -1174,6 +1258,7 @@ impl Controller {
             "online": self.online,
             "enabled": self.state.enabled,
             "tun": self.options.tun,
+            "serviceMode": self.options.service_mode,
             "windows": cfg!(windows),
             "strict": self.options.strict,
             "routingActive": self.engine.alive(),

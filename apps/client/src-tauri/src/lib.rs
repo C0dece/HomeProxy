@@ -136,6 +136,8 @@ fn desktop_settings_payload(stored: &windows_autostart::DesktopSettings) -> Valu
         "serverAutoRestart": stored.server_auto_restart,
         "tunEnabled": stored.tun_enabled,
         "tunTaskInstalled": windows_mode::tun_task_installed(),
+        "agentServiceInstalled": windows_mode::agent_service_installed(),
+        "agentServiceRunning": windows_mode::agent_service_running(),
         "serverBinaryAvailable": windows_autostart::server_binary_available(),
         "appDir": windows_autostart::exe_dir()
             .map(|p| p.to_string_lossy().into_owned())
@@ -171,13 +173,35 @@ async fn agent_command(
         .map_err(|_| "Переключение режима прервано")?;
     }
     #[cfg(windows)]
-    if command == "install-tun-task" {
+    if command == "install-tun-task" || command == "install-agent-service" {
         return tauri::async_runtime::spawn_blocking(|| {
             windows_mode::install_tun_task()?;
-            Ok(json!({ "tunTaskInstalled": windows_mode::tun_task_installed() }))
+            let mut stored = windows_autostart::load_settings();
+            if !stored.tun_enabled {
+                stored.tun_enabled = true;
+                let _ = windows_autostart::save_settings(&stored);
+            }
+            Ok(json!({
+                "tunTaskInstalled": windows_mode::tun_task_installed(),
+                "agentServiceInstalled": windows_mode::agent_service_installed(),
+                "agentServiceRunning": windows_mode::agent_service_running(),
+            }))
         })
         .await
-        .map_err(|_| "Настройка задачи TUN прервана")?;
+        .map_err(|_| "Настройка службы TUN прервана")?;
+    }
+    #[cfg(windows)]
+    if command == "uninstall-agent-service" {
+        return tauri::async_runtime::spawn_blocking(|| {
+            windows_mode::uninstall_agent_service()?;
+            Ok(json!({
+                "tunTaskInstalled": windows_mode::tun_task_installed(),
+                "agentServiceInstalled": windows_mode::agent_service_installed(),
+                "agentServiceRunning": windows_mode::agent_service_running(),
+            }))
+        })
+        .await
+        .map_err(|_| "Удаление службы TUN прервано")?;
     }
     #[cfg(windows)]
     if command == "desktop-settings-get" {
@@ -255,6 +279,16 @@ fn agent_binary() -> Result<std::path::PathBuf, String> {
 
 #[cfg(not(target_os = "android"))]
 fn start_local_agent() -> Result<(), String> {
+    start_local_agent_inner(true)
+}
+
+#[cfg(windows)]
+pub(crate) fn start_local_agent_no_tun() -> Result<(), String> {
+    start_local_agent_inner(false)
+}
+
+#[cfg(not(target_os = "android"))]
+fn start_local_agent_inner(allow_saved_tun: bool) -> Result<(), String> {
     let dir = default_dir()?;
     if control(&dir, CONTROL_PORT, "status", &Value::Null).is_ok() {
         return Ok(());
@@ -268,12 +302,16 @@ fn start_local_agent() -> Result<(), String> {
         ));
     }
     #[cfg(windows)]
-    {
+    if allow_saved_tun {
         let stored = windows_autostart::load_settings();
-        if stored.tun_enabled && windows_mode::try_start_saved_tun().unwrap_or(false) {
+        if (stored.tun_enabled || windows_mode::agent_service_installed())
+            && windows_mode::try_start_saved_tun().unwrap_or(false)
+        {
             return Ok(());
         }
     }
+    #[cfg(not(windows))]
+    let _ = allow_saved_tun;
     let binary = agent_binary()?;
     let mut process = std::process::Command::new(binary);
     process
@@ -409,8 +447,11 @@ fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
                     let handle = app.clone();
                     tauri::async_runtime::spawn(async move {
                         let _ = tauri::async_runtime::spawn_blocking(|| {
-                            if let Ok(data_dir) = default_dir() {
-                                let _ = control(&data_dir, CONTROL_PORT, "shutdown", &Value::Null);
+                            if !windows_mode::agent_service_running() {
+                                if let Ok(data_dir) = default_dir() {
+                                    let _ =
+                                        control(&data_dir, CONTROL_PORT, "shutdown", &Value::Null);
+                                }
                             }
                         })
                         .await;
@@ -425,8 +466,11 @@ fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
                     let handle = app.clone();
                     tauri::async_runtime::spawn(async move {
                         let _ = tauri::async_runtime::spawn_blocking(|| {
-                            if let Ok(data_dir) = default_dir() {
-                                let _ = control(&data_dir, CONTROL_PORT, "shutdown", &Value::Null);
+                            if !windows_mode::agent_service_running() {
+                                if let Ok(data_dir) = default_dir() {
+                                    let _ =
+                                        control(&data_dir, CONTROL_PORT, "shutdown", &Value::Null);
+                                }
                             }
                         })
                         .await;

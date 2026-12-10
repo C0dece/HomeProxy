@@ -144,6 +144,8 @@ let showPass = false
 let busy = false
 let latestSeq = 0
 let sendChain: Promise<void> = Promise.resolve()
+let routingInFlight = false
+let pendingRouting: { seq: number; values: Record<string, unknown> } | null = null
 
 const OPTIMISTIC_COMMANDS = new Set([
   'set-routing-mode',
@@ -568,6 +570,34 @@ async function send(command: string, values: Record<string, unknown> = {}) {
     const optimistic = applyOptimistic(current, command, values)
     render(optimistic)
     const mySeq = ++latestSeq
+    if (command === 'set-routing-mode') {
+      pendingRouting = { seq: mySeq, values }
+      if (routingInFlight) return
+      routingInFlight = true
+      sendChain = sendChain.then(async () => {
+        try {
+          while (pendingRouting) {
+            const next = pendingRouting
+            pendingRouting = null
+            const result = await chrome.runtime.sendMessage({ command: 'set-routing-mode', tabId, host, ...next.values })
+            if (!result || result.error) throw new Error(result?.error ?? 'Нет ответа от расширения')
+            confirmed = result.value
+            if (next.seq === latestSeq && !pendingRouting) {
+              render(result.value)
+            }
+          }
+        } catch (e) {
+          pendingRouting = null
+          if (confirmed && mySeq === latestSeq) {
+            render(confirmed)
+          }
+          alertMsg(e instanceof Error ? e.message : 'Ошибка расширения')
+        } finally {
+          routingInFlight = false
+        }
+      })
+      return
+    }
     sendChain = sendChain.then(async () => {
       try {
         const result = await chrome.runtime.sendMessage({ command, tabId, host, ...values })

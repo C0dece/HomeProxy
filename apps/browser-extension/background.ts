@@ -165,6 +165,10 @@ let autoProxyFlushTimer: ReturnType<typeof setTimeout> | null = null
 const autoReloadCooldown = new Map<string, number>()
 let lastAppliedPac: string | null = null
 let lastAppliedDnr: string | null = null
+let lastBadgeText: string | null = null
+let cachedInstallType: string | null = null
+let cachedUpdateEntry: UpdateCache | undefined
+let hasCachedUpdateEntry = false
 let runtimeSnapshot: { state: BrowserState; agent: AgentStatus | null } | null = null
 let hydratePromise: Promise<{ state: BrowserState; agent: AgentStatus | null }> | null = null
 const STARTUP_RECONNECT_DELAYS_MS = [2000, 4000, 8000, 15000, 25000]
@@ -173,9 +177,11 @@ let reconnectAttemptIndex = 0
 let reconnectTimer: ReturnType<typeof setTimeout> | null = null
 
 async function getInstallType(): Promise<string> {
+  if (cachedInstallType) return cachedInstallType
   try {
     const info = await chrome.management.getSelf()
-    return info?.installType || 'unknown'
+    cachedInstallType = info?.installType || 'unknown'
+    return cachedInstallType
   } catch {
     return 'unknown'
   }
@@ -214,7 +220,14 @@ async function ensureRuntimeSnapshot(): Promise<{ state: BrowserState; agent: Ag
   if (runtimeSnapshot) return runtimeSnapshot
   if (!hydratePromise) {
     hydratePromise = (async () => {
-      const [state, rawCached] = await Promise.all([load(), storage.get('cachedAgent')])
+      const sessionGet = chrome.storage?.session?.get(['lastAppliedPac', 'lastAppliedDnr']).catch(() => ({}))
+      const [state, rawCached, sess] = await Promise.all([load(), storage.get('cachedAgent'), sessionGet])
+      if (sess && typeof (sess as Record<string, unknown>).lastAppliedPac === 'string') {
+        lastAppliedPac = (sess as Record<string, unknown>).lastAppliedPac as string
+      }
+      if (sess && typeof (sess as Record<string, unknown>).lastAppliedDnr === 'string') {
+        lastAppliedDnr = (sess as Record<string, unknown>).lastAppliedDnr as string
+      }
       const cachedAgent = state.mode === 'agent' ? ((rawCached.cachedAgent as AgentStatus | null | undefined) ?? null) : null
       runtimeSnapshot = { state, agent: cachedAgent }
       if (state.mode === 'agent') {
@@ -278,7 +291,10 @@ function compareVersions(a: string, b: string): number {
 }
 
 async function readUpdateCache(): Promise<UpdateCache | undefined> {
-  return (await storage.get('updateCheck')).updateCheck as UpdateCache | undefined
+  if (hasCachedUpdateEntry) return cachedUpdateEntry
+  cachedUpdateEntry = (await storage.get('updateCheck')).updateCheck as UpdateCache | undefined
+  hasCachedUpdateEntry = true
+  return cachedUpdateEntry
 }
 
 async function checkExtensionUpdate(force = false): Promise<UpdateCache | undefined> {
@@ -340,6 +356,8 @@ async function checkExtensionUpdate(force = false): Promise<UpdateCache | undefi
       releaseUrl: newest ? `https://github.com/C0dece/HomeProxy/releases/tag/v${newest}` : RELEASE_PAGE_URL,
       notes
     }
+    cachedUpdateEntry = next
+    hasCachedUpdateEntry = true
     await storage.set({ updateCheck: next })
     const dismissed = runtimeSnapshot?.state.dismissedUpdateVersion ?? (await load()).dismissedUpdateVersion
     syncActionBadge(buildUpdateInfo(next), dismissed)
@@ -353,6 +371,10 @@ async function checkExtensionUpdate(force = false): Promise<UpdateCache | undefi
       notes: cached?.notes,
       error: force ? (err instanceof Error ? err.message : 'Не удалось проверить обновления') : undefined
     }
+    cachedUpdateEntry = next
+    hasCachedUpdateEntry = true
+    cachedUpdateEntry = next
+    hasCachedUpdateEntry = true
     await storage.set({ updateCheck: next })
     const dismissed = runtimeSnapshot?.state.dismissedUpdateVersion ?? (await load()).dismissedUpdateVersion
     syncActionBadge(buildUpdateInfo(next), dismissed)
@@ -361,11 +383,12 @@ async function checkExtensionUpdate(force = false): Promise<UpdateCache | undefi
 }
 
 function syncActionBadge(info: ExtensionUpdateInfo, dismissedVersion: string) {
-  if (info.available && info.latest && info.latest !== dismissedVersion) {
-    void chrome.action.setBadgeText({ text: '↑' })
+  const nextText = info.available && info.latest && info.latest !== dismissedVersion ? '↑' : ''
+  if (nextText === lastBadgeText) return
+  lastBadgeText = nextText
+  void chrome.action.setBadgeText({ text: nextText })
+  if (nextText) {
     void chrome.action.setBadgeBackgroundColor({ color: '#10B981' })
-  } else {
-    void chrome.action.setBadgeText({ text: '' })
   }
 }
 
@@ -479,7 +502,7 @@ async function postAgentBridge<T>(port: number, command: string, data: unknown =
   if (!Number.isInteger(port) || port < 1024 || port > 65531) {
     throw new Error('Порт контроллера агента должен быть от 1024 до 65531')
   }
-  const timeoutMs = command === 'install-browser-update' ? 30000 : command === 'status' ? 1500 : 8000
+  const timeoutMs = command === 'install-browser-update' ? 30000 : command === 'status' ? 750 : 6000
   const res = await fetch(`http://127.0.0.1:${port}/browser`, {
     method: 'POST',
     headers: {
@@ -515,15 +538,25 @@ async function probeAgentBridge(configuredPort: number): Promise<AgentProbeResul
 
   let outdated = false
   let outdatedPort: number | null = null
-  for (const candidate of candidates) {
+  const tryPort = async (port: number): Promise<AgentProbeResult | null> => {
     try {
-      const agent = await callAgentBridge(candidate, 'status')
-      return { agent, controlPort: candidate, outdated: false }
+      const agent = await callAgentBridge(port, 'status')
+      return { agent, controlPort: port, outdated: false }
     } catch (err) {
       if (err instanceof BridgeHttpError && (err.status === 401 || err.status === 404)) {
         outdated = true
-        if (outdatedPort === null) outdatedPort = candidate
+        if (outdatedPort === null) outdatedPort = port
       }
+      return null
+    }
+  }
+
+  const first = await tryPort(candidates[0])
+  if (first) return first
+  if (candidates.length > 1) {
+    const rest = await Promise.all(candidates.slice(1).map(tryPort))
+    for (const item of rest) {
+      if (item) return item
     }
   }
   return { agent: null, controlPort: outdatedPort ?? configuredPort, outdated }
@@ -617,6 +650,7 @@ async function clearBrowserProxy() {
     }
     lastAppliedPac = null
     lastAppliedDnr = null
+    void chrome.storage?.session?.remove(['lastAppliedPac', 'lastAppliedDnr']).catch(() => {})
   }
 }
 
@@ -680,6 +714,7 @@ async function apply(state: BrowserState, agent: AgentStatus | null) {
   if (script !== lastAppliedPac) {
     await chrome.proxy.settings.set({ value: { mode: 'pac_script', pacScript: { data: script, mandatory: true } }, scope: 'regular' })
     lastAppliedPac = script
+    void chrome.storage?.session?.set({ lastAppliedPac: script }).catch(() => {})
   }
 
   const active = policy.some(r => r.action === 'BLOCK') ? policy : []
@@ -698,6 +733,7 @@ async function apply(state: BrowserState, agent: AgentStatus | null) {
     const existing = await dnr.getDynamicRules()
     await dnr.updateDynamicRules({ removeRuleIds: existing.map(r => r.id), addRules })
     lastAppliedDnr = dnrKey
+    void chrome.storage?.session?.set({ lastAppliedDnr: dnrKey }).catch(() => {})
   }
 }
 
@@ -1146,14 +1182,16 @@ async function handle(input: Incoming) {
 
     if (state.mode === 'agent') {
       if (!agent) throw new Error(missingAgentMessage())
-      if (mappedAction === 'LOCAL_DIRECT' || mappedAction === 'BLOCK' || mappedAction === 'INHERIT') {
-        const autoGrp = (agent.localGroups ?? []).find(g => g.name.toLowerCase() === AUTO_PROXY_GROUP_NAME.toLowerCase())
-        if (autoGrp && autoGrp.entries.some(e => e.pattern === host)) {
-          const remaining = autoGrp.entries.filter(e => e.pattern !== host)
-          agent = remaining.length
-            ? await callAgentBridge(resolvedControlPort, 'save-local-group', { ...autoGrp, entries: remaining })
-            : await callAgentBridge(resolvedControlPort, 'delete-local-group', { id: autoGrp.id })
-        }
+      for (const grp of [...(agent.localGroups ?? [])]) {
+        const isAutoProxy = grp.name.toLowerCase() === AUTO_PROXY_GROUP_NAME.toLowerCase()
+        const shouldClean = scope === 'local'
+          ? (mappedAction === 'INHERIT' || grp.action !== mappedAction)
+          : (isAutoProxy && mappedAction !== 'PROXY')
+        if (!shouldClean || !grp.id || !grp.entries.some(e => e.pattern === host)) continue
+        const remaining = grp.entries.filter(e => e.pattern !== host)
+        agent = remaining.length
+          ? await callAgentBridge(resolvedControlPort, 'save-local-group', { ...grp, entries: remaining })
+          : await callAgentBridge(resolvedControlPort, 'delete-local-group', { id: grp.id })
       }
       if (scope === 'server') {
         if (!agent.linked) throw new Error('Локальный агент не подключён к серверу')

@@ -201,7 +201,8 @@ pub fn render(raw: &str) -> Result<Value, String> {
         rules.push(rule);
     }
 
-    config["dns"] = build_android_tun_dns(&rules, &direct_hosts, input.profile, input.custom, &core);
+    config["dns"] =
+        build_android_tun_dns(&rules, &direct_hosts, input.profile, input.custom, &core);
     config["route"]["rules"] = Value::Array(rules);
     Ok(
         json!({"config": config, "candidates": generated.candidates.iter()
@@ -219,8 +220,13 @@ fn build_android_tun_dns(
     let mut base_dns = tun_dns(profile, custom, core);
     let mut dns_rules = Vec::new();
     if core.strip_https_dns {
+        let query_types = if core.dns_strategy == "ipv4_only" {
+            json!(["HTTPS", "SVCB", "AAAA"])
+        } else {
+            json!(["HTTPS", "SVCB"])
+        };
         dns_rules.push(json!({
-            "query_type": ["HTTPS", "SVCB"],
+            "query_type": query_types,
             "action": "predefined",
             "rcode": "NOERROR"
         }));
@@ -283,7 +289,11 @@ fn build_android_tun_dns(
     }
 
     base_dns["rules"] = Value::Array(dns_rules);
-    base_dns["final"] = json!(if direct_default { "system" } else { "routed-dns" });
+    base_dns["final"] = json!(if direct_default {
+        "system"
+    } else {
+        "routed-dns"
+    });
     base_dns["reverse_mapping"] = json!(true);
     base_dns
 }
@@ -478,7 +488,10 @@ mod tests {
 
         let ozon_pkg_idx = route_rules
             .iter()
-            .position(|r| r["package_name"] == json!(["ru.ozon.app.android"]) && r["outbound"] == "local-direct")
+            .position(|r| {
+                r["package_name"] == json!(["ru.ozon.app.android"])
+                    && r["outbound"] == "local-direct"
+            })
             .expect("missing Ozon package local-direct rule");
         let global_udp_reject_idx = route_rules
             .iter()
@@ -493,13 +506,16 @@ mod tests {
         assert!(ozon_pkg_idx < global_udp_reject_idx);
 
         assert!(route_rules.iter().any(|r| {
-            r["domain_suffix"] == json!(["youtube.com"]) && r["network"] == "udp" && r["port"] == 443 && r["action"] == "reject"
+            r["domain_suffix"] == json!(["youtube.com"])
+                && r["network"] == "udp"
+                && r["port"] == 443
+                && r["action"] == "reject"
         }));
 
         let dns_rules = cfg["dns"]["rules"].as_array().unwrap();
-        assert!(dns_rules.iter().any(|r| {
-            r["domain_suffix"] == json!(["ozon.ru"]) && r["server"] == "system"
-        }));
+        assert!(dns_rules
+            .iter()
+            .any(|r| { r["domain_suffix"] == json!(["ozon.ru"]) && r["server"] == "system" }));
         assert!(dns_rules.iter().any(|r| {
             r["package_name"] == json!(["ru.ozon.app.android"]) && r["server"] == "system"
         }));
@@ -525,7 +541,11 @@ mod tests {
                 .write_all(cfg.to_string().as_bytes())
                 .unwrap();
             let out = child.wait_with_output().unwrap();
-            assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
         }
     }
 }

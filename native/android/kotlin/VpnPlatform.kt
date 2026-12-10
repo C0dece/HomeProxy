@@ -32,11 +32,16 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 
-internal class VpnPlatform(private val vpn: VpnService) : InvocationHandler {
+internal class VpnPlatform(
+    private val vpn: VpnService,
+    private val onNetworkChanged: ((Boolean) -> Unit)? = null
+) : InvocationHandler {
     private val connectivity = vpn.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
     private val dnsExecutor = Executors.newCachedThreadPool()
+    private val networkLock = Any()
     private var tunnel: ParcelFileDescriptor? = null
     private var callback: ConnectivityManager.NetworkCallback? = null
+    @Volatile private var lastNetworkKey: String? = null
     private val localDns = object : LocalDNSTransport {
         override fun raw(): Boolean = true
 
@@ -44,14 +49,10 @@ internal class VpnPlatform(private val vpn: VpnService) : InvocationHandler {
             ctx.errorCode(2)
         }
 
-        override fun exchange(ctx: ExchangeContext, message: ByteArray) {
-            val net = activePhysicalNetwork()
-            if (net == null) {
-                ctx.errorCode(2)
-                return
-            }
+        private fun queryNetwork(net: Network, message: ByteArray, ctx: ExchangeContext): Int {
             val signal = CancellationSignal()
             val latch = CountDownLatch(1)
+            var status = 2
             ctx.onCancel(Func {
                 signal.cancel()
                 latch.countDown()
@@ -66,8 +67,12 @@ internal class VpnPlatform(private val vpn: VpnService) : InvocationHandler {
                     object : DnsResolver.Callback<ByteArray> {
                         override fun onAnswer(answer: ByteArray, rcode: Int) {
                             try {
-                                if (rcode == 0 && answer.isNotEmpty()) ctx.rawSuccess(answer)
-                                else ctx.errorCode(if (rcode != 0) rcode else 2)
+                                if (rcode == 0 && answer.isNotEmpty()) {
+                                    ctx.rawSuccess(answer)
+                                    status = 0
+                                } else {
+                                    status = if (rcode != 0) rcode else 2
+                                }
                             } finally {
                                 latch.countDown()
                             }
@@ -76,21 +81,38 @@ internal class VpnPlatform(private val vpn: VpnService) : InvocationHandler {
                         override fun onError(error: DnsResolver.DnsException) {
                             try {
                                 val cause = error.cause
-                                if (cause is ErrnoException) ctx.errnoCode(cause.errno)
-                                else ctx.errorCode(2)
+                                status = if (cause is ErrnoException) -cause.errno else 2
                             } finally {
                                 latch.countDown()
                             }
                         }
                     }
                 )
-                if (!latch.await(10, TimeUnit.SECONDS)) {
+                if (!latch.await(6, TimeUnit.SECONDS)) {
                     signal.cancel()
-                    ctx.errorCode(2)
+                    return 2
                 }
             } catch (_: Exception) {
-                ctx.errorCode(2)
+                return 2
             }
+            return status
+        }
+
+        override fun exchange(ctx: ExchangeContext, message: ByteArray) {
+            val candidates = physical()
+            val primary = activePhysicalNetwork(candidates)
+            if (primary == null) {
+                ctx.errorCode(2)
+                return
+            }
+            var code = queryNetwork(primary, message, ctx)
+            if (code == 0) return
+            val fallback = candidates.firstOrNull { it != primary }
+            if (fallback != null) {
+                code = queryNetwork(fallback, message, ctx)
+                if (code == 0) return
+            }
+            if (code < 0) ctx.errnoCode(-code) else ctx.errorCode(code)
         }
     }
     val platform: PlatformInterface = Proxy.newProxyInstance(
@@ -153,34 +175,82 @@ internal class VpnPlatform(private val vpn: VpnService) : InvocationHandler {
         return next.fd
     }
 
-    private fun physical(): List<Network> = connectivity.allNetworks.filter { network ->
-        val capabilities = connectivity.getNetworkCapabilities(network)
-        capabilities?.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN) == true
+    private fun networkScore(network: Network): Int {
+        val caps = connectivity.getNetworkCapabilities(network) ?: return -1
+        if (!caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN) ||
+            !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+        ) {
+            return -1
+        }
+        val link = connectivity.getLinkProperties(network)
+        val iface = link?.interfaceName
+        if (iface.isNullOrEmpty()) return -1
+        val validated = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+        val hasGateway = link.routes.any { it.isDefaultRoute }
+        val transportScore = when {
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) -> 30
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> 20
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> 10
+            else -> 5
+        }
+        return (if (validated) 1000 else 0) + (if (hasGateway) 100 else 0) + transportScore
     }
 
-    private fun activePhysicalNetwork(): Network? {
-        val actual = physical()
-        return connectivity.activeNetwork?.takeIf { it in actual } ?: actual.firstOrNull()
+    private fun physical(): List<Network> = connectivity.allNetworks
+        .mapNotNull { network ->
+            val score = networkScore(network)
+            if (score >= 0) network to score else null
+        }
+        .sortedByDescending { it.second }
+        .map { it.first }
+
+    private fun activePhysicalNetwork(candidates: List<Network> = physical()): Network? {
+        if (candidates.isEmpty()) return null
+        val active = connectivity.activeNetwork
+        if (active != null && active in candidates) {
+            val caps = connectivity.getNetworkCapabilities(active)
+            if (caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) == true) {
+                return active
+            }
+        }
+        return candidates.firstOrNull()
     }
 
     private fun monitor(listener: InterfaceUpdateListener): Any? {
         unmonitor()
         fun publish() {
-            val best = activePhysicalNetwork()
-            val name = best?.let { connectivity.getLinkProperties(it)?.interfaceName }
-            if (best != null && name != null) {
-                val index = JavaInterface.getByName(name)?.index ?: return
-                val metered = connectivity.getNetworkCapabilities(best)
-                    ?.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED) != true
-                listener.updateDefaultInterface(name, index, metered, false)
-                vpn.setUnderlyingNetworks(arrayOf(best))
-            } else {
-                listener.updateDefaultInterface("", -1, false, false)
-                vpn.setUnderlyingNetworks(null)
+            var notifyChanged: Boolean? = null
+            synchronized(networkLock) {
+                try {
+                    val best = activePhysicalNetwork()
+                    val name = best?.let { connectivity.getLinkProperties(it)?.interfaceName }
+                    val index = name?.let { runCatching { JavaInterface.getByName(it)?.index }.getOrNull() }
+                    if (best != null && name != null && index != null) {
+                        val metered = connectivity.getNetworkCapabilities(best)
+                            ?.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED) != true
+                        listener.updateDefaultInterface(name, index, metered, false)
+                        vpn.setUnderlyingNetworks(arrayOf(best))
+                        val key = "${best.networkHandle}:$name"
+                        if (lastNetworkKey != key) {
+                            lastNetworkKey = key
+                            notifyChanged = true
+                        }
+                    } else {
+                        listener.updateDefaultInterface("", -1, false, false)
+                        vpn.setUnderlyingNetworks(null)
+                        if (lastNetworkKey != null) {
+                            lastNetworkKey = null
+                            notifyChanged = false
+                        }
+                    }
+                } catch (_: Exception) {
+                }
             }
+            notifyChanged?.let { onNetworkChanged?.invoke(it) }
         }
         val monitor = object : ConnectivityManager.NetworkCallback() {
             override fun onAvailable(network: Network) = publish()
+            override fun onCapabilitiesChanged(network: Network, capabilities: NetworkCapabilities) = publish()
             override fun onLinkPropertiesChanged(network: Network, properties: android.net.LinkProperties) = publish()
             override fun onLost(network: Network) = publish()
         }
@@ -193,8 +263,11 @@ internal class VpnPlatform(private val vpn: VpnService) : InvocationHandler {
     }
 
     private fun unmonitor(): Any? {
-        callback?.let { connectivity.unregisterNetworkCallback(it) }
+        callback?.let {
+            try { connectivity.unregisterNetworkCallback(it) } catch (_: Exception) { }
+        }
         callback = null
+        lastNetworkKey = null
         return null
     }
 

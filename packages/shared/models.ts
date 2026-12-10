@@ -73,7 +73,8 @@ export const DEFAULT_CORE_SETTINGS: CoreSettings = {
 export function defaultCoreSettings(android = false): CoreSettings {
   return {
     ...DEFAULT_CORE_SETTINGS,
-    tunStack: android ? 'gvisor' : 'mixed'
+    tunStack: android ? 'gvisor' : 'mixed',
+    tcpFastOpen: !android
   }
 }
 

@@ -2,6 +2,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::net::IpAddr;
+use std::path::{Path, PathBuf};
 
 fn default_true() -> bool {
     true
@@ -301,6 +302,7 @@ pub struct Candidate {
 pub struct Generated {
     pub config: Value,
     pub candidates: Vec<Candidate>,
+    pub rule_sets: Vec<(PathBuf, Value)>,
 }
 
 pub fn parse_web(value: &str, allow_http: bool) -> Result<reqwest::Url, String> {
@@ -597,6 +599,7 @@ impl CoreSettings {
     pub fn for_android() -> Self {
         Self {
             tun_stack: "gvisor".into(),
+            tcp_fast_open: false,
             ..Self::default()
         }
     }
@@ -686,6 +689,118 @@ fn apply_dialer_tuning(outbound: &mut Value, core: &CoreSettings) {
     outbound["tcp_fast_open"] = json!(core.tcp_fast_open);
 }
 
+fn effective_action(action: Action, default: Action, has_server_direct: bool) -> Action {
+    let resolved = if action == Action::Auto {
+        if default == Action::Auto {
+            Action::Proxy
+        } else {
+            default
+        }
+    } else {
+        action
+    };
+    match resolved {
+        Action::Inherit => Action::Block,
+        Action::ServerDirect if !has_server_direct => Action::LocalDirect,
+        other => other,
+    }
+}
+
+fn bucket_has_action_conflict(
+    rules: &[&Rule],
+    bucket: &str,
+    default: Action,
+    has_server_direct: bool,
+) -> bool {
+    if rules.len() < 2 {
+        return false;
+    }
+    let first_action = effective_action(rules[0].action, default, has_server_direct);
+    if rules
+        .iter()
+        .all(|r| effective_action(r.action, default, has_server_direct) == first_action)
+    {
+        return false;
+    }
+    match bucket {
+        "domain" => {
+            for (i, a) in rules.iter().enumerate() {
+                let act_a = effective_action(a.action, default, has_server_direct);
+                for b in &rules[i + 1..] {
+                    if a.pattern == b.pattern
+                        && act_a != effective_action(b.action, default, has_server_direct)
+                    {
+                        return true;
+                    }
+                }
+            }
+            false
+        }
+        "suffix" => {
+            for (i, a) in rules.iter().enumerate() {
+                let act_a = effective_action(a.action, default, has_server_direct);
+                for b in &rules[i + 1..] {
+                    if act_a == effective_action(b.action, default, has_server_direct) {
+                        continue;
+                    }
+                    if a.pattern == b.pattern
+                        || (a.pattern.len() > b.pattern.len()
+                            && a.pattern.ends_with(&format!(".{}", b.pattern)))
+                        || (b.pattern.len() > a.pattern.len()
+                            && b.pattern.ends_with(&format!(".{}", a.pattern)))
+                    {
+                        return true;
+                    }
+                }
+            }
+            false
+        }
+        _ => true,
+    }
+}
+
+fn build_rule_set_doc(rules: &[&Rule]) -> Value {
+    if rules.is_empty() {
+        return json!({"version": 2, "rules": []});
+    }
+    let mut domains = Vec::new();
+    let mut suffixes = Vec::new();
+    let mut cidrs = Vec::new();
+    let mut processes = Vec::new();
+    let mut packages = Vec::new();
+    for rule in rules {
+        match rule.kind.as_str() {
+            "domain" => domains.push(rule.pattern.as_str()),
+            "suffix" => suffixes.push(rule.pattern.as_str()),
+            "ip_cidr" => cidrs.push(rule.pattern.as_str()),
+            "process" => processes.push(process_pattern(&rule.pattern)),
+            "package" => packages.push(rule.pattern.as_str()),
+            _ => {}
+        }
+    }
+    let mut entry = serde_json::Map::new();
+    if !domains.is_empty() {
+        entry.insert("domain".into(), json!(domains));
+    }
+    if !suffixes.is_empty() {
+        entry.insert("domain_suffix".into(), json!(suffixes));
+    }
+    if !cidrs.is_empty() {
+        entry.insert("ip_cidr".into(), json!(cidrs));
+    }
+    if !processes.is_empty() {
+        entry.insert("process_path_regex".into(), json!(processes));
+    }
+    if !packages.is_empty() {
+        entry.insert("package_name".into(), json!(packages));
+    }
+    if entry.is_empty() {
+        json!({"version": 2, "rules": []})
+    } else {
+        json!({"version": 2, "rules": [Value::Object(entry)]})
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn assemble_config(
     mut outbounds: Vec<Value>,
@@ -697,6 +812,7 @@ fn assemble_config(
     ports: &Ports,
     secret: &str,
     core: &CoreSettings,
+    rule_set_dir: Option<&Path>,
 ) -> Generated {
     for outbound in &mut outbounds {
         apply_dialer_tuning(outbound, core);
@@ -779,21 +895,93 @@ fn assemble_config(
         entry["inbound"] = json!(inbound);
         rules.push(entry);
     }
-    rules.extend(ordered.iter().filter(|r| !r.locked).filter_map(route_rule));
+    let mut rule_sets = Vec::new();
+    let mut config_rule_sets = Vec::new();
+    if let Some(dir) = rule_set_dir {
+        let mut action_slots: Vec<(Action, &str)> = vec![
+            (Action::Proxy, "proxy"),
+            (Action::LocalDirect, "local-direct"),
+            (Action::Block, "block"),
+        ];
+        if has_server_direct {
+            action_slots.insert(2, (Action::ServerDirect, "server-direct"));
+        }
+        type RuleFilter = (&'static str, fn(&Rule) -> bool);
+        let scopes: [RuleFilter; 3] = [
+            ("local", |r| r.id.is_empty()),
+            ("personal", |r| !r.id.is_empty() && !r.user_id.is_empty()),
+            ("remote", |r| !r.id.is_empty() && r.user_id.is_empty()),
+        ];
+        let buckets: [RuleFilter; 4] = [
+            ("proc", |r| matches!(r.kind.as_str(), "process" | "package")),
+            ("domain", |r| r.kind == "domain"),
+            ("ip", |r| r.kind == "ip_cidr"),
+            ("suffix", |r| r.kind == "suffix"),
+        ];
+        for (scope_name, scope_match) in scopes {
+            for (bucket_name, bucket_match) in buckets {
+                let bucket_rules: Vec<&Rule> = ordered
+                    .iter()
+                    .filter(|r| !r.locked && scope_match(r) && bucket_match(r))
+                    .collect();
+                if bucket_has_action_conflict(
+                    &bucket_rules,
+                    bucket_name,
+                    default,
+                    has_server_direct,
+                ) {
+                    rules.extend(bucket_rules.into_iter().filter_map(route_rule));
+                    continue;
+                }
+                for (slot_action, action_slug) in &action_slots {
+                    let matching: Vec<&Rule> = bucket_rules
+                        .iter()
+                        .copied()
+                        .filter(|r| {
+                            effective_action(r.action, default, has_server_direct) == *slot_action
+                        })
+                        .collect();
+                    let tag = format!("hp-rs-{scope_name}-{bucket_name}-{action_slug}");
+                    let path = dir.join(format!("{tag}.json"));
+                    let doc = build_rule_set_doc(&matching);
+                    config_rule_sets.push(json!({
+                        "type": "local",
+                        "tag": tag,
+                        "format": "source",
+                        "path": path.to_string_lossy(),
+                    }));
+                    rule_sets.push((path, doc));
+                    let mut entry = route(*slot_action, default);
+                    entry["rule_set"] = json!([tag]);
+                    rules.push(entry);
+                }
+            }
+        }
+    } else {
+        rules.extend(ordered.iter().filter(|r| !r.locked).filter_map(route_rule));
+    }
     rules.push(route(default, Action::Proxy));
     let mut dns = json!({"servers": [{"type": "local", "tag": "system"}], "cache_capacity": core.dns_cache_capacity});
     if core.dns_strategy != "auto" {
         dns["strategy"] = json!(core.dns_strategy);
+    }
+    let mut route_obj = json!({"rules": rules, "default_domain_resolver": "system"});
+    if !config_rule_sets.is_empty() {
+        route_obj["rule_set"] = Value::Array(config_rule_sets);
     }
     let config = json!({
         "log": {"disabled": true},
         "inbounds": inbounds,
         "outbounds": outbounds,
         "dns": dns,
-        "route": {"rules": rules, "default_domain_resolver": "system"},
+        "route": route_obj,
         "experimental": {"clash_api": {"external_controller": format!("127.0.0.1:{}", ports.control), "secret": secret}}
     });
-    Generated { config, candidates }
+    Generated {
+        config,
+        candidates,
+        rule_sets,
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -806,6 +994,31 @@ pub fn generate(
     ports: &Ports,
     secret: &str,
     core: &CoreSettings,
+) -> Generated {
+    generate_with_rule_sets(
+        remote,
+        local_groups,
+        local,
+        profile,
+        custom,
+        ports,
+        secret,
+        core,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn generate_with_rule_sets(
+    remote: &Configuration,
+    local_groups: &[ServiceGroup],
+    local: &[Rule],
+    profile: Profile,
+    custom: Action,
+    ports: &Ports,
+    secret: &str,
+    core: &CoreSettings,
+    rule_set_dir: Option<&Path>,
 ) -> Generated {
     let mut outbounds = vec![
         json!({"type": "direct", "tag": "local-direct"}),
@@ -840,7 +1053,16 @@ pub fn generate(
     }
     let ordered = effective_rules(&remote.rules, &remote.groups, local_groups, local);
     assemble_config(
-        outbounds, candidates, true, ordered, profile, custom, ports, secret, core,
+        outbounds,
+        candidates,
+        true,
+        ordered,
+        profile,
+        custom,
+        ports,
+        secret,
+        core,
+        rule_set_dir,
     )
 }
 
@@ -854,6 +1076,31 @@ pub fn generate_custom(
     ports: &Ports,
     secret: &str,
     core: &CoreSettings,
+) -> Generated {
+    generate_custom_with_rule_sets(
+        custom_proxy,
+        local_groups,
+        local,
+        profile,
+        custom,
+        ports,
+        secret,
+        core,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn generate_custom_with_rule_sets(
+    custom_proxy: &CustomProxy,
+    local_groups: &[ServiceGroup],
+    local: &[Rule],
+    profile: Profile,
+    custom: Action,
+    ports: &Ports,
+    secret: &str,
+    core: &CoreSettings,
+    rule_set_dir: Option<&Path>,
 ) -> Generated {
     let tag = "custom-0".to_string();
     let proto = custom_proxy.protocol.to_uppercase();
@@ -924,7 +1171,16 @@ pub fn generate_custom(
     }];
     let ordered = effective_rules(&[], &[], local_groups, local);
     assemble_config(
-        outbounds, candidates, false, ordered, profile, custom, ports, secret, core,
+        outbounds,
+        candidates,
+        false,
+        ordered,
+        profile,
+        custom,
+        ports,
+        secret,
+        core,
+        rule_set_dir,
     )
 }
 
@@ -1349,5 +1605,188 @@ mod tests {
                 String::from_utf8_lossy(&result.stderr)
             );
         }
+    }
+
+    #[test]
+    fn rule_sets_keep_main_config_identical_across_rule_additions_and_pass_sing_box() {
+        let dir = tempfile::tempdir().unwrap();
+        let remote = Configuration {
+            client_updates_paused: false,
+            can_edit_global: false,
+            api: 1,
+            device_id: "dev1".into(),
+            revision: 1,
+            rules: vec![],
+            groups: vec![],
+            home: ServerEndpoint {
+                host: "127.0.0.1".into(),
+                port: 8443,
+                id: "11111111-1111-1111-1111-111111111111".into(),
+                direct_id: "22222222-2222-2222-2222-222222222222".into(),
+                server_name: "localhost".into(),
+                public_key: "jNXHt1yRo0vDuchQlIP6Z0ZvjT3KtzVI-T4E7RoLJS0".into(),
+                short_id: "0123456789abcdef".into(),
+            },
+            proxies: vec![],
+            probe_url: "http://127.0.0.1:80/probe".into(),
+        };
+        let ports = Ports {
+            proxy: 17770,
+            probe: 17775,
+            control: 17776,
+            listen: ProxyListen::default(),
+        };
+        let before = generate_with_rule_sets(
+            &remote,
+            &[],
+            &[],
+            Profile::Auto,
+            Action::Proxy,
+            &ports,
+            "secret",
+            &CoreSettings::default(),
+            Some(dir.path()),
+        );
+        let after = generate_with_rule_sets(
+            &remote,
+            &[],
+            &[
+                Rule {
+                    id: String::new(),
+                    user_id: String::new(),
+                    kind: "suffix".into(),
+                    pattern: "example.com".into(),
+                    action: Action::Proxy,
+                    enabled: true,
+                    locked: false,
+                    revision: 0,
+                },
+                Rule {
+                    id: String::new(),
+                    user_id: String::new(),
+                    kind: "domain".into(),
+                    pattern: "api.local".into(),
+                    action: Action::LocalDirect,
+                    enabled: true,
+                    locked: false,
+                    revision: 0,
+                },
+            ],
+            Profile::Auto,
+            Action::Proxy,
+            &ports,
+            "secret",
+            &CoreSettings::default(),
+            Some(dir.path()),
+        );
+        assert_eq!(before.config, after.config);
+        assert_ne!(before.rule_sets, after.rule_sets);
+        for (path, doc) in &after.rule_sets {
+            std::fs::write(path, serde_json::to_vec(doc).unwrap()).unwrap();
+        }
+        let suffix_proxy = after
+            .rule_sets
+            .iter()
+            .find(|(p, _)| p.file_name().unwrap() == "hp-rs-local-suffix-proxy.json")
+            .unwrap();
+        assert_eq!(
+            suffix_proxy.1["rules"][0]["domain_suffix"],
+            json!(["example.com"])
+        );
+
+        let binary = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../.tools/sing-box-1.14.4-windows-amd64/sing-box.exe");
+        if cfg!(windows) && binary.exists() {
+            let mut child = Command::new(&binary)
+                .args(["check", "-c", "stdin"])
+                .stdin(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            child
+                .stdin
+                .take()
+                .unwrap()
+                .write_all(after.config.to_string().as_bytes())
+                .unwrap();
+            let result = child.wait_with_output().unwrap();
+            assert!(
+                result.status.success(),
+                "{}",
+                String::from_utf8_lossy(&result.stderr)
+            );
+        }
+    }
+
+    #[test]
+    fn overlapping_suffixes_with_different_actions_fall_back_inline_in_specificity_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let remote = Configuration {
+            client_updates_paused: false,
+            can_edit_global: false,
+            api: 1,
+            device_id: "dev1".into(),
+            revision: 1,
+            rules: vec![],
+            groups: vec![],
+            home: ServerEndpoint {
+                host: "127.0.0.1".into(),
+                port: 8443,
+                id: "11111111-1111-1111-1111-111111111111".into(),
+                direct_id: "22222222-2222-2222-2222-222222222222".into(),
+                server_name: "localhost".into(),
+                public_key: "jNXHt1yRo0vDuchQlIP6Z0ZvjT3KtzVI-T4E7RoLJS0".into(),
+                short_id: "0123456789abcdef".into(),
+            },
+            proxies: vec![],
+            probe_url: "http://127.0.0.1:80/probe".into(),
+        };
+        let generated = generate_with_rule_sets(
+            &remote,
+            &[],
+            &[
+                Rule {
+                    id: String::new(),
+                    user_id: String::new(),
+                    kind: "suffix".into(),
+                    pattern: "example.com".into(),
+                    action: Action::Proxy,
+                    enabled: true,
+                    locked: false,
+                    revision: 0,
+                },
+                Rule {
+                    id: String::new(),
+                    user_id: String::new(),
+                    kind: "suffix".into(),
+                    pattern: "sub.example.com".into(),
+                    action: Action::LocalDirect,
+                    enabled: true,
+                    locked: false,
+                    revision: 0,
+                },
+            ],
+            Profile::Auto,
+            Action::Proxy,
+            &Ports {
+                proxy: 17770,
+                probe: 17775,
+                control: 17776,
+                listen: ProxyListen::default(),
+            },
+            "secret",
+            &CoreSettings::default(),
+            Some(dir.path()),
+        );
+        let rules = generated.config["route"]["rules"].as_array().unwrap();
+        let sub_idx = rules
+            .iter()
+            .position(|r| r["domain_suffix"] == json!(["sub.example.com"]))
+            .unwrap();
+        let root_idx = rules
+            .iter()
+            .position(|r| r["domain_suffix"] == json!(["example.com"]))
+            .unwrap();
+        assert!(sub_idx < root_idx);
     }
 }

@@ -45,7 +45,7 @@ fn run() -> Result<(), String> {
             Some("--proxy-port") => proxy_port = number(value(&mut args)?)?,
             Some("--probe-seconds") => seconds = u64::from(number(value(&mut args)?)?),
             Some("--allow-loopback-http") => dev = true,
-            Some("--tun") if mode == "serve" => tun = true,
+            Some("--tun") if mode == "serve" || mode == "service" => tun = true,
             Some("--handoff-tun") if mode == "serve" => handoff = true,
             Some("--tun-strict") if mode == "serve" => {
                 tun = true;
@@ -93,6 +93,24 @@ fn run() -> Result<(), String> {
             tun,
             strict,
             handoff,
+            service_mode: false,
+            stop_signal: None,
+            on_ready: None,
+        }),
+        #[cfg(windows)]
+        "service" => homeproxy_agent::windows_service::run_service(Options {
+            directory,
+            binary,
+            port,
+            proxy_port,
+            allow_loopback_http: dev,
+            probe_seconds: seconds,
+            tun: true,
+            strict,
+            handoff: false,
+            service_mode: true,
+            stop_signal: None,
+            on_ready: None,
         }),
         "ctl" => {
             println!("{}", control(&directory, port, &command, &data)?);

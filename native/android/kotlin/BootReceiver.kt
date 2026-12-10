@@ -16,7 +16,11 @@ class BootReceiver : BroadcastReceiver() {
                     MobileRuntime.isReady(saved) &&
                     VpnService.prepare(context) == null
                 ) {
-                    context.startForegroundService(Intent(context, HomeProxyVpnService::class.java))
+                    val intentService = Intent(context, HomeProxyVpnService::class.java)
+                    if (saved.optString("routingMode", "off") == "off") {
+                        intentService.action = HomeProxyVpnService.ACTION_MODE_RULES
+                    }
+                    context.startForegroundService(intentService)
                 }
             } catch (_: Exception) {
             } finally {

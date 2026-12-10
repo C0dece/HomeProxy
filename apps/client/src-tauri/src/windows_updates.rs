@@ -888,10 +888,24 @@ async fn resume_controller() -> Result<(), String> {
         return Ok(());
     }
     let mode = fs::read_to_string(&marker).unwrap_or_default();
-    let want_tun = mode.trim() == "tun" || crate::windows_autostart::load_settings().tun_enabled;
-    super::start_agent().await?;
-    if want_tun && super::windows_mode::tun_task_installed() {
-        let _ = tauri::async_runtime::spawn_blocking(|| super::windows_mode::switch(true)).await;
+    let mode = mode.trim();
+    let want_service = mode == "service" || super::windows_mode::agent_service_installed();
+    let want_tun = mode == "tun" || crate::windows_autostart::load_settings().tun_enabled;
+    if want_service && want_tun {
+        if !tauri::async_runtime::spawn_blocking(super::windows_mode::start_agent_service)
+            .await
+            .ok()
+            .and_then(|r| r.ok())
+            .unwrap_or(false)
+        {
+            super::start_agent().await?;
+        }
+    } else {
+        super::start_agent().await?;
+        if want_tun && super::windows_mode::tun_task_installed() {
+            let _ =
+                tauri::async_runtime::spawn_blocking(|| super::windows_mode::switch(true)).await;
+        }
     }
     match fs::remove_file(marker) {
         Ok(()) => Ok(()),
@@ -901,11 +915,17 @@ async fn resume_controller() -> Result<(), String> {
 }
 
 fn stop_controller() -> Result<bool, String> {
+    let directory = default_dir()?;
+    if super::windows_mode::agent_service_running() {
+        fs::write(resume_marker(&directory), "service")
+            .map_err(|_| "Не удалось сохранить запуск службы после обновления")?;
+        super::windows_mode::stop_agent_service()?;
+        return Ok(true);
+    }
     let address = SocketAddr::from((Ipv4Addr::LOCALHOST, CONTROL_PORT));
     if TcpStream::connect_timeout(&address, Duration::from_millis(200)).is_err() {
         return Ok(false);
     }
-    let directory = default_dir()?;
     let status = control(&directory, CONTROL_PORT, "status", &Value::Null)?;
     if status["strict"] == true {
         return Err("Отключите строгий режим перед обновлением Windows".into());

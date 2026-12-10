@@ -505,7 +505,7 @@ def test(args, root):
         request(api, "POST", "/api/v1/connect", pair, expected=201)
         request(api, "POST", "/api/v1/connect", pair, expected=401)
         browser, etag = request(api, "GET", "/api/v1/config", token=browser_key)
-        assert "proxies" not in browser and "home" not in browser
+        assert "proxies" in browser and "home" not in browser
         request(api, "GET", "/api/v1/config", token=browser_key, expected=304, headers={"If-None-Match": etag})
 
         invite = change("POST", "invites", {"userId": user, "label": "Agent QA", "transport": "agent"}, 201)

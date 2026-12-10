@@ -14,6 +14,7 @@ import app.tauri.plugin.Invoke
 import app.tauri.plugin.JSObject
 import app.tauri.plugin.Plugin
 import org.json.JSONObject
+import java.util.concurrent.Executors
 
 @InvokeArg
 class MobileCommand {
@@ -23,6 +24,9 @@ class MobileCommand {
 
 @TauriPlugin
 class HomeProxyPlugin(private val activity: Activity) : Plugin(activity) {
+    private val waitExecutor = Executors.newCachedThreadPool()
+    @Volatile private var pendingPermissionGen = 0L
+
     @Command
     fun execute(invoke: Invoke) {
         val request = invoke.parseArgs(MobileCommand::class.java)
@@ -32,16 +36,36 @@ class HomeProxyPlugin(private val activity: Activity) : Plugin(activity) {
             update(invoke, request.command, args)
             return
         }
+        val modeGen = if (request.command == "enable" || request.command == "quick-mode") {
+            MobileRuntime.nextGeneration()
+        } else {
+            0L
+        }
         MobileRuntime.worker.execute {
             try {
-                if (request.command == "enable" && args.getBoolean("enabled")) {
-                    MobileRuntime.requireReady(app)
-                    activity.runOnUiThread {
-                        val approval = VpnService.prepare(activity)
-                        if (approval == null) startVpn(invoke)
-                        else startActivityForResult(invoke, approval, "vpnPermission")
+                if (request.command == "enable" && args.optBoolean("enabled")) {
+                    if (modeGen != MobileRuntime.currentGeneration()) {
+                        invoke.resolve(JSObject(MobileRuntime.status(app).toString()))
+                        return@execute
+                    }
+                    MobileRuntime.command(app, "enable", args)
+                    if (MobileRuntime.isVpnRunning()) {
+                        invoke.resolve(JSObject(MobileRuntime.status(app).toString()))
+                    } else {
+                        activity.runOnUiThread {
+                            val approval = VpnService.prepare(activity)
+                            if (approval == null) startVpn(invoke, modeGen)
+                            else {
+                                pendingPermissionGen = modeGen
+                                startActivityForResult(invoke, approval, "vpnPermission")
+                            }
+                        }
                     }
                 } else if (request.command == "quick-mode" && args.optString("mode") != "off") {
+                    if (modeGen != MobileRuntime.currentGeneration()) {
+                        invoke.resolve(JSObject(MobileRuntime.status(app).toString()))
+                        return@execute
+                    }
                     MobileRuntime.requireReady(app)
                     MobileRuntime.applyQuickMode(app, args)
                     if (MobileRuntime.isVpnRunning()) {
@@ -49,10 +73,19 @@ class HomeProxyPlugin(private val activity: Activity) : Plugin(activity) {
                     } else {
                         activity.runOnUiThread {
                             val approval = VpnService.prepare(activity)
-                            if (approval == null) startVpn(invoke)
-                            else startActivityForResult(invoke, approval, "vpnPermission")
+                            if (approval == null) startVpn(invoke, modeGen)
+                            else {
+                                pendingPermissionGen = modeGen
+                                startActivityForResult(invoke, approval, "vpnPermission")
+                            }
                         }
                     }
+                } else if (request.command == "quick-mode" || request.command == "enable") {
+                    if (modeGen != MobileRuntime.currentGeneration()) {
+                        invoke.resolve(JSObject(MobileRuntime.status(app).toString()))
+                        return@execute
+                    }
+                    invoke.resolve(JSObject(MobileRuntime.command(app, request.command, args).toString()))
                 } else if (request.command == "vpn-settings") {
                     activity.runOnUiThread {
                         try {
@@ -114,21 +147,48 @@ class HomeProxyPlugin(private val activity: Activity) : Plugin(activity) {
 
     @ActivityCallback
     fun vpnPermission(invoke: Invoke, result: ActivityResult) {
-        if (result.resultCode == Activity.RESULT_OK) startVpn(invoke)
-        else invoke.reject("Android не разрешил подключение VPN")
-    }
-
-    private fun startVpn(invoke: Invoke) {
-        try {
-            activity.startForegroundService(Intent(activity, HomeProxyVpnService::class.java))
+        val gen = pendingPermissionGen
+        if (result.resultCode == Activity.RESULT_OK) {
+            startVpn(invoke, gen)
+        } else {
+            val app = activity.applicationContext
             MobileRuntime.worker.execute {
                 try {
-                    invoke.resolve(JSObject(MobileRuntime.status(activity).toString()))
+                    if (!MobileRuntime.isAlwaysOnVpn()) {
+                        MobileRuntime.applyQuickModeSafe(app, "off")
+                    }
+                } catch (_: Exception) {
+                }
+            }
+            invoke.reject("Android не разрешил подключение VPN")
+        }
+    }
+
+    private fun startVpn(invoke: Invoke, expectedGen: Long) {
+        val app = activity.applicationContext
+        if (expectedGen != MobileRuntime.currentGeneration() || MobileRuntime.isOffDesired(app)) {
+            MobileRuntime.worker.execute {
+                try {
+                    invoke.resolve(JSObject(MobileRuntime.status(app).toString()))
+                } catch (_: Exception) {
+                    invoke.reject("Не удалось проверить состояние VPN")
+                }
+            }
+            return
+        }
+        try {
+            MobileRuntime.markStarting(true)
+            activity.startForegroundService(Intent(activity, HomeProxyVpnService::class.java))
+            waitExecutor.execute {
+                try {
+                    MobileRuntime.awaitEngineReady(app, expectedGen, 4500L)
+                    invoke.resolve(JSObject(MobileRuntime.status(app).toString()))
                 } catch (_: Exception) {
                     invoke.reject("Не удалось проверить состояние VPN")
                 }
             }
         } catch (_: Exception) {
+            MobileRuntime.markStarting(false)
             invoke.reject("Не удалось запустить VPN")
         }
     }

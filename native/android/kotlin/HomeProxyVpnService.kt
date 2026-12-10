@@ -20,6 +20,7 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 
 class HomeProxyVpnService : VpnService(), CommandServerHandler {
     companion object {
@@ -38,7 +39,13 @@ class HomeProxyVpnService : VpnService(), CommandServerHandler {
         var count: Int
     )
 
-    private val platform by lazy { VpnPlatform(this) }
+    private val platform by lazy {
+        VpnPlatform(this) { hasNet ->
+            if (hasNet && connected) {
+                triggerProbeNow()
+            }
+        }
+    }
     private var core: CommandServer? = null
     private var ticker: ScheduledFuture<*>? = null
     private var started = false
@@ -55,21 +62,24 @@ class HomeProxyVpnService : VpnService(), CommandServerHandler {
     @Volatile private var probeTimeoutMs = 4_500L
     @Volatile private var probeThreshold = 3
     @Volatile private var lastProbeAt = 0L
+    private val probing = AtomicBoolean(false)
     private val health = ConcurrentHashMap<String, Int>()
     private val failures = ConcurrentHashMap<String, Int>()
     private val latencies = ConcurrentHashMap<String, Long>()
     private val recentDomains = LinkedHashMap<String, RecentDomain>()
-    private val probes = Executors.newFixedThreadPool(4)
-    internal var connected = false
+    private val probeCoordinator = Executors.newSingleThreadExecutor()
+    private val probes = Executors.newCachedThreadPool()
+    @Volatile internal var connected = false
         private set
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        if (intent == null && !isAlwaysOn) {
+        if (intent == null && !isAlwaysOn && !MobileRuntime.shouldAutoResume(this)) {
             stopSelf(startId)
             return START_NOT_STICKY
         }
         val action = intent?.action
         if (action == ACTION_MODE_OFF && !isAlwaysOn) {
+            MobileRuntime.nextGeneration()
             MobileRuntime.worker.execute {
                 try {
                     MobileRuntime.applyQuickMode(this, "off")
@@ -82,17 +92,19 @@ class HomeProxyVpnService : VpnService(), CommandServerHandler {
         if (!started) {
             started = true
             MobileRuntime.worker.execute {
-                MobileRuntime.started(this)
                 if (action == ACTION_MODE_RULES) MobileRuntime.applyQuickModeSafe(this, "rules")
                 else if (action == ACTION_MODE_ALL) MobileRuntime.applyQuickModeSafe(this, "all")
+                MobileRuntime.started(this)
             }
             ticker = MobileRuntime.worker.scheduleWithFixedDelay({ MobileRuntime.tick(this) }, 5, 5, TimeUnit.SECONDS)
         } else if (action == ACTION_MODE_RULES) {
+            MobileRuntime.nextGeneration()
             MobileRuntime.worker.execute { MobileRuntime.applyQuickModeSafe(this, "rules") }
         } else if (action == ACTION_MODE_ALL) {
+            MobileRuntime.nextGeneration()
             MobileRuntime.worker.execute { MobileRuntime.applyQuickModeSafe(this, "all") }
         }
-        return if (isAlwaysOn) START_STICKY else START_NOT_STICKY
+        return if (isAlwaysOn || MobileRuntime.shouldAutoResume(this)) START_STICKY else START_NOT_STICKY
     }
 
     private fun actionIntent(action: String, requestCode: Int, title: String): Notification.Action {
@@ -134,6 +146,8 @@ class HomeProxyVpnService : VpnService(), CommandServerHandler {
         val configObj = plan.getJSONObject("config")
         val config = configObj.toString()
         Libbox.checkConfig(config)
+        val prevSelected = selected
+        val prevHealthy = prevSelected != null && (health[prevSelected] ?: 0) > 0
         val service = core ?: createCore()
         service.startOrReloadService(config, OverrideOptions())
         candidates = plan.getJSONArray("candidates")
@@ -148,13 +162,31 @@ class HomeProxyVpnService : VpnService(), CommandServerHandler {
             state.optJSONObject("remote")?.str("probeUrl")?.takeIf { it.isNotEmpty() }
                 ?: "https://cp.cloudflare.com/generate_204"
         }
+        val candidateTags = (0 until candidates.length()).map { candidates.getJSONObject(it).getString("tag") }
+        val manual = manualSelected
+        val initialTag = when {
+            prevHealthy && prevSelected in candidateTags -> prevSelected
+            manual != null && manual in candidateTags -> manual
+            else -> candidateTags.firstOrNull()
+        }
         health.clear()
         failures.clear()
         latencies.clear()
-        selected = null
+        if (initialTag != null) {
+            try {
+                MobileRuntime.select(controlPort, initialTag, secret)
+                selected = initialTag
+                health[initialTag] = 1
+            } catch (_: Exception) {
+                selected = null
+            }
+        } else {
+            selected = null
+        }
         connected = true
-        probe()
+        lastProbeAt = 0L
         showNotification()
+        triggerProbeNow()
     }
 
     private fun createCore(): CommandServer {
@@ -181,60 +213,82 @@ class HomeProxyVpnService : VpnService(), CommandServerHandler {
         selected = tag
     }
 
+    internal fun triggerProbeNow() {
+        if (!connected) return
+        lastProbeAt = 0L
+        if (!probeCoordinator.isShutdown) {
+            probeCoordinator.execute {
+                try {
+                    probe()
+                } catch (_: Exception) {
+                }
+            }
+        }
+    }
+
     internal fun maybeProbe() {
         if (!connected) return
-        val activeFailCount = selected?.let { failures[it] ?: 0 } ?: 0
-        val interval = if (activeFailCount in 1 until probeThreshold) 3_000L else probeIntervalMs
+        val currentTag = selected
+        val activeFailCount = currentTag?.let { failures[it] ?: 0 } ?: 0
+        val degraded = (currentTag == null && candidates.length() > 0) || activeFailCount > 0
+        val interval = if (degraded) 3_000L else probeIntervalMs
         val now = android.os.SystemClock.elapsedRealtime()
         if (now - lastProbeAt >= interval) {
-            probe()
+            triggerProbeNow()
         }
     }
 
     internal fun probe() {
         if (!connected) return
-        lastProbeAt = android.os.SystemClock.elapsedRealtime()
-        val tags = (0 until candidates.length()).map { candidates.getJSONObject(it).getString("tag") }
-        val all = if (hasServerDirect) tags + "server-direct" else tags
-        val threshold = probeThreshold.coerceIn(1, 10)
-        val waitMs = (probeTimeoutMs + 1500L).coerceAtLeast(3000L)
-        val results = probes.invokeAll(all.map { tag ->
-            Callable {
-                val started = System.nanoTime()
-                val ok = MobileRuntime.testRoute(probeUrl, probePort, tag, secret, probeTimeoutMs)
-                val ms = ((System.nanoTime() - started) / 1_000_000L).coerceAtLeast(1L)
-                ok to ms
-            }
-        }, waitMs, TimeUnit.MILLISECONDS)
-        all.zip(results).forEach { (tag, result) ->
-            val pair = if (!result.isCancelled) result.get() else (false to 0L)
-            val available = pair.first
-            if (available) {
-                failures[tag] = 0
-                health[tag] = minOf(2, (health[tag] ?: 0) + 1)
-                latencies[tag] = pair.second
-            } else {
-                val fail = (failures[tag] ?: 0) + 1
-                failures[tag] = fail
-                val prevHealth = health[tag] ?: 0
-                if (fail >= threshold || prevHealth == 0) {
-                    health[tag] = 0
-                    latencies.remove(tag)
+        if (!probing.compareAndSet(false, true)) return
+        try {
+            lastProbeAt = android.os.SystemClock.elapsedRealtime()
+            val tags = (0 until candidates.length()).map { candidates.getJSONObject(it).getString("tag") }
+            val all = if (hasServerDirect) tags + "server-direct" else tags
+            if (all.isEmpty()) return
+            val threshold = probeThreshold.coerceIn(1, 10)
+            val waitMs = (probeTimeoutMs + 1500L).coerceAtLeast(3000L)
+            val results = probes.invokeAll(all.map { tag ->
+                Callable {
+                    val started = System.nanoTime()
+                    val ok = MobileRuntime.testRoute(probeUrl, probePort, tag, secret, probeTimeoutMs)
+                    val ms = ((System.nanoTime() - started) / 1_000_000L).coerceAtLeast(1L)
+                    ok to ms
+                }
+            }, waitMs, TimeUnit.MILLISECONDS)
+            if (!connected) return
+            all.zip(results).forEach { (tag, result) ->
+                val pair = if (!result.isCancelled) runCatching { result.get() }.getOrDefault(false to 0L) else (false to 0L)
+                val available = pair.first
+                if (available) {
+                    failures[tag] = 0
+                    health[tag] = minOf(2, (health[tag] ?: 0) + 1)
+                    latencies[tag] = pair.second
+                } else {
+                    val fail = (failures[tag] ?: 0) + 1
+                    failures[tag] = fail
+                    val prevHealth = health[tag] ?: 0
+                    if (fail >= threshold || prevHealth == 0) {
+                        health[tag] = 0
+                        latencies.remove(tag)
+                    }
                 }
             }
-        }
-        serverDirect = (health["server-direct"] ?: 0) > 0 && (failures["server-direct"] ?: 0) < threshold
-        val currentGood = selected?.let { (health[it] ?: 0) > 0 && (failures[it] ?: 0) < threshold } == true
-        val minimum = if (currentGood) 2 else 1
-        val manualBest = manualSelected?.takeIf { tag ->
-            tags.contains(tag) && (health[tag] ?: 0) > 0 && (failures[tag] ?: 0) < threshold
-        }
-        val next = manualBest ?: tags.firstOrNull {
-            (it == selected && currentGood) || ((health[it] ?: 0) >= minimum && (failures[it] ?: 0) == 0)
-        }
-        if (next != selected) {
-            MobileRuntime.select(controlPort, next ?: "unavailable", secret)
-            selected = next
+            serverDirect = (health["server-direct"] ?: 0) > 0 && (failures["server-direct"] ?: 0) < threshold
+            val currentGood = selected?.let { (health[it] ?: 0) > 0 && (failures[it] ?: 0) < threshold } == true
+            val minimum = if (currentGood) 2 else 1
+            val manualBest = manualSelected?.takeIf { tag ->
+                tags.contains(tag) && (health[tag] ?: 0) > 0 && (failures[tag] ?: 0) < threshold
+            }
+            val next = manualBest ?: tags.firstOrNull {
+                (it == selected && currentGood) || ((health[it] ?: 0) >= minimum && (failures[it] ?: 0) == 0)
+            }
+            if (next != selected) {
+                MobileRuntime.select(controlPort, next ?: "unavailable", secret)
+                selected = next
+            }
+        } finally {
+            probing.set(false)
         }
     }
 
@@ -330,6 +384,7 @@ class HomeProxyVpnService : VpnService(), CommandServerHandler {
         ticker?.cancel(false)
         MobileRuntime.worker.execute {
             MobileRuntime.stopped(this)
+            probeCoordinator.shutdownNow()
             probes.shutdownNow()
         }
         super.onDestroy()

@@ -407,7 +407,10 @@ pub fn install_browser_extension_update(
         if let Ok(exe) = std::env::current_exe() {
             if let Some(exe_dir) = exe.parent() {
                 let sibling = exe_dir.join("browser-extension");
-                if sibling != dest && sibling.is_dir() && extract_zip_safely(&zip_bytes, &sibling).is_ok() {
+                if sibling != dest
+                    && sibling.is_dir()
+                    && extract_zip_safely(&zip_bytes, &sibling).is_ok()
+                {
                     sanitize_unpacked_extension_dir(&sibling);
                 }
             }

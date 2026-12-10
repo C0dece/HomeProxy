@@ -100,6 +100,33 @@ fn build_regular_tun_dns(
         {
             continue;
         }
+        if let Some(rule_sets) = rule.get("rule_set") {
+            let is_dns_bucket = rule_sets.as_array().is_some_and(|arr| {
+                arr.iter().any(|tag| {
+                    tag.as_str()
+                        .is_some_and(|t| t.contains("-domain-") || t.contains("-suffix-"))
+                })
+            });
+            if !is_dns_bucket {
+                continue;
+            }
+            let mut dns_rule = match rule["action"].as_str() {
+                Some("reject") => json!({"action": "reject"}),
+                Some("route") => {
+                    let server = match rule["outbound"].as_str() {
+                        Some("local-direct") => "bootstrap-dns",
+                        Some("selected-proxy") => "proxy-dns",
+                        Some("server-direct") if has_server_direct => "server-dns",
+                        _ => continue,
+                    };
+                    json!({"action": "route", "server": server})
+                }
+                _ => continue,
+            };
+            dns_rule["rule_set"] = rule_sets.clone();
+            dns_rules.push(dns_rule);
+            continue;
+        }
         let has_domain = rule.get("domain").is_some();
         let has_suffix = rule.get("domain_suffix").is_some();
         if !has_domain && !has_suffix {
@@ -783,5 +810,103 @@ mod tests {
             "    DNS servers configured through DHCP:  1.1.1.1\n",
         );
         assert_eq!(parse_conflicting_tun_dns(en_homeproxy_only), None);
+    }
+
+    #[test]
+    fn windows_tun_regular_mode_maps_rule_sets_into_dns_and_passes_core_validation() {
+        let dir = tempfile::tempdir().unwrap();
+        let remote = crate::policy::Configuration {
+            client_updates_paused: false,
+            can_edit_global: false,
+            api: 1,
+            device_id: "dev1".into(),
+            revision: 1,
+            rules: vec![],
+            groups: vec![],
+            home: crate::policy::ServerEndpoint {
+                host: "127.0.0.1".into(),
+                port: 8443,
+                id: "11111111-1111-1111-1111-111111111111".into(),
+                direct_id: "22222222-2222-2222-2222-222222222222".into(),
+                server_name: "localhost".into(),
+                public_key: "jNXHt1yRo0vDuchQlIP6Z0ZvjT3KtzVI-T4E7RoLJS0".into(),
+                short_id: "0123456789abcdef".into(),
+            },
+            proxies: vec![],
+            probe_url: "http://127.0.0.1:80/probe".into(),
+        };
+        let mut generated = crate::policy::generate_with_rule_sets(
+            &remote,
+            &[],
+            &[],
+            Profile::Auto,
+            Action::Proxy,
+            &crate::policy::Ports {
+                proxy: 17770,
+                probe: 17775,
+                control: 17776,
+                listen: crate::policy::ProxyListen::default(),
+            },
+            "secret",
+            &CoreSettings::default(),
+            Some(dir.path()),
+        );
+        for (path, doc) in &generated.rule_sets {
+            std::fs::write(path, serde_json::to_vec(doc).unwrap()).unwrap();
+        }
+        let origin = Url::parse("https://vpn.example.com:8443").unwrap();
+        configure(
+            &mut generated.config,
+            Profile::Auto,
+            Action::Proxy,
+            &origin,
+            Path::new(r"C:\Program Files\HomeProxy\homeproxy-agent.exe"),
+            false,
+            &CoreSettings::default(),
+        )
+        .unwrap();
+        let dns_rules = generated.config["dns"]["rules"].as_array().unwrap();
+        assert!(dns_rules
+            .iter()
+            .any(|r| r["rule_set"] == json!(["hp-rs-local-suffix-proxy"])
+                && r["server"] == "proxy-dns"));
+        assert!(dns_rules.iter().any(|r| r["rule_set"]
+            == json!(["hp-rs-local-suffix-local-direct"])
+            && r["server"] == "bootstrap-dns"));
+        assert!(!dns_rules.iter().any(|r| {
+            r["rule_set"].as_array().is_some_and(|arr| {
+                arr.iter().any(|t| {
+                    t.as_str()
+                        .is_some_and(|s| s.contains("-proc-") || s.contains("-ip-"))
+                })
+            })
+        }));
+
+        let binary = std::env::var_os("HOMEPROXY_TEST_SINGBOX")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("../../../.tools/sing-box-1.14.4-windows-amd64/sing-box.exe")
+            });
+        if binary.exists() {
+            let mut child = Command::new(&binary)
+                .args(["check", "-c", "stdin"])
+                .stdin(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            child
+                .stdin
+                .take()
+                .unwrap()
+                .write_all(generated.config.to_string().as_bytes())
+                .unwrap();
+            let result = child.wait_with_output().unwrap();
+            assert!(
+                result.status.success(),
+                "{}",
+                String::from_utf8_lossy(&result.stderr)
+            );
+        }
     }
 }

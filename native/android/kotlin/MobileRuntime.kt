@@ -22,8 +22,10 @@ import java.net.ServerSocket
 import java.net.URI
 import java.security.SecureRandom
 import java.security.cert.X509Certificate
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicLong
 import javax.net.ssl.SSLContext
 import javax.net.ssl.SSLException
 import javax.net.ssl.X509TrustManager
@@ -70,6 +72,52 @@ internal object MobileRuntime {
     private var syncInterval = 12_000L
     private var state: JSONObject? = null
     private var engine: HomeProxyVpnService? = null
+    private val modeGeneration = AtomicLong(0)
+    private val startWaitLock = Object()
+    @Volatile private var startAttemptPending = false
+
+    fun nextGeneration(): Long = modeGeneration.incrementAndGet()
+
+    fun currentGeneration(): Long = modeGeneration.get()
+
+    fun markStarting(pending: Boolean) {
+        synchronized(startWaitLock) {
+            startAttemptPending = pending
+            if (!pending) startWaitLock.notifyAll()
+        }
+    }
+
+    private fun notifyStartWaiters() {
+        synchronized(startWaitLock) {
+            startAttemptPending = false
+            startWaitLock.notifyAll()
+        }
+    }
+
+    fun awaitEngineReady(context: Context, expectedGen: Long, timeoutMs: Long = 4500L) {
+        val deadline = SystemClock.elapsedRealtime() + timeoutMs
+        synchronized(startWaitLock) {
+            while (SystemClock.elapsedRealtime() < deadline) {
+                if (engine?.connected == true || expectedGen != modeGeneration.get() || isOffDesired(context)) {
+                    return
+                }
+                if (!startAttemptPending) {
+                    return
+                }
+                val left = (deadline - SystemClock.elapsedRealtime()).coerceAtLeast(1L)
+                startWaitLock.wait(minOf(left, 150L))
+            }
+        }
+    }
+
+    fun shouldAutoResume(context: Context): Boolean = try {
+        val s = state(context)
+        isReady(s) && s.optString("routingMode", "off") != "off"
+    } catch (_: Exception) { false }
+
+    fun isOffDesired(context: Context): Boolean = try {
+        state(context).optString("routingMode", "auto") == "off"
+    } catch (_: Exception) { false }
 
     private fun state(context: Context): JSONObject =
         state ?: HomeStore(context).read().also { state = it }
@@ -98,7 +146,7 @@ internal object MobileRuntime {
         .put("tcpKeepAliveSec", 20)
         .put("tcpKeepAliveIntervalSec", 10)
         .put("connectTimeoutSec", 5)
-        .put("tcpFastOpen", true)
+        .put("tcpFastOpen", false)
         .put("dnsStrategy", "ipv4_only")
         .put("bootstrapDns", "8.8.8.8")
         .put("proxyDnsPreset", "cloudflare")
@@ -290,8 +338,15 @@ internal object MobileRuntime {
             "status" -> {}
             "connect" -> connect(context, args.getString("link"), current)
             "enable" -> {
-                requireManualVpn()
-                stop(context)
+                if (args.optBoolean("enabled")) {
+                    requireReady(context)
+                    if (current.optString("routingMode", "off") == "off") {
+                        applyQuickMode(context, "auto")
+                    }
+                } else {
+                    requireManualVpn()
+                    applyQuickMode(context, "off")
+                }
             }
             "disconnect" -> {
                 requireManualVpn()
@@ -301,7 +356,7 @@ internal object MobileRuntime {
                 message = null
             }
             "sync" -> sync(context)
-            "probe" -> engine?.probe()
+            "probe" -> engine?.triggerProbeNow()
             "vpn-exclusion" -> {
                 requireReady(context)
                 val name = args.getString("package").trim()
@@ -683,6 +738,10 @@ internal object MobileRuntime {
     private fun establish(service: HomeProxyVpnService) {
         try {
             val current = state(service)
+            if (!service.isAlwaysOn && current.optString("routingMode", "auto") == "off") {
+                stop(service)
+                return
+            }
             if (!isReady(current)) {
                 if (!service.isAlwaysOn) stop(service)
                 return
@@ -692,6 +751,8 @@ internal object MobileRuntime {
         } catch (_: Exception) {
             dropConnection(service)
             message = "Не удалось запустить VPN"
+        } finally {
+            notifyStartWaiters()
         }
     }
 
@@ -711,6 +772,7 @@ internal object MobileRuntime {
     fun stopped(service: HomeProxyVpnService) {
         if (engine === service) engine = null
         service.close()
+        notifyStartWaiters()
     }
 
     private fun stop(context: Context) {
@@ -718,6 +780,7 @@ internal object MobileRuntime {
         engine = null
         service?.close()
         context.stopService(Intent(context, HomeProxyVpnService::class.java))
+        notifyStartWaiters()
     }
 
     private fun dropConnection(context: Context) {
@@ -763,13 +826,13 @@ internal object MobileRuntime {
                 requireReady(context)
                 next.put("routingMode", "auto")
                 next.put("profile", if (effectiveBase == "proxy") "AUTO" else "DIRECT_INTERNET")
-                apply(context, next)
+                if (engine != null) apply(context, next) else persist(context, next)
             }
             "all" -> {
                 requireReady(context)
                 next.put("routingMode", "all")
                 next.put("profile", "AUTO")
-                apply(context, next)
+                if (engine != null) apply(context, next) else persist(context, next)
             }
             else -> throw MobileFailure("Неверный быстрый режим")
         }

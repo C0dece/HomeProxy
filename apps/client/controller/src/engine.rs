@@ -31,6 +31,7 @@ pub struct Engine {
     failures: HashMap<String, u8>,
     latencies: HashMap<String, u32>,
     direct_available: bool,
+    probe_generation: u64,
     pub needs_probe: bool,
     #[cfg(windows)]
     job: windows_sys::Win32::Foundation::HANDLE,
@@ -85,6 +86,7 @@ impl Engine {
             failures: HashMap::new(),
             latencies: HashMap::new(),
             direct_available: false,
+            probe_generation: 0,
             needs_probe: false,
             #[cfg(windows)]
             job: create_job().map_err(|_| "Не удалось подготовить Windows Job Object")?,
@@ -290,6 +292,67 @@ impl Engine {
         })
     }
 
+    pub fn probe_inputs(&self) -> Option<(u64, u16, String, Vec<String>, u64)> {
+        let generated = self.installed.as_ref()?;
+        let has_server_direct = generated.config["outbounds"]
+            .as_array()
+            .is_some_and(|outs| outs.iter().any(|o| o["tag"] == "server-direct"));
+        let mut tags: Vec<String> = generated.candidates.iter().map(|c| c.tag.clone()).collect();
+        if has_server_direct {
+            tags.push("server-direct".into());
+        }
+        if tags.is_empty() {
+            return None;
+        }
+        Some((
+            self.probe_generation,
+            self.ports.probe,
+            self.token.clone(),
+            tags,
+            u64::from(self.core.probe_timeout_ms.max(1000)),
+        ))
+    }
+
+    pub fn apply_probe_results(
+        &mut self,
+        generation: u64,
+        results: Vec<(String, bool, Option<u32>)>,
+    ) -> Result<(), String> {
+        if generation != self.probe_generation {
+            return Ok(());
+        }
+        let Some(generated) = &self.installed else {
+            return Ok(());
+        };
+        let candidates = generated.candidates.clone();
+        let threshold = self.core.probe_failures_threshold.max(1);
+        for (tag, available, latency) in results {
+            record_probe_outcome(
+                &mut self.health,
+                &mut self.failures,
+                &mut self.latencies,
+                &tag,
+                available,
+                latency,
+                threshold,
+            );
+        }
+        self.direct_available = self.health.get("server-direct").copied().unwrap_or(0) > 0;
+        let selected = self.selected.as_deref();
+        let best = select_probe_candidate(
+            &candidates,
+            selected,
+            self.manual_selected.as_deref(),
+            &self.health,
+            &self.failures,
+            threshold,
+        );
+        if best.as_deref() != selected {
+            self.select(best.as_deref().unwrap_or("unavailable"))?;
+        }
+        Ok(())
+    }
+
     pub fn select_candidate(&mut self, tag: &str) -> Result<(), String> {
         let valid = self
             .installed
@@ -309,16 +372,24 @@ impl Engine {
         probe_url: &str,
         require_route: bool,
     ) -> Result<bool, String> {
-        if self.alive()
+        let rules_changed = sync_rule_sets(&generated.rule_sets)?;
+        if !rules_changed
+            && self.alive()
             && self
                 .installed
                 .as_ref()
                 .is_some_and(|current| current.config == generated.config)
         {
+            self.installed = Some(generated);
             return Ok(false);
         }
         if require_route {
-            self.validate(&generated.config)?;
+            if let Err(err) = self.validate(&generated.config) {
+                if let Some(previous) = self.installed.as_ref() {
+                    let _ = sync_rule_sets(&previous.rule_sets);
+                }
+                return Err(err);
+            }
         }
         let old_candidates: Vec<String> = self
             .installed
@@ -339,21 +410,30 @@ impl Engine {
         let old_direct = self.direct_available;
         self.stop();
         let result = self.launch(&generated.config).and_then(|()| {
+            self.probe_generation = self.probe_generation.wrapping_add(1);
             self.installed = Some(generated);
-            let fast_reuse = !require_route
-                && same_candidates
-                && old_route
-                    .as_deref()
-                    .is_some_and(|tag| old_health.get(tag).copied().unwrap_or(0) > 0);
-            if fast_reuse {
-                if let Some(prev_tag) = old_route.as_deref() {
-                    self.health = old_health.clone();
-                    self.failures = old_failures.clone();
-                    self.latencies = old_latencies.clone();
-                    self.direct_available = old_direct;
-                    self.select(prev_tag)?;
-                    self.needs_probe = true;
+            if !require_route {
+                let fast_reuse = same_candidates
+                    && old_route
+                        .as_deref()
+                        .is_some_and(|tag| old_health.get(tag).copied().unwrap_or(0) > 0);
+                if fast_reuse {
+                    if let Some(prev_tag) = old_route.as_deref() {
+                        self.health = old_health.clone();
+                        self.failures = old_failures.clone();
+                        self.latencies = old_latencies.clone();
+                        self.direct_available = old_direct;
+                        self.select(prev_tag)?;
+                    }
+                } else if let Some(first_tag) = self
+                    .installed
+                    .as_ref()
+                    .and_then(|g| g.candidates.first())
+                    .map(|c| c.tag.clone())
+                {
+                    let _ = self.select(&first_tag);
                 }
+                self.needs_probe = true;
                 return Ok(());
             }
             self.probe(probe_url)?;
@@ -373,6 +453,7 @@ impl Engine {
         if result.is_err() {
             self.stop();
             if let Some(previous) = old {
+                let _ = sync_rule_sets(&previous.rule_sets);
                 if self.launch(&previous.config).is_ok() {
                     self.health = old_health;
                     self.failures = old_failures;
@@ -397,6 +478,7 @@ impl Engine {
     }
 
     pub fn stop(&mut self) {
+        self.probe_generation = self.probe_generation.wrapping_add(1);
         #[cfg(windows)]
         self.interface_permit.take();
         if let Some(mut child) = self.child.take() {
@@ -419,70 +501,11 @@ impl Engine {
 
     pub fn probe(&mut self, url: &str) -> Result<(), String> {
         self.needs_probe = false;
-        let Some(generated) = &self.installed else {
+        let Some((generation, probe_port, token, tags, timeout_ms)) = self.probe_inputs() else {
             return Ok(());
         };
-        let candidates = generated.candidates.clone();
-        let has_server_direct = generated.config["outbounds"]
-            .as_array()
-            .is_some_and(|outs| outs.iter().any(|o| o["tag"] == "server-direct"));
-        let mut tags: Vec<_> = candidates.iter().map(|c| c.tag.as_str()).collect();
-        if has_server_direct {
-            tags.push("server-direct");
-        }
-        let timeout_ms = u64::from(self.core.probe_timeout_ms.max(1000));
-        let threshold = self.core.probe_failures_threshold.max(1);
-        let endpoint = format!("http://127.0.0.1:{}", self.ports.probe);
-        let test = |tag: &str| {
-            let Ok(proxy) = reqwest::Proxy::all(&endpoint) else {
-                return (false, None);
-            };
-            let started = Instant::now();
-            let ok = Client::builder()
-                .proxy(proxy.basic_auth(tag, &self.token))
-                .redirect(reqwest::redirect::Policy::none())
-                .timeout(Duration::from_millis(timeout_ms))
-                .build()
-                .and_then(|client| client.head(url).send())
-                .is_ok_and(|r| r.status().is_success() || r.status().is_redirection());
-            let latency = ok.then(|| started.elapsed().as_millis().max(1) as u32);
-            (ok, latency)
-        };
-        let results = std::thread::scope(|scope| {
-            let tasks: Vec<_> = tags
-                .iter()
-                .map(|&tag| (tag, scope.spawn(|| test(tag))))
-                .collect();
-            tasks
-                .into_iter()
-                .map(|(tag, job)| (tag, job.join().unwrap_or((false, None))))
-                .collect::<Vec<_>>()
-        });
-        for (tag, (available, latency)) in results {
-            record_probe_outcome(
-                &mut self.health,
-                &mut self.failures,
-                &mut self.latencies,
-                tag,
-                available,
-                latency,
-                threshold,
-            );
-        }
-        self.direct_available = self.health.get("server-direct").copied().unwrap_or(0) > 0;
-        let selected = self.selected.as_deref();
-        let best = select_probe_candidate(
-            &candidates,
-            selected,
-            self.manual_selected.as_deref(),
-            &self.health,
-            &self.failures,
-            threshold,
-        );
-        if best.as_deref() != selected {
-            self.select(best.as_deref().unwrap_or("unavailable"))?;
-        }
-        Ok(())
+        let results = execute_probe_requests(probe_port, &token, &tags, url, timeout_ms);
+        self.apply_probe_results(generation, results)
     }
 
     pub fn active_connections(&mut self) -> Vec<Value> {
@@ -598,6 +621,62 @@ impl Drop for Engine {
             windows_sys::Win32::Foundation::CloseHandle(self.job);
         }
     }
+}
+
+pub(crate) fn execute_probe_requests(
+    probe_port: u16,
+    token: &str,
+    tags: &[String],
+    url: &str,
+    timeout_ms: u64,
+) -> Vec<(String, bool, Option<u32>)> {
+    let endpoint = format!("http://127.0.0.1:{probe_port}");
+    let test = |tag: &str| {
+        let Ok(proxy) = reqwest::Proxy::all(&endpoint) else {
+            return (false, None);
+        };
+        let started = Instant::now();
+        let ok = Client::builder()
+            .proxy(proxy.basic_auth(tag, token))
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(Duration::from_millis(timeout_ms))
+            .build()
+            .and_then(|client| client.head(url).send())
+            .is_ok_and(|r| r.status().is_success() || r.status().is_redirection());
+        let latency = ok.then(|| started.elapsed().as_millis().max(1) as u32);
+        (ok, latency)
+    };
+    std::thread::scope(|scope| {
+        let tasks: Vec<_> = tags
+            .iter()
+            .map(|tag| (tag.clone(), scope.spawn(move || test(tag))))
+            .collect();
+        tasks
+            .into_iter()
+            .map(|(tag, job)| {
+                let (ok, latency) = job.join().unwrap_or((false, None));
+                (tag, ok, latency)
+            })
+            .collect()
+    })
+}
+
+fn sync_rule_sets(rule_sets: &[(PathBuf, Value)]) -> Result<bool, String> {
+    let mut changed = false;
+    for (path, doc) in rule_sets {
+        let bytes = serde_json::to_vec(doc).map_err(|_| "Неверные правила маршрутизации")?;
+        if std::fs::read(path).ok().as_deref() == Some(bytes.as_slice()) {
+            continue;
+        }
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).map_err(|_| "Не удалось создать каталог правил")?;
+        }
+        let tmp = path.with_extension("json.tmp");
+        std::fs::write(&tmp, &bytes).map_err(|_| "Не удалось записать файл правил")?;
+        std::fs::rename(&tmp, path).map_err(|_| "Не удалось обновить файл правил")?;
+        changed = true;
+    }
+    Ok(changed)
 }
 
 #[cfg(windows)]
@@ -823,5 +902,38 @@ mod tests {
             3,
         );
         assert_eq!(selected, None);
+    }
+
+    #[test]
+    fn stale_probe_generation_is_ignored() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut engine = Engine::new(
+            PathBuf::from("sing-box.exe"),
+            Ports {
+                proxy: 17770,
+                probe: 17772,
+                control: 17773,
+                listen: Default::default(),
+            },
+            "tok".into(),
+            false,
+            false,
+            Arc::new(TrafficLog::new(dir.path())),
+        )
+        .unwrap();
+        engine.installed = Some(Generated {
+            config: json!({"outbounds": []}),
+            candidates: vec![Candidate {
+                tag: "p1".into(),
+                name: "Primary".into(),
+            }],
+            rule_sets: Vec::new(),
+        });
+        engine.probe_generation = 5;
+        engine
+            .apply_probe_results(4, vec![("p1".into(), true, Some(25))])
+            .unwrap();
+        assert!(engine.health.is_empty());
+        assert!(engine.latencies.is_empty());
     }
 }

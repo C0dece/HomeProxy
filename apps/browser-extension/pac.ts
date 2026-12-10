@@ -60,8 +60,8 @@ export function effectiveBrowserRules(
   return [
     ...remote,
     ...expandGroups(groups, false),
-    ...expandGroups(localGroups, true),
-    ...local
+    ...local,
+    ...expandGroups(localGroups, true)
   ]
     .filter(r => r.enabled !== false && r.action !== 'INHERIT' && validDomain(r.pattern) && (r.kind === 'domain' || r.kind === 'suffix'))
     .sort((a, b) => scopeOrder(a) - scopeOrder(b) || Number(a.kind === 'suffix') - Number(b.kind === 'suffix') || b.pattern.length - a.pattern.length)

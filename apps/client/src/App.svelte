@@ -30,6 +30,8 @@
     serverAutoRestart: boolean
     tunEnabled?: boolean
     tunTaskInstalled: boolean
+    agentServiceInstalled?: boolean
+    agentServiceRunning?: boolean
     serverBinaryAvailable: boolean
     appDir: string
   }
@@ -45,6 +47,7 @@
     platform?: 'android'
     windows?: boolean
     tun?: boolean
+    serviceMode?: boolean
     strict?: boolean
     autoStart?: boolean
     alwaysOn?: boolean | null
@@ -127,6 +130,12 @@
   let busyLabel = $state('')
   let pendingQuick = $state(0)
   let quickChain: Promise<void> = Promise.resolve()
+  let quickModeSeq = 0
+  let quickModeInFlight = false
+  let pendingQuickMode: { seq: number; payload: unknown; successMsg?: string } | null = null
+  let quickSelectSeq = 0
+  let quickSelectInFlight = false
+  let pendingQuickSelect: { seq: number; payload: unknown } | null = null
   let updateBusy = $state(false)
   let updateProgress = $state<UpdateProgress | null>(null)
   let link = $state('')
@@ -295,7 +304,9 @@
     start: 'Запуск агента…',
     sync: 'Синхронизация…',
     'windows-tun': 'Переключение TUN…',
-    'install-tun-task': 'Настройка задачи TUN…',
+    'install-tun-task': 'Установка службы HomeProxy…',
+    'install-agent-service': 'Установка службы HomeProxy…',
+    'uninstall-agent-service': 'Удаление службы HomeProxy…',
     'proxy-settings': 'Применение настроек…',
     'save-core-settings': 'Применение настроек ядра…',
     'save-custom-proxy': 'Сохранение прокси…',
@@ -465,11 +476,42 @@
         selectedDomains = []
       } else if (command === 'desktop-settings-set') {
         desktop = await talk<DesktopSettings>(command, payload)
-      } else if (command === 'install-tun-task') {
-        const res = await talk<{ tunTaskInstalled: boolean }>(command)
-        if (desktop) desktop = { ...desktop, tunTaskInstalled: res.tunTaskInstalled }
-        else await loadDesktopSettings()
-        notify('Задача TUN без UAC настроена', 'success')
+      } else if (command === 'install-tun-task' || command === 'install-agent-service') {
+        const res = await talk<{ tunTaskInstalled: boolean; agentServiceInstalled?: boolean; agentServiceRunning?: boolean }>(command)
+        if (desktop) {
+          desktop = {
+            ...desktop,
+            tunTaskInstalled: res.tunTaskInstalled,
+            agentServiceInstalled: res.agentServiceInstalled,
+            agentServiceRunning: res.agentServiceRunning
+          }
+        } else {
+          await loadDesktopSettings()
+        }
+        const fresh = await talk<Status>('status').catch(() => null)
+        if (fresh) {
+          data = fresh
+          syncForms(fresh)
+        }
+        notify('Служба HomeProxy настроена (ранний старт без UAC)', 'success')
+      } else if (command === 'uninstall-agent-service') {
+        const res = await talk<{ tunTaskInstalled: boolean; agentServiceInstalled?: boolean; agentServiceRunning?: boolean }>(command)
+        if (desktop) {
+          desktop = {
+            ...desktop,
+            tunTaskInstalled: res.tunTaskInstalled,
+            agentServiceInstalled: res.agentServiceInstalled,
+            agentServiceRunning: res.agentServiceRunning
+          }
+        } else {
+          await loadDesktopSettings()
+        }
+        const fresh = await talk<Status>('status').catch(() => null)
+        if (fresh) {
+          data = fresh
+          syncForms(fresh)
+        }
+        notify('Служба HomeProxy удалена', 'info')
       } else {
         if (command === 'start') await invoke('start_agent')
         const result = await talk<Status>(command === 'start' ? 'status' : command, payload)
@@ -503,19 +545,97 @@
     if (busy) return Promise.resolve()
     applyOptimistic()
     error = ''
+
+    if (command === 'quick-mode') {
+      const seq = ++quickModeSeq
+      pendingQuickMode = { seq, payload, successMsg }
+      if (quickModeInFlight) return quickChain
+      quickModeInFlight = true
+      pendingQuick += 1
+      const taskPromise = quickChain.then(async () => {
+        let result: Status | null = null
+        let lastSuccessMsg: string | undefined
+        let failed = false
+        try {
+          while (pendingQuickMode) {
+            const nextItem = pendingQuickMode
+            pendingQuickMode = null
+            lastSuccessMsg = nextItem.successMsg
+            result = await talk<Status>('quick-mode', nextItem.payload)
+          }
+        } catch (failure) {
+          failed = true
+          error = String(failure)
+        } finally {
+          quickModeInFlight = false
+          pendingQuick = Math.max(0, pendingQuick - 1)
+          if (pendingQuick === 0 && !pendingQuickMode) {
+            if (failed) {
+              try {
+                const fresh = await talk<Status>('status')
+                data = fresh
+                syncForms(fresh)
+              } catch { /* ignore */ }
+            } else if (result && seq <= quickModeSeq) {
+              data = result
+              syncForms(result)
+              if (lastSuccessMsg) notify(lastSuccessMsg, 'success')
+            }
+          }
+        }
+      })
+      quickChain = taskPromise.catch(() => {})
+      return taskPromise
+    }
+
+    if (command === 'select-proxy') {
+      const seq = ++quickSelectSeq
+      pendingQuickSelect = { seq, payload }
+      if (quickSelectInFlight) return quickChain
+      quickSelectInFlight = true
+      pendingQuick += 1
+      const taskPromise = quickChain.then(async () => {
+        let result: Status | null = null
+        let failed = false
+        try {
+          while (pendingQuickSelect) {
+            const nextItem = pendingQuickSelect
+            pendingQuickSelect = null
+            await talk('select-proxy', nextItem.payload)
+          }
+          if (pendingQuick === 1) {
+            result = await talk<Status>('status')
+          }
+        } catch (failure) {
+          failed = true
+          error = String(failure)
+        } finally {
+          quickSelectInFlight = false
+          pendingQuick = Math.max(0, pendingQuick - 1)
+          if (pendingQuick === 0 && !pendingQuickSelect) {
+            if (failed) {
+              try {
+                const fresh = await talk<Status>('status')
+                data = fresh
+                syncForms(fresh)
+              } catch { /* ignore */ }
+            } else if (result) {
+              data = result
+              syncForms(result)
+            }
+          }
+        }
+      })
+      quickChain = taskPromise.catch(() => {})
+      return taskPromise
+    }
+
     pendingQuick += 1
     const taskPromise = quickChain.then(async () => {
       let result: Status | null = null
       let failed = false
       try {
-        if (command === 'select-proxy') {
-          await talk(command, payload)
-          if (pendingQuick === 1) {
-            result = await talk<Status>('status')
-          }
-        } else {
-          result = await talk<Status>(command, payload)
-        }
+        result = await talk<Status>(command, payload)
       } catch (failure) {
         failed = true
         error = String(failure)
@@ -2670,6 +2790,22 @@
                       ><span class="hp-toggle-thumb"></span></button>
                     </div>
                     <div class="setting-row between">
+                      <div class="card-head">
+                        <span>Системная служба (ранний старт)</span>
+                        <small class="muted">
+                          {desktop.agentServiceInstalled
+                            ? (desktop.agentServiceRunning ? 'Служба активна · запускается до входа в Windows' : 'Установлена · запускается до входа в Windows')
+                            : 'Запускает VPN самым первым при загрузке ПК без UAC'}
+                        </small>
+                      </div>
+                      <button
+                        type="button"
+                        class={desktop.agentServiceInstalled ? 'small ghost' : 'small'}
+                        disabled={busy}
+                        onclick={() => run(desktop?.agentServiceInstalled ? 'uninstall-agent-service' : 'install-agent-service')}
+                      >{desktop.agentServiceInstalled ? 'Удалить службу' : 'Установить'}</button>
+                    </div>
+                    <div class="setting-row between">
                       <span>Запускать свёрнутым в трей</span>
                       <button
                         type="button"
@@ -2793,20 +2929,28 @@
                     <div class="card-head">
                       <strong>Системный TUN</strong>
                       <small class="muted">
-                        {#if desktop?.tunEnabled && desktop?.tunTaskInstalled}
+                        {#if desktop?.agentServiceInstalled}
+                          {#if data.tun && data.serviceMode}
+                            Служба Windows активна — стартует первой при запуске ПК (без UAC)
+                          {:else if data.tun}
+                            Включён · служба Windows настроена для раннего старта
+                          {:else}
+                            Служба Windows настроена — включение TUN без UAC
+                          {/if}
+                        {:else if desktop?.tunEnabled && desktop?.tunTaskInstalled}
                           Сохраняется после перезапуска ПК (без UAC)
                         {:else if data.tun && !desktop?.tunTaskInstalled}
-                          Включён; нажмите «Без UAC» для автозапуска после перезагрузки
-                        {:else if desktop?.tunTaskInstalled}
-                          Перехват всего ПК без запроса UAC
+                          Включён; установите службу для раннего старта без UAC
                         {:else}
-                          Для работы без UAC настройте задачу Windows
+                          Установите службу Windows для самого первого запуска без UAC
                         {/if}
                       </small>
                     </div>
                     <div class="flex">
-                      {#if desktop && !desktop.tunTaskInstalled && !data.strict}
-                        <button type="button" class="small" disabled={busy} onclick={() => run('install-tun-task')}>Без UAC</button>
+                      {#if desktop && !desktop.agentServiceInstalled && !data.strict}
+                        <button type="button" class="small" disabled={busy} onclick={() => run('install-agent-service')}>В службу</button>
+                      {:else if desktop?.agentServiceInstalled && !data.strict}
+                        <button type="button" class="small ghost" disabled={busy} onclick={() => run('uninstall-agent-service')}>Убрать службу</button>
                       {/if}
                       {#if !data.strict}
                         <button

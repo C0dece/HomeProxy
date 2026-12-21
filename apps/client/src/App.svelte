@@ -1290,10 +1290,15 @@
       console.warn('update-status-changed listen failed', err)
     })
 
+    let refreshInFlight = false
+    let statusFailures = 0
+
     function refresh() {
       if (starting) return
-      if (!busy && pendingQuick === 0 && (!data || data.linked || android || configMode === 'custom' || isServerMode)) {
+      if (!busy && !refreshInFlight && pendingQuick === 0 && (!data || data.linked || android || configMode === 'custom' || isServerMode)) {
+        refreshInFlight = true
         void talk<Status>('status').then(value => {
+          statusFailures = 0
           if (busy || pendingQuick > 0) return
           if (!data || agentUnreachable) error = ''
           data = value
@@ -1301,9 +1306,12 @@
           if (value.windows && !desktop) void loadDesktopSettings()
         }).catch(() => {
           if (busy || pendingQuick > 0) return
+          statusFailures += 1
+          if (statusFailures < 2) return
           if (!android && Date.now() - lastAutoStartAt >= 12_000) {
             lastAutoStartAt = Date.now()
             void invoke('start_agent').then(() => talk<Status>('status')).then(value => {
+              statusFailures = 0
               if (busy || pendingQuick > 0) return
               error = ''
               data = value
@@ -1315,6 +1323,8 @@
           } else if (data?.linked || android || isServerMode) {
             error = 'Локальный агент недоступен'
           }
+        }).finally(() => {
+          refreshInFlight = false
         })
       }
       if (!busy && !updateBusy && (tab === 'settings' || needsSetup || update?.active || update?.confirm)) {

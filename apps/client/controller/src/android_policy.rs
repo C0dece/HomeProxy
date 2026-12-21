@@ -51,11 +51,23 @@ pub fn render(raw: &str) -> Result<Value, String> {
         listen: ProxyListen::default(),
     };
     let mut has_locked = false;
+    let mut local_direct_packages: Vec<String> = Vec::new();
     let generated = if input.config_mode == "custom" {
         let mut cp = input
             .custom_proxy
             .ok_or("Укажите параметры своего прокси")?;
         cp.validate()?;
+        let effective =
+            crate::policy::effective_rules(&[], &[], &input.local_groups, &input.local);
+        let mut seen_pkg = std::collections::HashSet::new();
+        for rule in effective {
+            if rule.kind == "package"
+                && seen_pkg.insert(rule.pattern.clone())
+                && rule.action == Action::LocalDirect
+            {
+                local_direct_packages.push(rule.pattern);
+            }
+        }
         generate_custom(
             &cp,
             &input.local_groups,
@@ -84,6 +96,23 @@ pub fn render(raw: &str) -> Result<Value, String> {
         }
         has_locked = remote.rules.iter().any(|rule| rule.locked)
             || remote.groups.iter().any(|group| group.locked);
+        if !has_locked {
+            let effective = crate::policy::effective_rules(
+                &remote.rules,
+                &remote.groups,
+                &input.local_groups,
+                &input.local,
+            );
+            let mut seen_pkg = std::collections::HashSet::new();
+            for rule in effective {
+                if rule.kind == "package"
+                    && seen_pkg.insert(rule.pattern.clone())
+                    && rule.action == Action::LocalDirect
+                {
+                    local_direct_packages.push(rule.pattern);
+                }
+            }
+        }
         generate(
             &remote,
             &input.local_groups,
@@ -102,8 +131,19 @@ pub fn render(raw: &str) -> Result<Value, String> {
         "address": ["172.19.0.1/30", "fdfe:dcba:9876::1/126"],
         "mtu": core.tun_mtu, "auto_route": true, "strict_route": true, "stack": core.tun_stack
     });
-    if !input.excluded_apps.is_empty() && !has_locked {
-        tun["exclude_package"] = json!(input.excluded_apps);
+    let mut excluded_apps = input.excluded_apps.clone();
+    if !has_locked {
+        // Любые пакеты с эффективным правилом LOCAL_DIRECT выводим из Android VPN
+        // через exclude_package, чтобы приложение (напр. Max) не видело активный VPN/прокси
+        // и его трафик (включая UDP/QUIC/WebRTC) шёл напрямую мимо TUN.
+        for pkg in local_direct_packages {
+            if !excluded_apps.contains(&pkg) {
+                excluded_apps.push(pkg);
+            }
+        }
+        if !excluded_apps.is_empty() {
+            tun["exclude_package"] = json!(excluded_apps);
+        }
     }
     let inbounds = config["inbounds"]
         .as_array_mut()
@@ -493,6 +533,10 @@ mod tests {
                     && r["outbound"] == "local-direct"
             })
             .expect("missing Ozon package local-direct rule");
+        assert_eq!(
+            cfg["inbounds"][1]["exclude_package"],
+            json!(["ru.ozon.app.android"])
+        );
         let global_udp_reject_idx = route_rules
             .iter()
             .position(|r| {

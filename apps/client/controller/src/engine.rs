@@ -648,10 +648,15 @@ fn probe_target_urls(primary: &str) -> Vec<&str> {
 }
 
 fn send_probe(client: &Client, target: &str) -> bool {
-    let acceptable =
-        |r: reqwest::blocking::Response| r.status().is_success() || r.status().is_redirection();
-    client.head(target).send().is_ok_and(acceptable)
-        || client.get(target).send().is_ok_and(acceptable)
+    let acceptable = |status: reqwest::StatusCode| status.is_success() || status.is_redirection();
+    match client.head(target).send() {
+        Ok(resp) if acceptable(resp.status()) => true,
+        Ok(resp) if matches!(resp.status().as_u16(), 400 | 403 | 405 | 501) => client
+            .get(target)
+            .send()
+            .is_ok_and(|r| acceptable(r.status())),
+        Ok(_) | Err(_) => false,
+    }
 }
 
 pub(crate) fn execute_probe_requests(

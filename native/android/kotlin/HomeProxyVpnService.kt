@@ -42,6 +42,11 @@ class HomeProxyVpnService : VpnService(), CommandServerHandler {
     private val platform by lazy {
         VpnPlatform(this) { hasNet ->
             if (hasNet && connected) {
+                if (!probeCoordinator.isShutdown) {
+                    probeCoordinator.execute {
+                        MobileRuntime.closeConnections(controlPort, secret)
+                    }
+                }
                 triggerProbeNow()
             }
         }
@@ -126,10 +131,15 @@ class HomeProxyVpnService : VpnService(), CommandServerHandler {
         val launch = packageManager.getLaunchIntentForPackage(packageName)
         val pending = launch?.let { PendingIntent.getActivity(this, 0, it, PendingIntent.FLAG_IMMUTABLE) }
         val mode = MobileRuntime.currentModeLabel(this)
+        val statusText = when {
+            !connected -> "Подготовка подключения"
+            selected == null && candidates.length() > 0 -> "Узел недоступен — переподключение"
+            else -> "Туннель активен"
+        }
         val builder = Notification.Builder(this, "homeproxy.vpn")
             .setSmallIcon(R.drawable.ic_stat_homeproxy)
             .setContentTitle("HomeProxy VPN · $mode")
-            .setContentText(if (connected) "Туннель активен" else "Подготовка подключения")
+            .setContentText(statusText)
             .setContentIntent(pending)
             .setOngoing(true)
             .addAction(actionIntent(ACTION_MODE_RULES, 411, "Авто"))
@@ -247,7 +257,7 @@ class HomeProxyVpnService : VpnService(), CommandServerHandler {
             val all = if (hasServerDirect) tags + "server-direct" else tags
             if (all.isEmpty()) return
             val threshold = probeThreshold.coerceIn(1, 10)
-            val waitMs = (probeTimeoutMs * 2 + 2500L).coerceAtLeast(5000L)
+            val waitMs = (probeTimeoutMs * 3 + 3000L).coerceAtLeast(8000L)
             val results = probes.invokeAll(all.map { tag ->
                 Callable {
                     val started = System.nanoTime()
@@ -284,8 +294,12 @@ class HomeProxyVpnService : VpnService(), CommandServerHandler {
                 (it == selected && currentGood) || ((health[it] ?: 0) >= minimum && (failures[it] ?: 0) == 0)
             }
             if (next != selected) {
+                val hadSelected = selected != null
                 MobileRuntime.select(controlPort, next ?: "unavailable", secret)
                 selected = next
+                if (hadSelected != (next != null)) {
+                    showNotification()
+                }
             }
         } finally {
             probing.set(false)

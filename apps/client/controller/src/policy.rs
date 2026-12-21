@@ -598,7 +598,8 @@ impl Default for CoreSettings {
 impl CoreSettings {
     pub fn for_android() -> Self {
         Self {
-            tun_stack: "gvisor".into(),
+            tun_stack: "mixed".into(),
+            tun_mtu: 1280,
             tcp_fast_open: false,
             ..Self::default()
         }

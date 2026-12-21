@@ -50,6 +50,11 @@ internal object MobileRuntime {
         .readTimeout(12, TimeUnit.SECONDS)
         .callTimeout(15, TimeUnit.SECONDS)
         .followRedirects(false).followSslRedirects(false).build()
+    private val localHttp = OkHttpClient.Builder().proxy(Proxy.NO_PROXY)
+        .connectTimeout(1, TimeUnit.SECONDS)
+        .readTimeout(2, TimeUnit.SECONDS)
+        .callTimeout(2500, TimeUnit.MILLISECONDS)
+        .followRedirects(false).followSslRedirects(false).build()
     private val httpLocalTls: OkHttpClient by lazy {
         val trustAll = object : X509TrustManager {
             override fun checkClientTrusted(chain: Array<X509Certificate>, authType: String) {}
@@ -139,8 +144,8 @@ internal object MobileRuntime {
     }
 
     internal fun defaultCoreSettings(): JSONObject = JSONObject()
-        .put("tunStack", "gvisor")
-        .put("tunMtu", 1400)
+        .put("tunStack", "mixed")
+        .put("tunMtu", 1280)
         .put("blockQuic", true)
         .put("sniffTimeoutMs", 150)
         .put("tcpKeepAliveSec", 20)
@@ -805,17 +810,25 @@ internal object MobileRuntime {
         return listOf(trimmed) + builtinProbeUrls.filter { it != trimmed }
     }
 
-    private fun runSingleProbe(probe: OkHttpClient, target: String, useGet: Boolean): Boolean = try {
-        val builder = Request.Builder().url(target)
-        val req = if (useGet) builder.get().build() else builder.head().build()
-        probe.newCall(req).execute().use { it.isSuccessful || it.isRedirect }
+    private fun runSingleProbe(probe: OkHttpClient, target: String): Boolean = try {
+        val headReq = Request.Builder().url(target).head().build()
+        val headCode = probe.newCall(headReq).execute().use { resp ->
+            if (resp.isSuccessful || resp.isRedirect) return true
+            resp.code
+        }
+        if (headCode == 400 || headCode == 403 || headCode == 405 || headCode == 501) {
+            val getReq = Request.Builder().url(target).get().build()
+            probe.newCall(getReq).execute().use { it.isSuccessful || it.isRedirect }
+        } else {
+            false
+        }
     } catch (_: Exception) {
         false
     }
 
     fun testRoute(url: String, port: Int, name: String, secret: String, timeoutMs: Long = 4500L): Boolean = try {
         val targets = probeTargets(url)
-        val perAttemptMs = if (targets.size > 1) (timeoutMs / 2).coerceIn(1500L, 4500L) else timeoutMs.coerceIn(1000L, 15_000L)
+        val perAttemptMs = if (targets.size > 1) (timeoutMs / 2).coerceIn(1500L, 3500L) else timeoutMs.coerceIn(1000L, 15_000L)
         val probe = http.newBuilder()
             .callTimeout(perAttemptMs, TimeUnit.MILLISECONDS)
             .proxy(Proxy(Proxy.Type.HTTP, InetSocketAddress("127.0.0.1", port)))
@@ -823,9 +836,7 @@ internal object MobileRuntime {
                 if (response.request.header("Proxy-Authorization") != null) null
                 else response.request.newBuilder().header("Proxy-Authorization", Credentials.basic(name, secret)).build()
             }.build()
-        targets.any { target ->
-            runSingleProbe(probe, target, useGet = false) || runSingleProbe(probe, target, useGet = true)
-        }
+        targets.any { target -> runSingleProbe(probe, target) }
     } catch (_: Exception) { false }
 
     fun applyQuickMode(context: Context, mode: String) {
@@ -873,7 +884,7 @@ internal object MobileRuntime {
     }
 
     fun fetchConnections(port: Int, secret: String): JSONArray = try {
-        http.newCall(
+        localHttp.newCall(
             Request.Builder().url("http://127.0.0.1:$port/connections")
                 .header("Authorization", "Bearer $secret").build()
         ).execute().use { response ->
@@ -882,8 +893,18 @@ internal object MobileRuntime {
         }
     } catch (_: Exception) { JSONArray() }
 
+    fun closeConnections(port: Int, secret: String) {
+        try {
+            localHttp.newCall(
+                Request.Builder().url("http://127.0.0.1:$port/connections")
+                    .header("Authorization", "Bearer $secret")
+                    .delete().build()
+            ).execute().use { }
+        } catch (_: Exception) { }
+    }
+
     fun select(port: Int, name: String, secret: String) {
-        http.newCall(Request.Builder().url("http://127.0.0.1:$port/proxies/selected-proxy")
+        localHttp.newCall(Request.Builder().url("http://127.0.0.1:$port/proxies/selected-proxy")
             .header("Authorization", "Bearer $secret")
             .put(JSONObject().put("name", name).toString().toRequestBody(jsonType)).build()).execute().use {
             if (!it.isSuccessful) throw MobileFailure("Не удалось переключить маршрут")

@@ -297,6 +297,12 @@ fn start_local_agent_inner(allow_saved_tun: bool) -> Result<(), String> {
     if std::net::TcpStream::connect_timeout(&control_addr, std::time::Duration::from_millis(150))
         .is_ok()
     {
+        for _ in 0..2 {
+            std::thread::sleep(std::time::Duration::from_millis(250));
+            if control(&dir, CONTROL_PORT, "status", &Value::Null).is_ok() {
+                return Ok(());
+            }
+        }
         return Err(format!(
             "Порт {CONTROL_PORT} уже занят другим процессом (возможно, запущен старый homeproxy-agent.exe из другой папки). Завершите его и повторите запуск."
         ));

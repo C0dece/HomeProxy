@@ -236,7 +236,36 @@ pub fn render(raw: &str) -> Result<Value, String> {
             rules.push(quic_block);
         }
         if core.block_quic && is_fallback && default_action != Action::LocalDirect {
-            rules.push(json!({"network": "udp", "action": "reject"}));
+            // Keep Android system push (FCM/mtalk), connectivity checks, and NTP direct
+            // so notifications arrive immediately and are not buffered until VPN stops.
+            rules.push(json!({
+                "network": "tcp",
+                "port": [5228, 5229, 5230],
+                "action": "route",
+                "outbound": "local-direct"
+            }));
+            rules.push(json!({
+                "domain_suffix": ["mtalk.google.com"],
+                "action": "route",
+                "outbound": "local-direct"
+            }));
+            rules.push(json!({
+                "domain": [
+                    "connectivitycheck.gstatic.com",
+                    "connectivitycheck.android.com",
+                    "clients3.google.com"
+                ],
+                "action": "route",
+                "outbound": "local-direct"
+            }));
+            rules.push(json!({
+                "network": "udp",
+                "port": 123,
+                "action": "route",
+                "outbound": "local-direct"
+            }));
+            // Block QUIC (UDP:443) only instead of killing all UDP traffic on the phone.
+            rules.push(json!({"network": "udp", "port": 443, "action": "reject"}));
         }
         rules.push(rule);
     }
@@ -541,13 +570,26 @@ mod tests {
             .iter()
             .position(|r| {
                 r["network"] == "udp"
+                    && r["port"] == 443
                     && r["action"] == "reject"
-                    && r.get("port").is_none()
                     && r.get("domain").is_none()
+                    && r.get("domain_suffix").is_none()
                     && r.get("package_name").is_none()
+                    && r.get("ip_cidr").is_none()
             })
-            .expect("missing fallback UDP reject");
+            .expect("missing fallback UDP:443 QUIC reject");
         assert!(ozon_pkg_idx < global_udp_reject_idx);
+        assert!(route_rules.iter().any(|r| {
+            r["domain_suffix"] == json!(["mtalk.google.com"]) && r["outbound"] == "local-direct"
+        }));
+        assert!(route_rules.iter().any(|r| {
+            r["network"] == "tcp"
+                && r["port"] == json!([5228, 5229, 5230])
+                && r["outbound"] == "local-direct"
+        }));
+        assert!(route_rules.iter().any(|r| {
+            r["network"] == "udp" && r["port"] == 123 && r["outbound"] == "local-direct"
+        }));
 
         assert!(route_rules.iter().any(|r| {
             r["domain_suffix"] == json!(["youtube.com"])
@@ -562,6 +604,9 @@ mod tests {
             .any(|r| { r["domain_suffix"] == json!(["ozon.ru"]) && r["server"] == "system" }));
         assert!(dns_rules.iter().any(|r| {
             r["package_name"] == json!(["ru.ozon.app.android"]) && r["server"] == "system"
+        }));
+        assert!(dns_rules.iter().any(|r| {
+            r["domain_suffix"] == json!(["mtalk.google.com"]) && r["server"] == "system"
         }));
         assert_eq!(cfg["dns"]["reverse_mapping"], true);
 

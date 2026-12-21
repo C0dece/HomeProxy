@@ -34,7 +34,7 @@ import java.util.concurrent.TimeUnit
 
 internal class VpnPlatform(
     private val vpn: VpnService,
-    private val onNetworkChanged: ((Boolean) -> Unit)? = null
+    private val onNetworkChanged: ((hasNetwork: Boolean, switched: Boolean) -> Unit)? = null
 ) : InvocationHandler {
     private val connectivity = vpn.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
     private val dnsExecutor = Executors.newCachedThreadPool()
@@ -219,7 +219,7 @@ internal class VpnPlatform(
     private fun monitor(listener: InterfaceUpdateListener): Any? {
         unmonitor()
         fun publish() {
-            var notifyChanged: Boolean? = null
+            var notifyChanged: Pair<Boolean, Boolean>? = null
             synchronized(networkLock) {
                 try {
                     val best = activePhysicalNetwork()
@@ -232,21 +232,22 @@ internal class VpnPlatform(
                         vpn.setUnderlyingNetworks(arrayOf(best))
                         val key = "${best.networkHandle}:$name"
                         if (lastNetworkKey != key) {
+                            val switched = lastNetworkKey != null
                             lastNetworkKey = key
-                            notifyChanged = true
+                            notifyChanged = true to switched
                         }
                     } else {
                         listener.updateDefaultInterface("", -1, false, false)
                         vpn.setUnderlyingNetworks(null)
                         if (lastNetworkKey != null) {
                             lastNetworkKey = null
-                            notifyChanged = false
+                            notifyChanged = false to false
                         }
                     }
                 } catch (_: Exception) {
                 }
             }
-            notifyChanged?.let { onNetworkChanged?.invoke(it) }
+            notifyChanged?.let { (hasNet, switched) -> onNetworkChanged?.invoke(hasNet, switched) }
         }
         val monitor = object : ConnectivityManager.NetworkCallback() {
             override fun onAvailable(network: Network) = publish()

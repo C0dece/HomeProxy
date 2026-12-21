@@ -40,9 +40,9 @@ class HomeProxyVpnService : VpnService(), CommandServerHandler {
     )
 
     private val platform by lazy {
-        VpnPlatform(this) { hasNet ->
+        VpnPlatform(this) { hasNet, switched ->
             if (hasNet && connected) {
-                if (!probeCoordinator.isShutdown) {
+                if (switched && !probeCoordinator.isShutdown) {
                     probeCoordinator.execute {
                         MobileRuntime.closeConnections(controlPort, secret)
                     }
@@ -156,6 +156,7 @@ class HomeProxyVpnService : VpnService(), CommandServerHandler {
         val configObj = plan.getJSONObject("config")
         val config = configObj.toString()
         Libbox.checkConfig(config)
+        val prevCandidateTags = (0 until candidates.length()).map { candidates.getJSONObject(it).getString("tag") }
         val prevSelected = selected
         val prevHealthy = prevSelected != null && (health[prevSelected] ?: 0) > 0
         val service = core ?: createCore()
@@ -173,20 +174,26 @@ class HomeProxyVpnService : VpnService(), CommandServerHandler {
                 ?: "https://cp.cloudflare.com/generate_204"
         }
         val candidateTags = (0 until candidates.length()).map { candidates.getJSONObject(it).getString("tag") }
+        val sameCandidates = candidateTags == prevCandidateTags
         val manual = manualSelected
         val initialTag = when {
             prevHealthy && prevSelected in candidateTags -> prevSelected
             manual != null && manual in candidateTags -> manual
             else -> candidateTags.firstOrNull()
         }
-        health.clear()
-        failures.clear()
-        latencies.clear()
+        if (!sameCandidates || !prevHealthy) {
+            health.clear()
+            failures.clear()
+            latencies.clear()
+            serverDirect = false
+        }
         if (initialTag != null) {
             try {
                 MobileRuntime.select(controlPort, initialTag, secret)
                 selected = initialTag
-                health[initialTag] = 1
+                if ((health[initialTag] ?: 0) == 0) {
+                    health[initialTag] = 1
+                }
             } catch (_: Exception) {
                 selected = null
             }

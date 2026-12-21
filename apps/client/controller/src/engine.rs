@@ -668,11 +668,7 @@ pub(crate) fn execute_probe_requests(
 ) -> Vec<(String, bool, Option<u32>)> {
     let endpoint = format!("http://127.0.0.1:{probe_port}");
     let targets = probe_target_urls(url);
-    let per_request_ms = if targets.len() > 1 {
-        (timeout_ms / 2).max(1500)
-    } else {
-        timeout_ms.max(1000)
-    };
+    let per_request_ms = timeout_ms.clamp(2000, 10_000);
     let test = |tag: &str, targets: &[&str]| {
         let Ok(proxy) = reqwest::Proxy::all(&endpoint) else {
             return (false, None);

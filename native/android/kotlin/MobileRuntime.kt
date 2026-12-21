@@ -828,7 +828,7 @@ internal object MobileRuntime {
 
     fun testRoute(url: String, port: Int, name: String, secret: String, timeoutMs: Long = 4500L): Boolean = try {
         val targets = probeTargets(url)
-        val perAttemptMs = if (targets.size > 1) (timeoutMs / 2).coerceIn(1500L, 3500L) else timeoutMs.coerceIn(1000L, 15_000L)
+        val perAttemptMs = timeoutMs.coerceIn(2000L, 10_000L)
         val probe = http.newBuilder()
             .callTimeout(perAttemptMs, TimeUnit.MILLISECONDS)
             .proxy(Proxy(Proxy.Type.HTTP, InetSocketAddress("127.0.0.1", port)))

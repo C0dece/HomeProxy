@@ -12,6 +12,8 @@ mod windows_autostart;
 #[cfg(windows)]
 mod windows_mode;
 #[cfg(windows)]
+mod windows_proxy_guard;
+#[cfg(windows)]
 mod windows_server;
 #[cfg(windows)]
 mod windows_updates;
@@ -586,6 +588,10 @@ pub fn run() {
     let builder = builder
         .manage(windows_updates::WindowsUpdates::default())
         .setup(move |app| {
+            // Crash recovery / self-heal: clear stale Windows system proxy if it still points to our port.
+            windows_proxy_guard::clear_stale_system_proxy(
+                windows_proxy_guard::DEFAULT_LOCAL_PROXY_PORT,
+            );
             setup_tray(app)?;
             if let Some(icon) = app.default_window_icon() {
                 if let Some(window) = app.get_webview_window("main") {
@@ -704,6 +710,8 @@ pub fn run() {
         windows_server::restore_server_bundle,
         windows_server::server_firewall_status,
         windows_server::server_firewall_allow,
+        windows_proxy_guard::check_proxy_env,
+        windows_proxy_guard::clear_proxy_env,
         open_logs_folder,
         open_browser_extension_folder
     ]);
@@ -731,6 +739,15 @@ pub fn run() {
         server_stubs::open_browser_extension_folder
     ]);
     builder
-        .run(tauri::generate_context!())
-        .expect("HomeProxy startup failed");
+        .build(tauri::generate_context!())
+        .expect("HomeProxy startup failed")
+        .run(|_app, event| {
+            #[cfg(windows)]
+            if matches!(event, tauri::RunEvent::Exit) {
+                windows_proxy_guard::clear_stale_system_proxy(
+                    windows_proxy_guard::DEFAULT_LOCAL_PROXY_PORT,
+                );
+            }
+            let _ = event;
+        });
 }

@@ -270,6 +270,36 @@ func doProxyProbe(ctx context.Context, client *http.Client, target, method strin
 	return resp.StatusCode, nil
 }
 
+func classifyProxyProbeError(err error) string {
+	if err == nil {
+		return ""
+	}
+	var netErr net.Error
+	if errors.Is(err, context.DeadlineExceeded) || (errors.As(err, &netErr) && netErr.Timeout()) {
+		return "TCP timeout"
+	}
+	msg := strings.ToLower(err.Error())
+	switch {
+	case strings.Contains(msg, "timeout") || strings.Contains(msg, "deadline exceeded"):
+		return "TCP timeout"
+	case strings.Contains(msg, "eof") ||
+		strings.Contains(msg, "tls") ||
+		strings.Contains(msg, "handshake") ||
+		strings.Contains(msg, "x509") ||
+		strings.Contains(msg, "certificate") ||
+		strings.Contains(msg, "connection reset"):
+		return "TLS handshake error / EOF"
+	case strings.Contains(msg, "proxyconnect") ||
+		strings.Contains(msg, "tunnel") ||
+		strings.Contains(msg, "407") ||
+		strings.Contains(msg, "502") ||
+		strings.Contains(msg, "connect"):
+		return "CONNECT fail"
+	default:
+		return "request error"
+	}
+}
+
 func (s *server) probeProxy(ctx context.Context, p proxyInfo) bool {
 	scheme := "http"
 	if p.TLS {
@@ -296,6 +326,7 @@ func (s *server) probeProxy(ctx context.Context, p proxyInfo) bool {
 	for _, target := range probeTargetURLs(s.cfg.ProbeURL) {
 		code, err := doProxyProbe(ctx, client, target, "HEAD", p)
 		if err != nil {
+			log.Printf("probe fail proxy=%s:%d target=%s reason=%s err=%v", p.Host, p.Port, target, classifyProxyProbeError(err), err)
 			continue
 		}
 		if code >= 200 && code < 400 {
@@ -303,10 +334,15 @@ func (s *server) probeProxy(ctx context.Context, p proxyInfo) bool {
 		}
 		if code == 400 || code == 403 || code == 405 || code == 501 {
 			code, err = doProxyProbe(ctx, client, target, "GET", p)
-			if err == nil && code >= 200 && code < 400 {
+			if err != nil {
+				log.Printf("probe fail proxy=%s:%d target=%s method=GET reason=%s err=%v", p.Host, p.Port, target, classifyProxyProbeError(err), err)
+				continue
+			}
+			if code >= 200 && code < 400 {
 				return true
 			}
 		}
+		log.Printf("probe fail proxy=%s:%d target=%s reason=HTTP_%d", p.Host, p.Port, target, code)
 	}
 	return false
 }

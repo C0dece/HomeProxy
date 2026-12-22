@@ -507,6 +507,12 @@ impl Engine {
             return Ok(());
         };
         let results = execute_probe_requests(probe_port, &token, &tags, url, timeout_ms);
+        for (tag, ok, _) in &results {
+            if !ok {
+                self.log
+                    .record_agent("PROBE", &format!("healthcheck failed tag={tag} url={url}"));
+            }
+        }
         self.apply_probe_results(generation, results)
     }
 
@@ -647,16 +653,55 @@ fn probe_target_urls(primary: &str) -> Vec<&str> {
     urls
 }
 
-fn send_probe(client: &Client, target: &str) -> bool {
+pub(crate) fn classify_probe_error(err: &reqwest::Error) -> &'static str {
+    let msg = format!("{err:?} {err}").to_ascii_lowercase();
+    if err.is_timeout() || msg.contains("timed out") || msg.contains("timeout") {
+        "TCP timeout"
+    } else if msg.contains("tls")
+        || msg.contains("ssl")
+        || msg.contains("schannel")
+        || msg.contains("handshake")
+        || msg.contains("certificate")
+        || msg.contains("unexpected eof")
+        || msg.contains("early eof")
+        || msg.contains("eof")
+        || msg.contains("connection reset")
+    {
+        "TLS handshake error / EOF"
+    } else if msg.contains("proxy")
+        || msg.contains("tunnel")
+        || msg.contains("407")
+        || msg.contains("502")
+        || err.is_connect()
+    {
+        "CONNECT fail"
+    } else {
+        "request error"
+    }
+}
+
+fn send_probe_with_reason(client: &Client, target: &str) -> Result<(), &'static str> {
     let acceptable = |status: reqwest::StatusCode| status.is_success() || status.is_redirection();
     match client.head(target).send() {
-        Ok(resp) if acceptable(resp.status()) => true,
-        Ok(resp) if matches!(resp.status().as_u16(), 400 | 403 | 405 | 501) => client
-            .get(target)
-            .send()
-            .is_ok_and(|r| acceptable(r.status())),
-        Ok(_) | Err(_) => false,
+        Ok(resp) if acceptable(resp.status()) => Ok(()),
+        Ok(resp) if matches!(resp.status().as_u16(), 400 | 403 | 405 | 501) => {
+            match client.get(target).send() {
+                Ok(r) if acceptable(r.status()) => Ok(()),
+                Ok(_) => Err("HTTP error"),
+                Err(err) => Err(classify_probe_error(&err)),
+            }
+        }
+        Ok(resp) if resp.status().as_u16() == 407 || resp.status().as_u16() == 502 => {
+            Err("CONNECT fail")
+        }
+        Ok(_) => Err("HTTP error"),
+        Err(err) => Err(classify_probe_error(&err)),
     }
+}
+
+#[cfg(test)]
+fn send_probe(client: &Client, target: &str) -> bool {
+    send_probe_with_reason(client, target).is_ok()
 }
 
 pub(crate) fn execute_probe_requests(
@@ -671,7 +716,7 @@ pub(crate) fn execute_probe_requests(
     let per_request_ms = timeout_ms.clamp(2000, 10_000);
     let test = |tag: &str, targets: &[&str]| {
         let Ok(proxy) = reqwest::Proxy::all(&endpoint) else {
-            return (false, None);
+            return (false, None, Some("CONNECT fail"));
         };
         let Ok(client) = Client::builder()
             .proxy(proxy.basic_auth(tag, token))
@@ -679,16 +724,22 @@ pub(crate) fn execute_probe_requests(
             .timeout(Duration::from_millis(per_request_ms))
             .build()
         else {
-            return (false, None);
+            return (false, None, Some("CONNECT fail"));
         };
+        let mut last_reason = None;
         for &target in targets {
             let started = Instant::now();
-            if send_probe(&client, target) {
-                let latency = started.elapsed().as_millis().max(1) as u32;
-                return (true, Some(latency));
+            match send_probe_with_reason(&client, target) {
+                Ok(()) => {
+                    let latency = started.elapsed().as_millis().max(1) as u32;
+                    return (true, Some(latency), None);
+                }
+                Err(reason) => {
+                    last_reason = Some(reason);
+                }
             }
         }
-        (false, None)
+        (false, None, last_reason)
     };
     std::thread::scope(|scope| {
         let tasks: Vec<_> = tags
@@ -698,7 +749,12 @@ pub(crate) fn execute_probe_requests(
         tasks
             .into_iter()
             .map(|(tag, job)| {
-                let (ok, latency) = job.join().unwrap_or((false, None));
+                let (ok, latency, reason) = job.join().unwrap_or((false, None, Some("panic")));
+                if !ok {
+                    if let Some(reason) = reason {
+                        eprintln!("[PROBE] fail tag={tag} reason={reason}");
+                    }
+                }
                 (tag, ok, latency)
             })
             .collect()

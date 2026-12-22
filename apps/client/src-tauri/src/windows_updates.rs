@@ -915,6 +915,9 @@ async fn resume_controller() -> Result<(), String> {
 }
 
 fn stop_controller() -> Result<bool, String> {
+    crate::windows_proxy_guard::clear_stale_system_proxy(
+        crate::windows_proxy_guard::DEFAULT_LOCAL_PROXY_PORT,
+    );
     let directory = default_dir()?;
     if super::windows_mode::agent_service_running() {
         fs::write(resume_marker(&directory), "service")

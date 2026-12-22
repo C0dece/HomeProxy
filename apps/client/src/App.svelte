@@ -227,6 +227,33 @@
   let logsFilter = $state<'all' | 'conn' | 'sync'>('all')
   let logsLoading = $state(false)
   let dismissedUpdateVersion = $state('')
+  type ProxyEnvWarning = { name: string; value: string; scope: string; port: number; reason: string }
+  let proxyEnvWarnings = $state<ProxyEnvWarning[]>([])
+  let clearingProxyEnv = $state(false)
+
+  async function refreshProxyEnvWarnings() {
+    if (android) return
+    try {
+      const list = await invoke<ProxyEnvWarning[]>('check_proxy_env')
+      proxyEnvWarnings = Array.isArray(list) ? list : []
+    } catch {
+      proxyEnvWarnings = []
+    }
+  }
+
+  async function clearProxyEnvWarnings() {
+    if (clearingProxyEnv || proxyEnvWarnings.length === 0) return
+    clearingProxyEnv = true
+    try {
+      const names = [...new Set(proxyEnvWarnings.map(item => item.name))]
+      await invoke('clear_proxy_env', { names })
+      await refreshProxyEnvWarnings()
+    } catch (err) {
+      error = String(err)
+    } finally {
+      clearingProxyEnv = false
+    }
+  }
   let browserUpdateBusy = $state(false)
   let lastSilentSyncAt = 0
   let lastAutoStartAt = 0
@@ -1249,6 +1276,7 @@
       dismissedUpdateVersion = localStorage.getItem('hp_dismissed_update') || ''
     } catch { /* ignore */ }
     void bootstrapAgent()
+    void refreshProxyEnvWarnings()
     void talk<Update>('update-status').then(applyUpdateStatus).catch(() => {})
     const androidInitialCheck = setTimeout(() => {
       if (android) {
@@ -1823,6 +1851,21 @@
             <p class="notice warning" role="status">
               Обнаружен другой активный TUN-адаптер ({data.tunConflict}). Отключите его, чтобы избежать конфликта DNS и маршрутов.
             </p>
+          {/if}
+          {#if !android && proxyEnvWarnings.length > 0}
+            <div class="notice warning between" role="status">
+              <span>
+                Обнаружены локальные переменные прокси ({proxyEnvWarnings.map(w => `${w.name}=${w.value}`).join(', ')}).
+                {#if proxyEnvWarnings.some(w => w.reason === 'conflicts')}
+                  Они указывают на порт HomeProxy и могут конфликтовать с TUN.
+                {:else}
+                  Указанный локальный порт сейчас не отвечает.
+                {/if}
+              </span>
+              <button type="button" class="small" disabled={clearingProxyEnv} onclick={() => void clearProxyEnvWarnings()}>
+                Очистить переменные
+              </button>
+            </div>
           {/if}
         {/if}
 

@@ -460,6 +460,12 @@ fn ensure_service_for_switch(binary: &Path, directory: &Path) -> Result<bool, St
 
 pub fn switch(tun: bool) -> Result<Value, String> {
     let _guard = CHANGE.try_lock().map_err(|_| "Режим уже переключается")?;
+    if tun {
+        // Never leave our local HTTP proxy enabled in Windows Internet Settings when switching to TUN.
+        crate::windows_proxy_guard::clear_stale_system_proxy(
+            crate::windows_proxy_guard::DEFAULT_LOCAL_PROXY_PORT,
+        );
+    }
     let directory = default_dir()?;
     let request = |name| control(&directory, CONTROL_PORT, name, &Value::Null);
     let previous = match request("status") {

@@ -1627,10 +1627,14 @@
           await admin(token, 'devices/' + editingDevice.id, 'PUT', payload)
         }
         if (dialog === 'proxy') {
+          const username = field('username')
+          const password = field('password')
           const savedProxy = await admin<{ id: string }>(token, 'proxies', 'PUT', {
             id: editingProxy?.id ?? '', name: field('name'), host: field('host'), port: Number(field('port')),
-            tls: fields.has('tls'), username: field('username'), password: field('password'),
-            headers: parseHeaders(proxyHeadersText)
+            tls: fields.has('tls'), username, password,
+            headers: parseHeaders(proxyHeadersText),
+            keepCredentials: Boolean(editingProxy && !username && !password),
+            skipProbe: fields.has('skipProbe')
           })
           if (!editingProxy && savedProxy?.id && data?.users) {
             for (const u of data.users) {
@@ -3460,8 +3464,9 @@
             <label>HTTP-заголовки (по строке <code>Имя: Значение</code>)
               <textarea name="headers" rows="3" bind:value={proxyHeadersText} placeholder="X-Custom-Auth: token"></textarea>
             </label>
-            {#if editingProxy}<small class="muted">Введите действующие учётные данные для проверки новой конфигурации.</small>{/if}
+            {#if editingProxy}<small class="muted">Оставьте логин и пароль пустыми, чтобы сохранить текущие учётные данные.</small>{/if}
             <label class="check"><input name="tls" type="checkbox" checked={Boolean(editingProxy?.tls)} /> TLS к прокси</label>
+            <label class="check"><input name="skipProbe" type="checkbox" /> Сохранить без проверки с сервера</label>
             <button class="primary" disabled={busy}>Сохранить</button>
 
           {:else if dialog === 'group'}

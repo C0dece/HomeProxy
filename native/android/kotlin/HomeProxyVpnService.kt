@@ -60,6 +60,7 @@ class HomeProxyVpnService : VpnService(), CommandServerHandler {
     @Volatile private var probeUrl = ""
     private var candidates = JSONArray()
     private var hasServerDirect = false
+    @Volatile private var lastOutboundsJson: String? = null
     @Volatile private var selected: String? = null
     @Volatile private var manualSelected: String? = null
     @Volatile private var serverDirect = false
@@ -159,10 +160,16 @@ class HomeProxyVpnService : VpnService(), CommandServerHandler {
         val prevCandidateTags = (0 until candidates.length()).map { candidates.getJSONObject(it).getString("tag") }
         val prevSelected = selected
         val prevHealthy = prevSelected != null && (health[prevSelected] ?: 0) > 0
+        val outbounds = configObj.optJSONArray("outbounds") ?: JSONArray()
+        val outboundsJson = outbounds.toString()
+        val outboundsChanged = lastOutboundsJson != null && lastOutboundsJson != outboundsJson
         val service = core ?: createCore()
         service.startOrReloadService(config, OverrideOptions())
+        lastOutboundsJson = outboundsJson
+        if (outboundsChanged) {
+            MobileRuntime.closeConnections(controlPort, secret)
+        }
         candidates = plan.getJSONArray("candidates")
-        val outbounds = configObj.optJSONArray("outbounds") ?: JSONArray()
         hasServerDirect = (0 until outbounds.length()).any { outbounds.getJSONObject(it).optString("tag") == "server-direct" }
         val coreSettings = MobileRuntime.effectiveCoreSettings(state)
         probeIntervalMs = coreSettings.optLong("probeIntervalSec", 20L).coerceIn(5L, 120L) * 1000L
@@ -177,11 +184,11 @@ class HomeProxyVpnService : VpnService(), CommandServerHandler {
         val sameCandidates = candidateTags == prevCandidateTags
         val manual = manualSelected
         val initialTag = when {
-            prevHealthy && prevSelected in candidateTags -> prevSelected
+            prevHealthy && !outboundsChanged && prevSelected in candidateTags -> prevSelected
             manual != null && manual in candidateTags -> manual
             else -> candidateTags.firstOrNull()
         }
-        if (!sameCandidates || !prevHealthy) {
+        if (!sameCandidates || !prevHealthy || outboundsChanged) {
             health.clear()
             failures.clear()
             latencies.clear()
@@ -385,6 +392,7 @@ class HomeProxyVpnService : VpnService(), CommandServerHandler {
         connected = false
         candidates = JSONArray()
         hasServerDirect = false
+        lastOutboundsJson = null
         selected = null
         manualSelected = null
         serverDirect = false

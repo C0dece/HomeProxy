@@ -221,6 +221,55 @@ func validHeaders(headers map[string]string) (string, bool) {
 	return string(encoded), true
 }
 
+var builtinProbeURLs = []string{
+	"https://www.gstatic.com/generate_204",
+	"https://cp.cloudflare.com/generate_204",
+	"https://detectportal.firefox.com/canonical.txt",
+}
+
+func probeTargetURLs(primary string) []string {
+	trimmed := strings.TrimSpace(primary)
+	if trimmed == "" {
+		return builtinProbeURLs
+	}
+	isBuiltin := false
+	for _, u := range builtinProbeURLs {
+		if u == trimmed {
+			isBuiltin = true
+			break
+		}
+	}
+	if !isBuiltin {
+		return []string{trimmed}
+	}
+	targets := make([]string, 0, len(builtinProbeURLs))
+	targets = append(targets, trimmed)
+	for _, u := range builtinProbeURLs {
+		if u != trimmed {
+			targets = append(targets, u)
+		}
+	}
+	return targets
+}
+
+func doProxyProbe(ctx context.Context, client *http.Client, target, method string, p proxyInfo) (int, error) {
+	req, err := http.NewRequestWithContext(ctx, method, target, nil)
+	if err != nil {
+		return 0, err
+	}
+	if len(p.Headers) > 0 && req.URL.Scheme == "http" {
+		for k, v := range p.Headers {
+			req.Header.Set(k, v)
+		}
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return 0, err
+	}
+	resp.Body.Close()
+	return resp.StatusCode, nil
+}
+
 func (s *server) probeProxy(ctx context.Context, p proxyInfo) bool {
 	scheme := "http"
 	if p.TLS {
@@ -232,7 +281,7 @@ func (s *server) probeProxy(ctx context.Context, p proxyInfo) bool {
 	}
 	tr := &http.Transport{
 		Proxy: http.ProxyURL(proxy), DisableKeepAlives: true,
-		DialContext: (&net.Dialer{Timeout: 3 * time.Second}).DialContext,
+		DialContext: (&net.Dialer{Timeout: 5 * time.Second}).DialContext,
 	}
 	if len(p.Headers) > 0 {
 		hdr := make(http.Header, len(p.Headers))
@@ -242,31 +291,49 @@ func (s *server) probeProxy(ctx context.Context, p proxyInfo) bool {
 		tr.ProxyConnectHeader = hdr
 	}
 	defer tr.CloseIdleConnections()
-	client := &http.Client{Transport: tr, Timeout: 6 * time.Second,
+	client := &http.Client{Transport: tr, Timeout: 8 * time.Second,
 		CheckRedirect: func(_ *http.Request, _ []*http.Request) error { return http.ErrUseLastResponse }}
-	req, err := http.NewRequestWithContext(ctx, "HEAD", s.cfg.ProbeURL, nil)
-	if err != nil {
-		return false
-	}
-	if len(p.Headers) > 0 && req.URL.Scheme == "http" {
-		for k, v := range p.Headers {
-			req.Header.Set(k, v)
+	for _, target := range probeTargetURLs(s.cfg.ProbeURL) {
+		code, err := doProxyProbe(ctx, client, target, "HEAD", p)
+		if err != nil {
+			continue
+		}
+		if code >= 200 && code < 400 {
+			return true
+		}
+		if code == 400 || code == 403 || code == 405 || code == 501 {
+			code, err = doProxyProbe(ctx, client, target, "GET", p)
+			if err == nil && code >= 200 && code < 400 {
+				return true
+			}
 		}
 	}
-	resp, err := client.Do(req)
-	if err != nil {
-		return false
-	}
-	resp.Body.Close()
-	return resp.StatusCode >= 200 && resp.StatusCode < 300
+	return false
 }
 
 func (s *server) proxy(w http.ResponseWriter, r *http.Request) {
-	var p proxyInfo
-	if !decode(w, r, &p) {
+	var input struct {
+		proxyInfo
+		SkipProbe       bool `json:"skipProbe"`
+		KeepCredentials bool `json:"keepCredentials"`
+	}
+	if !decode(w, r, &input) {
 		return
 	}
+	p := input.proxyInfo
 	p.Name = strings.TrimSpace(p.Name)
+	fresh := p.ID == ""
+	if !fresh && input.KeepCredentials && p.Username == "" && p.Password == "" {
+		var sealed []byte
+		if err := s.db.QueryRow("SELECT credentials FROM proxies WHERE id=?", p.ID).Scan(&sealed); err == nil {
+			if raw, err := s.secrets.Open(nil, nil, sealed, []byte(p.ID)); err == nil {
+				var cred [2]string
+				if json.Unmarshal(raw, &cred) == nil {
+					p.Username, p.Password = cred[0], cred[1]
+				}
+			}
+		}
+	}
 	headersJSON, headersOK := validHeaders(p.Headers)
 	if p.Name == "" || len(p.Name) > 100 || !validHost(p.Host) || !validPort(p.Port) ||
 		len(p.Username) > 256 || len(p.Password) > 1024 ||
@@ -274,11 +341,14 @@ func (s *server) proxy(w http.ResponseWriter, r *http.Request) {
 		fail(w, 400, "invalid_proxy")
 		return
 	}
-	if !s.probeProxy(r.Context(), p) {
-		fail(w, 422, "proxy_unreachable")
-		return
+	reachable := true
+	if !input.SkipProbe {
+		reachable = s.probeProxy(r.Context(), p)
+		if !reachable {
+			fail(w, 422, "proxy_unreachable")
+			return
+		}
 	}
-	fresh := p.ID == ""
 	if fresh {
 		p.ID = uuid()
 	}
@@ -299,7 +369,7 @@ func (s *server) proxy(w http.ResponseWriter, r *http.Request) {
 		return affected(tx.Exec("UPDATE proxies SET name=?,host=?,port=?,tls=?,credentials=?,headers=? WHERE id=?", p.Name, p.Host, p.Port, p.TLS, sealed, headersJSON, p.ID))
 	})
 	if !report(w, err) {
-		send(w, 200, obj{"id": p.ID})
+		send(w, 200, obj{"id": p.ID, "reachable": reachable})
 	}
 }
 

@@ -406,7 +406,7 @@ mod tests {
             json!(["direct-0", "home", "unavailable"])
         );
         let binary = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../../.tools/sing-box-1.14.4-windows-amd64/sing-box.exe");
+            .join("../../../.tools/sing-box-1.14.11-windows-amd64/sing-box.exe");
         fixture["profile"] = json!("DIRECT_INTERNET");
         let direct = render(&fixture.to_string()).unwrap();
         assert!(direct["config"]["dns"]["servers"][2]
@@ -611,7 +611,7 @@ mod tests {
         assert_eq!(cfg["dns"]["reverse_mapping"], true);
 
         let binary = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../../.tools/sing-box-1.14.4-windows-amd64/sing-box.exe");
+            .join("../../../.tools/sing-box-1.14.11-windows-amd64/sing-box.exe");
         if cfg!(windows) && binary.exists() {
             use std::{
                 io::Write,

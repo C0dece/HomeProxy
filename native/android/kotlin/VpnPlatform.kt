@@ -12,6 +12,7 @@ import android.os.CancellationSignal
 import android.os.ParcelFileDescriptor
 import android.system.ErrnoException
 import android.system.OsConstants
+import android.util.Log
 import io.nekohasekai.libbox.ConnectionOwner
 import io.nekohasekai.libbox.ExchangeContext
 import io.nekohasekai.libbox.Func
@@ -31,6 +32,7 @@ import java.net.NetworkInterface as JavaInterface
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 
 internal class VpnPlatform(
     private val vpn: VpnService,
@@ -42,6 +44,7 @@ internal class VpnPlatform(
     private var tunnel: ParcelFileDescriptor? = null
     private var callback: ConnectivityManager.NetworkCallback? = null
     @Volatile private var lastNetworkKey: String? = null
+    @Volatile private var lastInterfaceKey: String? = null
     private val localDns = object : LocalDNSTransport {
         override fun raw(): Boolean = true
 
@@ -49,11 +52,13 @@ internal class VpnPlatform(
             ctx.errorCode(2)
         }
 
-        private fun queryNetwork(net: Network, message: ByteArray, ctx: ExchangeContext): Int {
+        private fun queryNetwork(net: Network, message: ByteArray, ctx: ExchangeContext, cancelled: AtomicBoolean): Int {
+            if (cancelled.get()) return 2
             val signal = CancellationSignal()
             val latch = CountDownLatch(1)
             var status = 2
             ctx.onCancel(Func {
+                cancelled.set(true)
                 signal.cancel()
                 latch.countDown()
             })
@@ -99,18 +104,19 @@ internal class VpnPlatform(
         }
 
         override fun exchange(ctx: ExchangeContext, message: ByteArray) {
+            val cancelled = AtomicBoolean(false)
             val candidates = physical()
             val primary = activePhysicalNetwork(candidates)
             if (primary == null) {
                 ctx.errorCode(2)
                 return
             }
-            var code = queryNetwork(primary, message, ctx)
-            if (code == 0) return
+            var code = queryNetwork(primary, message, ctx, cancelled)
+            if (code == 0 || cancelled.get()) return
             val fallback = candidates.firstOrNull { it != primary }
             if (fallback != null) {
-                code = queryNetwork(fallback, message, ctx)
-                if (code == 0) return
+                code = queryNetwork(fallback, message, ctx, cancelled)
+                if (code == 0 || cancelled.get()) return
             }
             if (code < 0) ctx.errnoCode(-code) else ctx.errorCode(code)
         }
@@ -125,7 +131,12 @@ internal class VpnPlatform(
             "openTun" -> openTun(args[0] as TunOptions)
             "usePlatformAutoDetectInterfaceControl" -> true
             "autoDetectInterfaceControl" -> {
-                check(vpn.protect(args[0] as Int))
+                val fd = args[0] as Int
+                val ok = vpn.protect(fd)
+                if (!ok) {
+                    Log.w("HomeProxyVpn", "vpn.protect($fd) returned false")
+                }
+                check(ok)
                 null
             }
             "startDefaultInterfaceMonitor" -> monitor(args[0] as InterfaceUpdateListener)
@@ -228,19 +239,28 @@ internal class VpnPlatform(
                     if (best != null && name != null && index != null) {
                         val metered = connectivity.getNetworkCapabilities(best)
                             ?.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED) != true
-                        listener.updateDefaultInterface(name, index, metered, false)
-                        vpn.setUnderlyingNetworks(arrayOf(best))
                         val key = "${best.networkHandle}:$name"
+                        val ifaceKey = "$key:$index:$metered"
+                        if (lastInterfaceKey != ifaceKey) {
+                            lastInterfaceKey = ifaceKey
+                            listener.updateDefaultInterface(name, index, metered, false)
+                            vpn.setUnderlyingNetworks(arrayOf(best))
+                        }
                         if (lastNetworkKey != key) {
                             val switched = lastNetworkKey != null
                             lastNetworkKey = key
+                            Log.i("HomeProxyVpn", "network=$key switched=$switched metered=$metered")
                             notifyChanged = true to switched
                         }
                     } else {
-                        listener.updateDefaultInterface("", -1, false, false)
-                        vpn.setUnderlyingNetworks(null)
+                        if (lastInterfaceKey != null) {
+                            lastInterfaceKey = null
+                            listener.updateDefaultInterface("", -1, false, false)
+                            vpn.setUnderlyingNetworks(null)
+                        }
                         if (lastNetworkKey != null) {
                             lastNetworkKey = null
+                            Log.i("HomeProxyVpn", "network lost")
                             notifyChanged = false to false
                         }
                     }
@@ -269,6 +289,7 @@ internal class VpnPlatform(
         }
         callback = null
         lastNetworkKey = null
+        lastInterfaceKey = null
         return null
     }
 

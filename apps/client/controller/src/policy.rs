@@ -1333,7 +1333,7 @@ mod tests {
                 || r["domain"] == json!(["entry-off.example"])));
 
         let binary = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../../.tools/sing-box-1.14.4-windows-amd64/sing-box.exe");
+            .join("../../../.tools/sing-box-1.14.11-windows-amd64/sing-box.exe");
         if cfg!(windows) && binary.exists() {
             let mut child = Command::new(&binary)
                 .args(["check", "-c", "stdin"])
@@ -1407,7 +1407,7 @@ mod tests {
         assert_eq!(apps["users"][0]["password"], "secret");
 
         let binary = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../../.tools/sing-box-1.14.4-windows-amd64/sing-box.exe");
+            .join("../../../.tools/sing-box-1.14.11-windows-amd64/sing-box.exe");
         if cfg!(windows) && binary.exists() {
             let mut child = Command::new(&binary)
                 .args(["check", "-c", "stdin"])
@@ -1454,7 +1454,7 @@ mod tests {
             listen: ProxyListen::default(),
         };
         let binary = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../../.tools/sing-box-1.14.4-windows-amd64/sing-box.exe");
+            .join("../../../.tools/sing-box-1.14.11-windows-amd64/sing-box.exe");
         for (proto, user, tls) in [
             ("HTTP", "alice", false),
             ("SOCKS5", "alice", false),
@@ -1585,7 +1585,7 @@ mod tests {
         assert_eq!(generated.config["dns"]["strategy"], "prefer_ipv4");
 
         let binary = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../../.tools/sing-box-1.14.4-windows-amd64/sing-box.exe");
+            .join("../../../.tools/sing-box-1.14.11-windows-amd64/sing-box.exe");
         if cfg!(windows) && binary.exists() {
             let mut child = Command::new(&binary)
                 .args(["check", "-c", "stdin"])
@@ -1696,7 +1696,7 @@ mod tests {
         );
 
         let binary = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../../.tools/sing-box-1.14.4-windows-amd64/sing-box.exe");
+            .join("../../../.tools/sing-box-1.14.11-windows-amd64/sing-box.exe");
         if cfg!(windows) && binary.exists() {
             let mut child = Command::new(&binary)
                 .args(["check", "-c", "stdin"])

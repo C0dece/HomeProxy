@@ -74,7 +74,7 @@ try {
     }
     Invoke-BuildStep { & $Go build -mod=readonly -trimpath -o dist/homeproxy-verify-release.exe ./updater/server }
     New-Item -ItemType Directory -Path $WindowsDirectory -Force | Out-Null
-    $core = (Resolve-Path '.tools/sing-box-1.14.4-windows-amd64').Path
+    $core = (Resolve-Path '.tools/sing-box-1.14.11-windows-amd64').Path
     if ($ServerOnly) {
         Copy-Item -LiteralPath 'dist/homeproxy-server.exe','dist/homeproxy-verify-release.exe' -Destination $WindowsDirectory -Force
         Copy-Item -LiteralPath (Join-Path $core 'sing-box.exe') -Destination $WindowsDirectory -Force

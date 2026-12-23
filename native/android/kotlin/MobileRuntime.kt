@@ -6,7 +6,10 @@ import android.content.pm.ApplicationInfo
 import android.net.InetAddresses
 import android.os.SystemClock
 import android.util.Base64
+import android.util.Log
+import okhttp3.ConnectionPool
 import okhttp3.Credentials
+import okhttp3.Dispatcher
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -49,6 +52,14 @@ internal object MobileRuntime {
         .connectTimeout(8, TimeUnit.SECONDS)
         .readTimeout(12, TimeUnit.SECONDS)
         .callTimeout(15, TimeUnit.SECONDS)
+        .followRedirects(false).followSslRedirects(false).build()
+    private val probeDispatcher = Dispatcher().apply {
+        maxRequests = 64
+        maxRequestsPerHost = 32
+    }
+    private val probeHttp = OkHttpClient.Builder()
+        .dispatcher(probeDispatcher)
+        .connectionPool(ConnectionPool(0, 1, TimeUnit.SECONDS))
         .followRedirects(false).followSslRedirects(false).build()
     private val localHttp = OkHttpClient.Builder().proxy(Proxy.NO_PROXY)
         .connectTimeout(1, TimeUnit.SECONDS)
@@ -637,11 +648,13 @@ internal object MobileRuntime {
             }
             message = null
             syncInterval = effectiveCoreSettings(saved).optLong("syncIntervalSec", 10L).coerceIn(5L, 300L) * 1000L
-        } catch (_: IOException) {
+        } catch (err: IOException) {
+            Log.w("HomeProxyVpn", "sync IO error: ${err.message}")
             online = false
             message = "Сервер недоступен. Используются сохранённые настройки"
             syncInterval = minOf(syncInterval * 2, 120_000L)
         } catch (error: Exception) {
+            Log.w("HomeProxyVpn", "sync error: ${error.message}")
             message = if (error is MobileFailure) error.message else "Сервер вернул неверные настройки"
             syncInterval = minOf(syncInterval * 2, 120_000L)
         }
@@ -806,18 +819,24 @@ internal object MobileRuntime {
     private fun probeTargets(primary: String): List<String> {
         val trimmed = primary.trim()
         if (trimmed.isEmpty()) return builtinProbeUrls
-        if (trimmed !in builtinProbeUrls) return listOf(trimmed)
+        val isLoopback = try {
+            val host = URI(trimmed).host
+            host == "127.0.0.1" || host == "localhost" || host == "::1"
+        } catch (_: Exception) {
+            false
+        }
+        if (isLoopback) return listOf(trimmed)
         return listOf(trimmed) + builtinProbeUrls.filter { it != trimmed }
     }
 
     private fun runSingleProbe(probe: OkHttpClient, target: String): Boolean = try {
-        val headReq = Request.Builder().url(target).head().build()
+        val headReq = Request.Builder().url(target).header("Connection", "close").head().build()
         val headCode = probe.newCall(headReq).execute().use { resp ->
             if (resp.isSuccessful || resp.isRedirect) return true
             resp.code
         }
         if (headCode == 400 || headCode == 403 || headCode == 405 || headCode == 501) {
-            val getReq = Request.Builder().url(target).get().build()
+            val getReq = Request.Builder().url(target).header("Connection", "close").get().build()
             probe.newCall(getReq).execute().use { it.isSuccessful || it.isRedirect }
         } else {
             false
@@ -829,7 +848,9 @@ internal object MobileRuntime {
     fun testRoute(url: String, port: Int, name: String, secret: String, timeoutMs: Long = 4500L): Boolean = try {
         val targets = probeTargets(url)
         val perAttemptMs = timeoutMs.coerceIn(2000L, 10_000L)
-        val probe = http.newBuilder()
+        val probe = probeHttp.newBuilder()
+            .connectTimeout(perAttemptMs, TimeUnit.MILLISECONDS)
+            .readTimeout(perAttemptMs, TimeUnit.MILLISECONDS)
             .callTimeout(perAttemptMs, TimeUnit.MILLISECONDS)
             .proxy(Proxy(Proxy.Type.HTTP, InetSocketAddress("127.0.0.1", port)))
             .proxyAuthenticator { _, response ->

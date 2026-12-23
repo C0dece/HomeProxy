@@ -6,6 +6,7 @@ import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.Intent
 import android.net.VpnService
+import android.util.Log
 import io.nekohasekai.libbox.CommandServer
 import io.nekohasekai.libbox.CommandServerHandler
 import io.nekohasekai.libbox.Libbox
@@ -61,6 +62,7 @@ class HomeProxyVpnService : VpnService(), CommandServerHandler {
     private var candidates = JSONArray()
     private var hasServerDirect = false
     @Volatile private var lastOutboundsJson: String? = null
+    @Volatile private var lastConfigJson: String? = null
     @Volatile private var selected: String? = null
     @Volatile private var manualSelected: String? = null
     @Volatile private var serverDirect = false
@@ -163,11 +165,16 @@ class HomeProxyVpnService : VpnService(), CommandServerHandler {
         val outbounds = configObj.optJSONArray("outbounds") ?: JSONArray()
         val outboundsJson = outbounds.toString()
         val outboundsChanged = lastOutboundsJson != null && lastOutboundsJson != outboundsJson
-        val service = core ?: createCore()
-        service.startOrReloadService(config, OverrideOptions())
-        lastOutboundsJson = outboundsJson
-        if (outboundsChanged) {
-            MobileRuntime.closeConnections(controlPort, secret)
+        val configUnchanged = connected && core != null && lastConfigJson == config
+        if (!configUnchanged) {
+            val service = core ?: createCore()
+            service.startOrReloadService(config, OverrideOptions())
+            lastConfigJson = config
+            lastOutboundsJson = outboundsJson
+            if (outboundsChanged) {
+                Log.i("HomeProxyVpn", "outbounds changed, closing connections")
+                MobileRuntime.closeConnections(controlPort, secret)
+            }
         }
         candidates = plan.getJSONArray("candidates")
         hasServerDirect = (0 until outbounds.length()).any { outbounds.getJSONObject(it).optString("tag") == "server-direct" }
@@ -194,17 +201,28 @@ class HomeProxyVpnService : VpnService(), CommandServerHandler {
             latencies.clear()
             serverDirect = false
         }
-        if (initialTag != null) {
-            try {
-                MobileRuntime.select(controlPort, initialTag, secret)
-                selected = initialTag
-                if ((health[initialTag] ?: 0) == 0) {
-                    health[initialTag] = 1
+        if (initialTag != null && (!configUnchanged || selected != initialTag)) {
+            var applied = false
+            for (attempt in 1..3) {
+                try {
+                    MobileRuntime.select(controlPort, initialTag, secret)
+                    selected = initialTag
+                    if ((health[initialTag] ?: 0) == 0) {
+                        health[initialTag] = 1
+                    }
+                    applied = true
+                    break
+                } catch (err: Exception) {
+                    Log.w("HomeProxyVpn", "select($initialTag) attempt $attempt failed: ${err.message}")
+                    if (attempt < 3) {
+                        try { Thread.sleep(150L) } catch (_: InterruptedException) { break }
+                    }
                 }
-            } catch (_: Exception) {
+            }
+            if (!applied) {
                 selected = null
             }
-        } else {
+        } else if (initialTag == null) {
             selected = null
         }
         connected = true
@@ -309,10 +327,16 @@ class HomeProxyVpnService : VpnService(), CommandServerHandler {
             }
             if (next != selected) {
                 val hadSelected = selected != null
-                MobileRuntime.select(controlPort, next ?: "unavailable", secret)
-                selected = next
-                if (hadSelected != (next != null)) {
-                    showNotification()
+                val targetTag = next ?: "unavailable"
+                try {
+                    MobileRuntime.select(controlPort, targetTag, secret)
+                    Log.i("HomeProxyVpn", "probe switched route: $selected -> $targetTag")
+                    selected = next
+                    if (hadSelected != (next != null)) {
+                        showNotification()
+                    }
+                } catch (err: Exception) {
+                    Log.w("HomeProxyVpn", "probe failed to select $targetTag: ${err.message}")
                 }
             }
         } finally {
@@ -393,6 +417,7 @@ class HomeProxyVpnService : VpnService(), CommandServerHandler {
         candidates = JSONArray()
         hasServerDirect = false
         lastOutboundsJson = null
+        lastConfigJson = null
         selected = null
         manualSelected = null
         serverDirect = false
@@ -425,6 +450,10 @@ class HomeProxyVpnService : VpnService(), CommandServerHandler {
     override fun getSystemProxyStatus(): SystemProxyStatus = SystemProxyStatus()
     override fun setSystemProxyEnabled(enabled: Boolean) { throw UnsupportedOperationException("System proxy unavailable") }
     override fun triggerNativeCrash() { throw UnsupportedOperationException("Crash command unavailable") }
-    override fun writeDebugMessage(message: String) { }
+    override fun writeDebugMessage(message: String) {
+        if (message.contains("ERROR", ignoreCase = true) || message.contains("WARN", ignoreCase = true) || message.contains("FATAL", ignoreCase = true)) {
+            Log.w("HomeProxyVpn", message)
+        }
+    }
     override fun connectSSHAgent(): Int { throw UnsupportedOperationException("SSH agent unavailable") }
 }

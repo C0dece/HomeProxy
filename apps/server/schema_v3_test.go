@@ -50,7 +50,7 @@ func testServer(t *testing.T, probeURL string) (*server, string) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	singBox := filepath.Join("..", "..", ".tools", "sing-box-1.14.4-windows-amd64", "sing-box.exe")
+	singBox := filepath.Join("..", "..", ".tools", "sing-box-1.14.11-windows-amd64", "sing-box.exe")
 	if _, err := os.Stat(singBox); err != nil {
 		t.Fatalf("sing-box binary not found at %s: %v", singBox, err)
 	}

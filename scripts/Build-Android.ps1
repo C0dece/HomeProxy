@@ -65,9 +65,9 @@ try {
     }
     $source = Join-Path $tools 'sing-box'
     if (!(Test-Path -LiteralPath (Join-Path $source '.git'))) {
-        git clone --quiet --depth 1 --branch v1.14.4 https://github.com/SagerNet/sing-box.git $source
+        git clone --quiet --depth 1 --branch v1.14.11 https://github.com/SagerNet/sing-box.git $source
     }
-    if ((git -C $source rev-parse HEAD) -ne 'c005f35300ce76427dc285481ec5695f5b179cd2') { throw 'Unexpected sing-box source revision.' }
+    if ((git -C $source rev-parse HEAD) -ne 'dd41fd809165ededc39f55d8017713cc7a223b30') { throw 'Unexpected sing-box source revision.' }
     $patch = (Resolve-Path 'native/android/libbox-private-config.patch').Path
     $PSNativeCommandUseErrorActionPreference = $false
     git -C $source apply --unidiff-zero --reverse --check $patch 2>$null

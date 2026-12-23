@@ -618,7 +618,7 @@ mod tests {
             .map(PathBuf::from)
             .unwrap_or_else(|| {
                 Path::new(env!("CARGO_MANIFEST_DIR"))
-                    .join("../../../.tools/sing-box-1.14.4-windows-amd64/sing-box.exe")
+                    .join("../../../.tools/sing-box-1.14.11-windows-amd64/sing-box.exe")
             });
         if binary.exists() {
             let mut child = Command::new(binary)
@@ -761,7 +761,7 @@ mod tests {
             .map(PathBuf::from)
             .unwrap_or_else(|| {
                 Path::new(env!("CARGO_MANIFEST_DIR"))
-                    .join("../../../.tools/sing-box-1.14.4-windows-amd64/sing-box.exe")
+                    .join("../../../.tools/sing-box-1.14.11-windows-amd64/sing-box.exe")
             });
         if binary.exists() {
             for cfg in [config, domain_config] {
@@ -886,7 +886,7 @@ mod tests {
             .map(PathBuf::from)
             .unwrap_or_else(|| {
                 Path::new(env!("CARGO_MANIFEST_DIR"))
-                    .join("../../../.tools/sing-box-1.14.4-windows-amd64/sing-box.exe")
+                    .join("../../../.tools/sing-box-1.14.11-windows-amd64/sing-box.exe")
             });
         if binary.exists() {
             let mut child = Command::new(&binary)

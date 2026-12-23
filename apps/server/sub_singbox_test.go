@@ -20,7 +20,7 @@ func singboxCheckConfig(t *testing.T, configBytes []byte) {
 	t.Helper()
 	singbox := os.Getenv("HOMEPROXY_TEST_SINGBOX")
 	if singbox == "" {
-		singbox = filepath.Join("..", "..", ".tools", "sing-box-1.14.4-windows-amd64", "sing-box.exe")
+		singbox = filepath.Join("..", "..", ".tools", "sing-box-1.14.11-windows-amd64", "sing-box.exe")
 	}
 	if _, err := os.Stat(singbox); err != nil {
 		if runtime.GOOS != "windows" {

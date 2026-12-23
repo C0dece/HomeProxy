@@ -1,6 +1,6 @@
 param(
     [string]$Go = 'go.exe',
-    [string]$SingBox = '.tools/sing-box-1.14.4-windows-amd64/sing-box.exe',
+    [string]$SingBox = '.tools/sing-box-1.14.11-windows-amd64/sing-box.exe',
     [string]$Python = 'python.exe',
     [string]$OpenSsl = 'C:\Program Files\Git\usr\bin\openssl.exe',
     [string]$WindowsDirectory = 'dist/windows',

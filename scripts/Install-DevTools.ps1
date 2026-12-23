@@ -7,16 +7,16 @@ $Destination = [IO.Path]::GetFullPath($Destination)
 New-Item -ItemType Directory -Path $Destination -Force | Out-Null
 $downloads = @(
     @{
-        File = 'go1.27.4.windows-amd64.zip'
-        Url = 'https://go.dev/dl/go1.27.4.windows-amd64.zip'
-        Sha256 = '178ab98950ac69ab25069307dc6ade79f3816e414cce95b4da166a115cde1e7e'
+        File = 'go1.27.5.windows-amd64.zip'
+        Url = 'https://go.dev/dl/go1.27.5.windows-amd64.zip'
+        Sha256 = 'd32fac0b088b92c35df5c230fd5e8a71f3b68c5196c5c53dd349cbcb989e1847'
         Bin = 'go/bin/go.exe'
     },
     @{
-        File = 'sing-box-1.14.4-windows-amd64.zip'
-        Url = 'https://github.com/SagerNet/sing-box/releases/download/v1.14.4/sing-box-1.14.4-windows-amd64.zip'
-        Sha256 = '99185d75d314a07dbba4a130c8ad986cbeb629a07927975636b341ca61f991df'
-        Bin = 'sing-box-1.14.4-windows-amd64/sing-box.exe'
+        File = 'sing-box-1.14.11-windows-amd64.zip'
+        Url = 'https://github.com/SagerNet/sing-box/releases/download/v1.14.11/sing-box-1.14.11-windows-amd64.zip'
+        Sha256 = '8cccfc8e6c8f1fe5c52095f62140b86c0b507a94b94010db4281b7dec7c27405'
+        Bin = 'sing-box-1.14.11-windows-amd64/sing-box.exe'
     }
 )
 foreach ($download in $downloads) {

@@ -124,7 +124,7 @@ func TestCoreSettingsEndpointPersistsAndBumpsRevision(t *testing.T) {
 	// s.core.replace always invokes e.binary ("sing-box check"), so skip replace when binary isn't configured only if mocked?
 	// Let's check: when binary doesn't exist, PUT would fail core_config_rejected unless binary exists.
 	// Find bundled sing-box.exe if present on Windows, otherwise verify PUT rejection path cleanly.
-	bundled := filepath.Join("..", "..", ".tools", "sing-box-1.14.4-windows-amd64", "sing-box.exe")
+	bundled := filepath.Join("..", "..", ".tools", "sing-box-1.14.11-windows-amd64", "sing-box.exe")
 	if _, statErr := os.Stat(bundled); statErr == nil {
 		s.core.binary = bundled
 		ctrl, err := loopbackAddress()

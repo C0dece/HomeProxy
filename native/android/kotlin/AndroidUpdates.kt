@@ -12,6 +12,7 @@ import android.util.Base64
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.OkHttpClient
+import okhttp3.Protocol
 import okhttp3.Request
 import org.json.JSONObject
 import java.io.File
@@ -34,9 +35,13 @@ internal object AndroidUpdates {
     private class RateLimitException : Exception()
     val worker = Executors.newSingleThreadExecutor()
     val statusWorker = Executors.newCachedThreadPool()
-    private val client = OkHttpClient.Builder().followRedirects(false).followSslRedirects(false)
+    private val client = OkHttpClient.Builder()
+        .protocols(listOf(Protocol.HTTP_1_1))
+        .followRedirects(false)
+        .followSslRedirects(false)
         .connectTimeout(15, TimeUnit.SECONDS)
-        .readTimeout(30, TimeUnit.SECONDS).build()
+        .readTimeout(30, TimeUnit.SECONDS)
+        .build()
     private val channels = setOf("dev", "beta", "stable")
     private val versionFormat = Regex("v?(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)")
     private val shaFormat = Regex("[a-fA-F0-9]{64}")
@@ -112,6 +117,9 @@ internal object AndroidUpdates {
         } catch (_: NoRouteToHostException) {
             notice = "Нет подключения к сети. Проверьте интернет."
             return status(context)
+        } catch (err: IOException) {
+            notice = "Ошибка сети при проверке обновлений: ${err.javaClass.simpleName}."
+            return status(context)
         }
         System.loadLibrary("homeproxy_desktop_lib")
         val key = decode(source.getString("key").trim().removeSurrounding("-----BEGIN PUBLIC KEY-----", "-----END PUBLIC KEY-----"))
@@ -175,24 +183,33 @@ internal object AndroidUpdates {
     }
 
     private fun <T> request(context: Context, address: String, read: (InputStream) -> T): T {
-        var next = url(context, address)
-        repeat(6) {
-            val req = Request.Builder().url(next).header("User-Agent", "HomeProxy-Android").build()
-            client.newCall(req).execute().use { response ->
-                if (response.isRedirect) {
-                    val location = response.header("Location")?.let(next::resolve)
-                        ?: throw MobileFailure("Некорректный адрес перенаправления")
-                    next = url(context, location.toString())
-                } else {
-                    if (response.code == 429 || (response.code == 403 && response.header("X-RateLimit-Remaining") == "0")) {
-                        throw RateLimitException()
+        var lastError: IOException? = null
+        for (attempt in 0..2) {
+            try {
+                var next = url(context, address)
+                repeat(6) {
+                    val req = Request.Builder().url(next).header("User-Agent", "HomeProxy-Android").build()
+                    client.newCall(req).execute().use { response ->
+                        if (response.isRedirect) {
+                            val location = response.header("Location")?.let(next::resolve)
+                                ?: throw MobileFailure("Некорректный адрес перенаправления")
+                            next = url(context, location.toString())
+                        } else {
+                            if (response.code == 429 || (response.code == 403 && response.header("X-RateLimit-Remaining") == "0")) {
+                                throw RateLimitException()
+                            }
+                            if (!response.isSuccessful) throw MobileFailure("Источник обновлений недоступен")
+                            return response.body?.byteStream()?.use(read) ?: throw MobileFailure("Пустой ответ источника")
+                        }
                     }
-                    if (!response.isSuccessful) throw MobileFailure("Источник обновлений недоступен")
-                    return response.body?.byteStream()?.use(read) ?: throw MobileFailure("Пустой ответ источника")
                 }
+                throw MobileFailure("Слишком много перенаправлений")
+            } catch (err: IOException) {
+                lastError = err
+                if (attempt < 2) Thread.sleep(600L)
             }
         }
-        throw MobileFailure("Слишком много перенаправлений")
+        throw lastError ?: IOException("Ошибка загрузки обновлений")
     }
 
     private fun InputStream.readBounded(size: Int): ByteArray {

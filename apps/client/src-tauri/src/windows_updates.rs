@@ -154,6 +154,7 @@ fn build_http_client(timeout: Duration) -> Result<reqwest::Client, String> {
     });
     reqwest::Client::builder()
         .redirect(policy)
+        .http1_only()
         .connect_timeout(Duration::from_secs(15))
         .timeout(timeout)
         .tcp_keepalive(Duration::from_secs(20))
@@ -175,6 +176,7 @@ fn build_download_client(proxy_url: Option<&str>) -> Result<reqwest::Client, Str
     });
     let mut builder = reqwest::Client::builder()
         .redirect(policy)
+        .http1_only()
         .connect_timeout(Duration::from_secs(20))
         .read_timeout(Duration::from_secs(30))
         .tcp_keepalive(Duration::from_secs(20))
@@ -202,6 +204,40 @@ fn local_agent_proxy_url() -> Option<String> {
     (1024..=65531)
         .contains(&port)
         .then(|| format!("http://127.0.0.1:{port}"))
+}
+
+async fn fetch_metadata_with_fallback(
+    direct_client: &reqwest::Client,
+    proxy_client: Option<&reqwest::Client>,
+    url: &str,
+    max: usize,
+) -> Result<Vec<u8>, String> {
+    let mut last_err = String::new();
+    for attempt in 0..3 {
+        let use_proxy = attempt == 1 && proxy_client.is_some();
+        let active_client = if use_proxy {
+            proxy_client.unwrap()
+        } else {
+            direct_client
+        };
+        match fetch_limited(active_client, url, max).await {
+            Ok(bytes) => return Ok(bytes),
+            Err(err) => {
+                eprintln!(
+                    "[UPDATE] metadata fetch failed attempt={} proxy={} url={} err={}",
+                    attempt + 1,
+                    use_proxy,
+                    url,
+                    err
+                );
+                last_err = err;
+                if attempt < 2 {
+                    std::thread::sleep(Duration::from_millis(450));
+                }
+            }
+        }
+    }
+    Err(last_err)
 }
 
 fn emit_progress<R: tauri::Runtime>(
@@ -552,28 +588,48 @@ pub(crate) async fn command<R: tauri::Runtime>(
                 .trim_end_matches('/')
                 .to_string();
             let client = build_http_client(Duration::from_secs(25))?;
+            let proxy_addr = tauri::async_runtime::spawn_blocking(local_agent_proxy_url)
+                .await
+                .ok()
+                .flatten();
+            let proxy_client = proxy_addr
+                .as_deref()
+                .and_then(|addr| build_download_client(Some(addr)).ok());
             let manifest_url = format!("{feed_base}/release.json");
             let sig_url = format!("{feed_base}/release.sig");
-            let manifest_bytes =
-                match fetch_limited(&client, &manifest_url, MAX_MANIFEST_BYTES).await {
-                    Ok(bytes) => bytes,
-                    Err(err) => {
-                        if let Some(soft) = classify_check_error(&err) {
-                            drop(progress_guard);
-                            notice = Some(soft);
-                            let offer = state.offer.lock().await;
-                            return Ok(build_status_json(
-                                &installed_version,
-                                paused,
-                                &offer,
-                                notice,
-                                current_progress(app),
-                            ));
-                        }
-                        return Err("Не удалось получить манифест обновлений Windows".into());
+            let manifest_bytes = match fetch_metadata_with_fallback(
+                &client,
+                proxy_client.as_ref(),
+                &manifest_url,
+                MAX_MANIFEST_BYTES,
+            )
+            .await
+            {
+                Ok(bytes) => bytes,
+                Err(err) => {
+                    if let Some(soft) = classify_check_error(&err) {
+                        drop(progress_guard);
+                        notice = Some(soft);
+                        let offer = state.offer.lock().await;
+                        return Ok(build_status_json(
+                            &installed_version,
+                            paused,
+                            &offer,
+                            notice,
+                            current_progress(app),
+                        ));
                     }
-                };
-            let sig_bytes = match fetch_limited(&client, &sig_url, MAX_SIGNATURE_BYTES).await {
+                    return Err("Не удалось получить манифест обновлений Windows".into());
+                }
+            };
+            let sig_bytes = match fetch_metadata_with_fallback(
+                &client,
+                proxy_client.as_ref(),
+                &sig_url,
+                MAX_SIGNATURE_BYTES,
+            )
+            .await
+            {
                 Ok(bytes) => bytes,
                 Err(err) => {
                     if let Some(soft) = classify_check_error(&err) {

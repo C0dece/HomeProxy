@@ -1570,6 +1570,16 @@
     })
   }
 
+  function applyProxyRoute(targetUserId: string, proxyIds: string[], note: string) {
+    if (!targetUserId) return
+    void task(async () => {
+      await admin(token, 'routes', 'PUT', { userId: targetUserId, proxyIds })
+      await load()
+      onStateMutated?.()
+      message = note
+    })
+  }
+
   function selectUser(id: string) {
     userId = id
     selected = data?.routes.filter(route => route.userId === id).map(route => route.proxyId) ?? []
@@ -1629,21 +1639,13 @@
         if (dialog === 'proxy') {
           const username = field('username')
           const password = field('password')
-          const savedProxy = await admin<{ id: string }>(token, 'proxies', 'PUT', {
+          await admin<{ id: string }>(token, 'proxies', 'PUT', {
             id: editingProxy?.id ?? '', name: field('name'), host: field('host'), port: Number(field('port')),
             tls: fields.has('tls'), username, password,
             headers: parseHeaders(proxyHeadersText),
             keepCredentials: Boolean(editingProxy && !username && !password),
             skipProbe: fields.has('skipProbe')
           })
-          if (!editingProxy && savedProxy?.id && data?.users) {
-            for (const u of data.users) {
-              const hasRoute = data.routes.some(route => route.userId === u.id)
-              if (!hasRoute) {
-                await admin(token, 'routes', 'PUT', { userId: u.id, proxyIds: [savedProxy.id] })
-              }
-            }
-          }
         }
         if (dialog === 'user') {
           await admin(token, editingUser ? 'users/' + editingUser.id : 'users',
@@ -2328,24 +2330,43 @@
           </section>
 
         {:else if view === 'proxies'}
+          {@const routeUser = (userId && data.users.some(u => u.id === userId) ? userId : data.users[0]?.id) ?? ''}
+          {@const activeRouteIds = data.routes.filter(r => r.userId === routeUser).sort((a, b) => a.priority - b.priority).map(r => r.proxyId)}
           <div class="toolbar-row">
-            <small class="muted">Всего узлов: {data.proxies.length}</small>
             <div class="flex">
-              <button type="button" class="small" disabled={!data.users.length} onclick={() => open('routes')}>Очередь прокси</button>
+              <small class="muted">Всего узлов: {data.proxies.length}</small>
+              {#if data.users.length > 1}
+                <select class="small" aria-label="Профиль для цепочки прокси" value={routeUser} onchange={e => selectUser(e.currentTarget.value)}>
+                  {#each data.users as u (u.id)}<option value={u.id}>{u.name}</option>{/each}
+                </select>
+              {/if}
+            </div>
+            <div class="flex">
+              <button type="button" class="small" disabled={!data.users.length} onclick={() => open('routes')}>Цепочка прокси</button>
               <button type="button" class="primary small" onclick={() => open('proxy')}>
                 <Plus size={14} /> Добавить прокси
               </button>
             </div>
           </div>
           {#if !data.proxies.length}
-            <div class="hp-card"><p class="empty">Добавьте прокси-узел и назначьте его профилю.</p></div>
+            <div class="hp-card"><p class="empty">Добавьте прокси-узел — он автоматически подключится в цепочку и передастся на клиенты.</p></div>
           {:else}
             <div class="proxy-grid">
               {#each data.proxies.filter(p => matches(p.name, p.host)) as proxy (proxy.id)}
+                {@const routeIdx = activeRouteIds.indexOf(proxy.id)}
                 <div class="hp-card stack proxy-card">
                   <div class="between">
                     <div class="card-head">
-                      <h2>{proxy.name}</h2>
+                      <div class="flex">
+                        <h2>{proxy.name}</h2>
+                        {#if routeIdx === 0}
+                          <span class="link-badge perm">{activeRouteIds.length === 1 ? 'Единственный' : 'Основной №1'}</span>
+                        {:else if routeIdx > 0}
+                          <span class="link-badge">Резерв №{routeIdx + 1}</span>
+                        {:else}
+                          <span class="link-badge">Не в цепочке</span>
+                        {/if}
+                      </div>
                       <small class="mono muted">
                         {proxy.tls ? 'HTTPS CONNECT' : 'HTTP CONNECT'} · {proxy.host}:{proxy.port}
                         {#if proxy.headers && Object.keys(proxy.headers).length} · +{Object.keys(proxy.headers).length} заг.{/if}
@@ -2353,6 +2374,21 @@
                     </div>
                     <Router size={16} />
                   </div>
+                  {#if routeUser}
+                    <div class="flex">
+                      {#if !(routeIdx === 0 && activeRouteIds.length === 1)}
+                        <button type="button" class="small" disabled={busy} onclick={() => applyProxyRoute(routeUser, [proxy.id], `Назначен единственным: ${proxy.name}`)}>Только этот</button>
+                      {/if}
+                      {#if routeIdx !== 0}
+                        <button type="button" class="small" disabled={busy} onclick={() => applyProxyRoute(routeUser, [proxy.id, ...activeRouteIds.filter(id => id !== proxy.id)], `Основным назначен: ${proxy.name}`)}>Сделать №1</button>
+                      {/if}
+                      {#if routeIdx === -1}
+                        <button type="button" class="small" disabled={busy} onclick={() => applyProxyRoute(routeUser, [...activeRouteIds, proxy.id], `Добавлен в цепочку: ${proxy.name}`)}>В цепочку</button>
+                      {:else}
+                        <button type="button" class="small ghost" disabled={busy} onclick={() => applyProxyRoute(routeUser, activeRouteIds.filter(id => id !== proxy.id), `Убран из цепочки: ${proxy.name}`)}>Убрать</button>
+                      {/if}
+                    </div>
+                  {/if}
                   <div class="flex">
                     <button type="button" class="small" disabled={busy} onclick={() => probe(proxy)}>Проверить</button>
                     <button type="button" class="small" onclick={() => open('proxy', proxy)}>Изменить</button>

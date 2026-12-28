@@ -136,7 +136,7 @@ class HomeProxyVpnService : VpnService(), CommandServerHandler {
         val mode = MobileRuntime.currentModeLabel(this)
         val statusText = when {
             !connected -> "Подготовка подключения"
-            selected == null && candidates.length() > 0 -> "Узел недоступен — переподключение"
+            selected == null && candidates.length() > 0 -> "Ожидание узла"
             else -> "Туннель активен"
         }
         val builder = Notification.Builder(this, "homeproxy.vpn")
@@ -202,8 +202,9 @@ class HomeProxyVpnService : VpnService(), CommandServerHandler {
             serverDirect = false
         }
         if (initialTag != null && (!configUnchanged || selected != initialTag)) {
+            val delays = longArrayOf(150L, 250L, 400L, 600L)
             var applied = false
-            for (attempt in 1..3) {
+            for (attempt in 1..5) {
                 try {
                     MobileRuntime.select(controlPort, initialTag, secret)
                     selected = initialTag
@@ -214,13 +215,14 @@ class HomeProxyVpnService : VpnService(), CommandServerHandler {
                     break
                 } catch (err: Exception) {
                     Log.w("HomeProxyVpn", "select($initialTag) attempt $attempt failed: ${err.message}")
-                    if (attempt < 3) {
-                        try { Thread.sleep(150L) } catch (_: InterruptedException) { break }
+                    if (attempt <= delays.size) {
+                        try { Thread.sleep(delays[attempt - 1]) } catch (_: InterruptedException) { break }
                     }
                 }
             }
             if (!applied) {
-                selected = null
+                // Keep initialTag as pending target so probe recovers without stalling on null.
+                selected = initialTag
             }
         } else if (initialTag == null) {
             selected = null
@@ -271,9 +273,9 @@ class HomeProxyVpnService : VpnService(), CommandServerHandler {
     internal fun maybeProbe() {
         if (!connected) return
         val currentTag = selected
-        val activeFailCount = currentTag?.let { failures[it] ?: 0 } ?: 0
-        val degraded = (currentTag == null && candidates.length() > 0) || activeFailCount > 0
-        val interval = if (degraded) 3_000L else probeIntervalMs
+        val degraded = (currentTag == null && candidates.length() > 0) ||
+            (currentTag != null && (health[currentTag] ?: 0) == 0)
+        val interval = if (degraded) 5_000L else probeIntervalMs
         val now = android.os.SystemClock.elapsedRealtime()
         if (now - lastProbeAt >= interval) {
             triggerProbeNow()
@@ -325,18 +327,28 @@ class HomeProxyVpnService : VpnService(), CommandServerHandler {
             val next = manualBest ?: tags.firstOrNull {
                 (it == selected && currentGood) || ((health[it] ?: 0) >= minimum && (failures[it] ?: 0) == 0)
             }
-            if (next != selected) {
+            // Do not flip to hard block ("unavailable") on transient outages: keep the
+            // last proxy selected so traffic resumes automatically as soon as connectivity returns.
+            if (next != null && next != selected) {
                 val hadSelected = selected != null
-                val targetTag = next ?: "unavailable"
                 try {
-                    MobileRuntime.select(controlPort, targetTag, secret)
-                    Log.i("HomeProxyVpn", "probe switched route: $selected -> $targetTag")
+                    MobileRuntime.select(controlPort, next, secret)
+                    Log.i("HomeProxyVpn", "probe switched route: $selected -> $next")
                     selected = next
                     if (hadSelected != (next != null)) {
                         showNotification()
                     }
                 } catch (err: Exception) {
-                    Log.w("HomeProxyVpn", "probe failed to select $targetTag: ${err.message}")
+                    Log.w("HomeProxyVpn", "probe failed to select $next: ${err.message}")
+                }
+            } else if (next == null && selected == null && tags.isNotEmpty()) {
+                val fallbackTag = manualSelected?.takeIf { it in tags } ?: tags.first()
+                try {
+                    MobileRuntime.select(controlPort, fallbackTag, secret)
+                    selected = fallbackTag
+                    Log.i("HomeProxyVpn", "probe kept fallback proxy during outage: $fallbackTag")
+                } catch (err: Exception) {
+                    Log.w("HomeProxyVpn", "probe failed to restore $fallbackTag: ${err.message}")
                 }
             }
         } finally {

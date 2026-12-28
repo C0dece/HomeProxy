@@ -172,3 +172,92 @@ func TestCoreSettingsEndpointPersistsAndBumpsRevision(t *testing.T) {
 		}
 	}
 }
+
+func TestAutoRouteNewProxiesAndCoreFailover(t *testing.T) {
+	s, adminToken := testServer(t, "http://127.0.0.1:80/probe")
+	h := s.handler()
+
+	// Create user and an active device so coreConfig includes the user's outbound chain.
+	userRec := doJSON(t, h, "POST", "/api/v1/admin/users", adminToken, map[string]any{"name": "Main"})
+	if userRec.Code != http.StatusCreated {
+		t.Fatalf("create user: %d %s", userRec.Code, userRec.Body.String())
+	}
+	var user struct{ ID string }
+	_ = json.Unmarshal(userRec.Body.Bytes(), &user)
+
+	_, err := s.db.Exec(`INSERT INTO devices(id,user_id,label,transport,expires,primary_id,direct_id,token_hash,access_enabled,revoked,link_type)
+		VALUES('dev-1',?,'Phone','agent',0,'11111111-1111-4111-8111-111111111111','22222222-2222-4222-8222-222222222222',X'0102',1,0,'permanent')`, user.ID)
+	if err != nil {
+		t.Fatalf("insert device: %v", err)
+	}
+
+	// Add first proxy (skipProbe so test is offline-safe).
+	p1Rec := doJSON(t, h, "PUT", "/api/v1/admin/proxies", adminToken, map[string]any{
+		"name": "Node-1", "host": "127.0.0.1", "port": 18081, "skipProbe": true,
+	})
+	if p1Rec.Code != http.StatusOK {
+		t.Fatalf("create proxy 1: %d %s", p1Rec.Code, p1Rec.Body.String())
+	}
+	var p1 struct{ ID string }
+	_ = json.Unmarshal(p1Rec.Body.Bytes(), &p1)
+
+	// Add second proxy — must auto-append to user's routes without manual assignment.
+	p2Rec := doJSON(t, h, "PUT", "/api/v1/admin/proxies", adminToken, map[string]any{
+		"name": "Node-2", "host": "127.0.0.1", "port": 18082, "skipProbe": true,
+	})
+	if p2Rec.Code != http.StatusOK {
+		t.Fatalf("create proxy 2: %d %s", p2Rec.Code, p2Rec.Body.String())
+	}
+	var p2 struct{ ID string }
+	_ = json.Unmarshal(p2Rec.Body.Bytes(), &p2)
+
+	assigned, err := s.proxies(s.db, user.ID)
+	if err != nil {
+		t.Fatalf("proxies: %v", err)
+	}
+	if len(assigned) != 2 || assigned[0].ID != p1.ID || assigned[1].ID != p2.ID {
+		t.Fatalf("expected [p1, p2] auto-routed, got %+v", assigned)
+	}
+
+	// coreConfig must use urltest across both nodes.
+	rawCfg, err := s.coreConfig(s.db)
+	if err != nil {
+		t.Fatalf("coreConfig (2 nodes): %v", err)
+	}
+	var parsed map[string]any
+	if err := json.Unmarshal(rawCfg, &parsed); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	outs := parsed["outbounds"].([]any)
+	foundURLTest := false
+	for _, item := range outs {
+		m := item.(map[string]any)
+		if m["tag"] == "user-"+user.ID && m["type"] == "urltest" {
+			list := m["outbounds"].([]any)
+			if len(list) == 2 {
+				foundURLTest = true
+			}
+		}
+	}
+	if !foundURLTest {
+		t.Fatalf("expected urltest outbound for 2 proxies, got %s", string(rawCfg))
+	}
+
+	// Assign only Node-2 — coreConfig must switch to single direct http outbound.
+	routeRec := doJSON(t, h, "PUT", "/api/v1/admin/routes", adminToken, map[string]any{
+		"userId": user.ID, "proxyIds": []string{p2.ID},
+	})
+	if routeRec.Code != http.StatusNoContent {
+		t.Fatalf("assign single route: %d %s", routeRec.Code, routeRec.Body.String())
+	}
+	rawSingle, err := s.coreConfig(s.db)
+	if err != nil {
+		t.Fatalf("coreConfig (1 node): %v", err)
+	}
+	if !bytes.Contains(rawSingle, []byte(`"type":"http"`)) || !bytes.Contains(rawSingle, []byte(`"server_port":18082`)) {
+		t.Fatalf("expected single Node-2 http outbound, got %s", string(rawSingle))
+	}
+	if bytes.Contains(rawSingle, []byte(`"type":"urltest"`)) {
+		t.Fatalf("did not expect urltest for single proxy, got %s", string(rawSingle))
+	}
+}

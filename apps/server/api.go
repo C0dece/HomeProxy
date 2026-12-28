@@ -399,7 +399,14 @@ func (s *server) proxy(w http.ResponseWriter, r *http.Request) {
 			return apiError{409, "name_taken"}
 		}
 		if fresh {
-			_, err := tx.Exec("INSERT INTO proxies(id,name,host,port,tls,credentials,headers) VALUES(?,?,?,?,?,?,?)", p.ID, p.Name, p.Host, p.Port, p.TLS, sealed, headersJSON)
+			if _, err := tx.Exec("INSERT INTO proxies(id,name,host,port,tls,credentials,headers) VALUES(?,?,?,?,?,?,?)", p.ID, p.Name, p.Host, p.Port, p.TLS, sealed, headersJSON); err != nil {
+				return err
+			}
+			// Append the new proxy to every user's route chain so new nodes take effect immediately.
+			_, err := tx.Exec(`INSERT INTO routes(user_id,proxy_id,priority)
+				SELECT u.id, ?, COALESCE((SELECT MAX(r.priority)+1 FROM routes r WHERE r.user_id=u.id), 0)
+				FROM users u
+				WHERE NOT EXISTS (SELECT 1 FROM routes r WHERE r.user_id=u.id AND r.proxy_id=?)`, p.ID, p.ID)
 			return err
 		}
 		return affected(tx.Exec("UPDATE proxies SET name=?,host=?,port=?,tls=?,credentials=?,headers=? WHERE id=?", p.Name, p.Host, p.Port, p.TLS, sealed, headersJSON, p.ID))

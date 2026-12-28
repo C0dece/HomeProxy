@@ -371,7 +371,7 @@ internal object MobileRuntime {
                 online = false
                 message = null
             }
-            "sync" -> sync(context)
+            "sync" -> sync(context, manual = true)
             "probe" -> engine?.triggerProbeNow()
             "vpn-exclusion" -> {
                 requireReady(context)
@@ -617,7 +617,7 @@ internal object MobileRuntime {
         sync(context)
     }
 
-    private fun sync(context: Context) {
+    private fun sync(context: Context, manual: Boolean = false) {
         val current = state(context)
         if (!current.has("key")) return
         val remote = current.optJSONObject("remote")
@@ -651,12 +651,18 @@ internal object MobileRuntime {
         } catch (err: IOException) {
             Log.w("HomeProxyVpn", "sync IO error: ${err.message}")
             online = false
-            message = "Сервер недоступен. Используются сохранённые настройки"
-            syncInterval = minOf(syncInterval * 2, 120_000L)
+            // Stay silent when cached settings exist and this is a background poll:
+            // the home server may be powered off for long periods.
+            message = if (manual || remote == null) {
+                "Сервер недоступен. Используются сохранённые настройки"
+            } else {
+                null
+            }
+            syncInterval = minOf(syncInterval * 2, 600_000L)
         } catch (error: Exception) {
             Log.w("HomeProxyVpn", "sync error: ${error.message}")
             message = if (error is MobileFailure) error.message else "Сервер вернул неверные настройки"
-            syncInterval = minOf(syncInterval * 2, 120_000L)
+            syncInterval = minOf(syncInterval * 2, 600_000L)
         }
         nextSync = SystemClock.elapsedRealtime() + syncInterval
     }

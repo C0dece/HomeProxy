@@ -330,27 +330,50 @@ func (s *server) coreConfig(q queryer) ([]byte, error) {
 				return nil, err
 			}
 			if len(proxies) > 0 {
-				p := proxies[0]
 				proxyTag = "user-" + a.uid
-				out := obj{
-					"type":                    "http",
-					"tag":                     proxyTag,
-					"server":                  p.Host,
-					"server_port":             p.Port,
-					"username":                p.Username,
-					"password":                p.Password,
-					"tcp_keep_alive":          keepAlive,
-					"tcp_keep_alive_interval": keepAliveInt,
-					"connect_timeout":         connectTimeout,
-					"tcp_fast_open":           *cs.TCPFastOpen,
+				buildHTTP := func(tag string, p proxyInfo) obj {
+					out := obj{
+						"type":                    "http",
+						"tag":                     tag,
+						"server":                  p.Host,
+						"server_port":             p.Port,
+						"username":                p.Username,
+						"password":                p.Password,
+						"tcp_keep_alive":          keepAlive,
+						"tcp_keep_alive_interval": keepAliveInt,
+						"connect_timeout":         connectTimeout,
+						"tcp_fast_open":           *cs.TCPFastOpen,
+					}
+					if p.TLS {
+						out["tls"] = obj{"enabled": true, "server_name": p.Host}
+					}
+					if len(p.Headers) > 0 {
+						out["headers"] = p.Headers
+					}
+					return out
 				}
-				if p.TLS {
-					out["tls"] = obj{"enabled": true, "server_name": p.Host}
+				if len(proxies) == 1 {
+					outbounds = append(outbounds, buildHTTP(proxyTag, proxies[0]))
+				} else {
+					tags := make([]string, 0, len(proxies))
+					for i, p := range proxies {
+						nodeTag := proxyTag + "-" + strconv.Itoa(i)
+						tags = append(tags, nodeTag)
+						outbounds = append(outbounds, buildHTTP(nodeTag, p))
+					}
+					probeURL := strings.TrimSpace(cfgSnapshot.ProbeURL)
+					if probeURL == "" {
+						probeURL = "https://www.gstatic.com/generate_204"
+					}
+					outbounds = append(outbounds, obj{
+						"type":      "urltest",
+						"tag":       proxyTag,
+						"outbounds": tags,
+						"url":       probeURL,
+						"interval":  "1m",
+						"tolerance": 250,
+					})
 				}
-				if len(p.Headers) > 0 {
-					out["headers"] = p.Headers
-				}
-				outbounds = append(outbounds, out)
 			}
 			primaries[a.uid] = proxyTag
 		}

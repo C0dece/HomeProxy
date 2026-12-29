@@ -300,7 +300,16 @@ func classifyProxyProbeError(err error) string {
 	}
 }
 
-func (s *server) probeProxy(ctx context.Context, p proxyInfo) bool {
+type probeResult struct {
+	Reachable  bool   `json:"reachable"`
+	LatencyMs  int64  `json:"latencyMs,omitempty"`
+	Stage      string `json:"stage"`
+	StatusCode int    `json:"statusCode,omitempty"`
+	Target     string `json:"target,omitempty"`
+	Error      string `json:"error,omitempty"`
+}
+
+func (s *server) probeProxyDetailed(ctx context.Context, p proxyInfo) probeResult {
 	scheme := "http"
 	if p.TLS {
 		scheme = "https"
@@ -323,28 +332,54 @@ func (s *server) probeProxy(ctx context.Context, p proxyInfo) bool {
 	defer tr.CloseIdleConnections()
 	client := &http.Client{Transport: tr, Timeout: 8 * time.Second,
 		CheckRedirect: func(_ *http.Request, _ []*http.Request) error { return http.ErrUseLastResponse }}
+	last := probeResult{Reachable: false, Stage: "request error", Error: "не удалось выполнить запрос"}
 	for _, target := range probeTargetURLs(s.cfg.ProbeURL) {
+		started := time.Now()
 		code, err := doProxyProbe(ctx, client, target, "HEAD", p)
+		elapsed := time.Since(started).Milliseconds()
+		if elapsed < 1 {
+			elapsed = 1
+		}
 		if err != nil {
-			log.Printf("probe fail proxy=%s:%d target=%s reason=%s err=%v", p.Host, p.Port, target, classifyProxyProbeError(err), err)
+			stage := classifyProxyProbeError(err)
+			log.Printf("probe fail proxy=%s:%d target=%s reason=%s err=%v", p.Host, p.Port, target, stage, err)
+			last = probeResult{Reachable: false, LatencyMs: elapsed, Stage: stage, Target: target, Error: stage}
 			continue
 		}
 		if code >= 200 && code < 400 {
-			return true
+			return probeResult{Reachable: true, LatencyMs: elapsed, Stage: "ok", StatusCode: code, Target: target}
 		}
 		if code == 400 || code == 403 || code == 405 || code == 501 {
+			started = time.Now()
 			code, err = doProxyProbe(ctx, client, target, "GET", p)
+			elapsed = time.Since(started).Milliseconds()
+			if elapsed < 1 {
+				elapsed = 1
+			}
 			if err != nil {
-				log.Printf("probe fail proxy=%s:%d target=%s method=GET reason=%s err=%v", p.Host, p.Port, target, classifyProxyProbeError(err), err)
+				stage := classifyProxyProbeError(err)
+				log.Printf("probe fail proxy=%s:%d target=%s method=GET reason=%s err=%v", p.Host, p.Port, target, stage, err)
+				last = probeResult{Reachable: false, LatencyMs: elapsed, Stage: stage, Target: target, Error: stage}
 				continue
 			}
 			if code >= 200 && code < 400 {
-				return true
+				return probeResult{Reachable: true, LatencyMs: elapsed, Stage: "ok", StatusCode: code, Target: target}
 			}
 		}
-		log.Printf("probe fail proxy=%s:%d target=%s reason=HTTP_%d", p.Host, p.Port, target, code)
+		stage := fmt.Sprintf("HTTP %d", code)
+		if code == 407 {
+			stage = "Auth fail (407)"
+		} else if code == 502 || code == 503 {
+			stage = fmt.Sprintf("Proxy error (%d)", code)
+		}
+		log.Printf("probe fail proxy=%s:%d target=%s reason=%s", p.Host, p.Port, target, stage)
+		last = probeResult{Reachable: false, LatencyMs: elapsed, Stage: stage, StatusCode: code, Target: target, Error: stage}
 	}
-	return false
+	return last
+}
+
+func (s *server) probeProxy(ctx context.Context, p proxyInfo) bool {
+	return s.probeProxyDetailed(ctx, p).Reachable
 }
 
 func (s *server) proxy(w http.ResponseWriter, r *http.Request) {
@@ -1198,7 +1233,7 @@ func (s *server) probe(w http.ResponseWriter, r *http.Request) {
 	}
 	p.Username, p.Password = cred[0], cred[1]
 	p.Headers = decodeHeaders(rawHeaders)
-	send(w, 200, obj{"reachable": s.probeProxy(r.Context(), p)})
+	send(w, 200, s.probeProxyDetailed(r.Context(), p))
 }
 
 func (s *server) backup(w http.ResponseWriter, _ *http.Request) {

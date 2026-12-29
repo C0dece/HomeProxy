@@ -19,7 +19,7 @@
   import { linkLocalAgent, openServerFolder, restartDesktopServer, stopDesktopServer } from '../../admin/src/api'
   import type { State as AdminState } from '../../admin/src/api'
 
-  type Candidate = { tag: string; name: string; available: boolean; latencyMs?: number }
+  type Candidate = { tag: string; name: string; available: boolean; latencyMs?: number; probeError?: string }
   type Application = { name: string; path: string; icon?: string }
   type ProxyListen = { bind: '127.0.0.1' | '0.0.0.0'; port: number; username: string; hasPassword: boolean }
   type DesktopSettings = {
@@ -1959,7 +1959,12 @@
                 </section>
               {:else if proxyCandidates.length > 0}
                 <section class="hp-card stack node-list">
-                  <span class="node-label">Выходной узел</span>
+                  <div class="between">
+                    <span class="node-label">Выходной узел</span>
+                    <button type="button" class="small ghost" disabled={busy || !data.enabled} onclick={() => run('probe')}>
+                      Проверить
+                    </button>
+                  </div>
                   {#each proxyCandidates as cand (cand.tag)}
                     {@const isSelected = data.route.selected === cand.tag}
                     <button
@@ -1984,7 +1989,7 @@
                       {:else}
                         <span class="signal-bars offline">
                           <span class="signal-dot"></span>
-                          <span>Офлайн</span>
+                          <span>{cand.probeError ? `Офлайн · ${cand.probeError}` : 'Офлайн'}</span>
                         </span>
                       {/if}
                     </button>
@@ -2109,7 +2114,12 @@
                 </section>
               {:else if proxyCandidates.length > 0}
                 <section class="hp-card stack node-list">
-                  <span class="node-label">Выходной узел</span>
+                  <div class="between">
+                    <span class="node-label">Выходной узел</span>
+                    <button type="button" class="small ghost" disabled={busy || !data.enabled} onclick={() => run('probe')}>
+                      Проверить
+                    </button>
+                  </div>
                   {#each proxyCandidates as cand (cand.tag)}
                     {@const isSelected = data.route.selected === cand.tag}
                     <button
@@ -2134,7 +2144,7 @@
                       {:else}
                         <span class="signal-bars offline">
                           <span class="signal-dot"></span>
-                          <span>Офлайн</span>
+                          <span>{cand.probeError ? `Офлайн · ${cand.probeError}` : 'Офлайн'}</span>
                         </span>
                       {/if}
                     </button>

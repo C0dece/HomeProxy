@@ -74,6 +74,7 @@ class HomeProxyVpnService : VpnService(), CommandServerHandler {
     private val health = ConcurrentHashMap<String, Int>()
     private val failures = ConcurrentHashMap<String, Int>()
     private val latencies = ConcurrentHashMap<String, Long>()
+    private val probeErrors = ConcurrentHashMap<String, String>()
     private val recentDomains = LinkedHashMap<String, RecentDomain>()
     private val probeCoordinator = Executors.newSingleThreadExecutor()
     private val probes = Executors.newCachedThreadPool()
@@ -199,6 +200,7 @@ class HomeProxyVpnService : VpnService(), CommandServerHandler {
             health.clear()
             failures.clear()
             latencies.clear()
+            probeErrors.clear()
             serverDirect = false
         }
         if (initialTag != null && (!configUnchanged || selected != initialTag)) {
@@ -294,23 +296,27 @@ class HomeProxyVpnService : VpnService(), CommandServerHandler {
             val waitMs = (probeTimeoutMs * 3 + 3000L).coerceAtLeast(8000L)
             val results = probes.invokeAll(all.map { tag ->
                 Callable {
-                    val started = System.nanoTime()
-                    val ok = MobileRuntime.testRoute(probeUrl, probePort, tag, secret, probeTimeoutMs)
-                    val ms = ((System.nanoTime() - started) / 1_000_000L).coerceAtLeast(1L)
-                    ok to ms
+                    MobileRuntime.testRouteDetailed(probeUrl, probePort, tag, secret, probeTimeoutMs)
                 }
             }, waitMs, TimeUnit.MILLISECONDS)
             if (!connected) return
             all.zip(results).forEach { (tag, result) ->
-                val pair = if (!result.isCancelled) runCatching { result.get() }.getOrDefault(false to 0L) else (false to 0L)
-                val available = pair.first
-                if (available) {
+                val outcome = if (!result.isCancelled) {
+                    runCatching { result.get() }.getOrDefault(MobileRuntime.ProbeOutcome(false, 0L, "TCP timeout"))
+                } else {
+                    MobileRuntime.ProbeOutcome(false, 0L, "TCP timeout")
+                }
+                if (outcome.ok) {
                     failures[tag] = 0
                     health[tag] = minOf(2, (health[tag] ?: 0) + 1)
-                    latencies[tag] = pair.second
+                    latencies[tag] = outcome.latencyMs
+                    probeErrors.remove(tag)
                 } else {
                     val fail = (failures[tag] ?: 0) + 1
                     failures[tag] = fail
+                    if (!outcome.error.isNullOrEmpty()) {
+                        probeErrors[tag] = outcome.error
+                    }
                     val prevHealth = health[tag] ?: 0
                     if (fail >= threshold || prevHealth == 0) {
                         health[tag] = 0
@@ -324,7 +330,14 @@ class HomeProxyVpnService : VpnService(), CommandServerHandler {
             val manualBest = manualSelected?.takeIf { tag ->
                 tags.contains(tag) && (health[tag] ?: 0) > 0 && (failures[tag] ?: 0) < threshold
             }
-            val next = manualBest ?: tags.firstOrNull {
+            // Prefer autonomous direct proxy nodes over the home server tunnel when they recover,
+            // so proxies work independently of whether the home server is online.
+            val recoveredDirect = if (manualSelected == null && selected == "home") {
+                tags.firstOrNull { it.startsWith("direct-") && (health[it] ?: 0) >= 2 && (failures[it] ?: 0) == 0 }
+            } else {
+                null
+            }
+            val next = manualBest ?: recoveredDirect ?: tags.firstOrNull {
                 (it == selected && currentGood) || ((health[it] ?: 0) >= minimum && (failures[it] ?: 0) == 0)
             }
             // Do not flip to hard block ("unavailable") on transient outages: keep the
@@ -335,7 +348,7 @@ class HomeProxyVpnService : VpnService(), CommandServerHandler {
                     MobileRuntime.select(controlPort, next, secret)
                     Log.i("HomeProxyVpn", "probe switched route: $selected -> $next")
                     selected = next
-                    if (hadSelected != (next != null)) {
+                    if (!hadSelected) {
                         showNotification()
                     }
                 } catch (err: Exception) {
@@ -416,6 +429,7 @@ class HomeProxyVpnService : VpnService(), CommandServerHandler {
             val tag = entry.getString("tag")
             entry.put("available", (health[tag] ?: 0) > 0)
             latencies[tag]?.let { entry.put("latencyMs", it) }
+            probeErrors[tag]?.let { entry.put("probeError", it) }
             list.put(entry)
         }
         val primary = if (candidates.length() > 0) candidates.getJSONObject(0).getString("tag") else null
@@ -436,6 +450,7 @@ class HomeProxyVpnService : VpnService(), CommandServerHandler {
         health.clear()
         failures.clear()
         latencies.clear()
+        probeErrors.clear()
         val service = core
         core = null
         if (service != null) {

@@ -835,23 +835,51 @@ internal object MobileRuntime {
         return listOf(trimmed) + builtinProbeUrls.filter { it != trimmed }
     }
 
-    private fun runSingleProbe(probe: OkHttpClient, target: String): Boolean = try {
+    internal data class ProbeOutcome(val ok: Boolean, val latencyMs: Long, val error: String?)
+
+    private fun classifyProbeError(err: Throwable): String {
+        val msg = (err.message ?: "").lowercase()
+        return when {
+            err is java.net.SocketTimeoutException || err is java.io.InterruptedIOException ||
+                "timeout" in msg || "timed out" in msg -> "TCP timeout"
+            err is java.net.UnknownHostException -> "DNS fail"
+            err is SSLException || err is java.io.EOFException ||
+                "tls" in msg || "ssl" in msg || "handshake" in msg ||
+                "eof" in msg || "reset" in msg -> "TLS handshake / EOF"
+            err is java.net.ConnectException || "connect" in msg || "tunnel" in msg || "proxy" in msg -> "CONNECT fail"
+            else -> "request error"
+        }
+    }
+
+    private fun runSingleProbeDetailed(probe: OkHttpClient, target: String): Pair<Boolean, String?> = try {
         val headReq = Request.Builder().url(target).header("Connection", "close").head().build()
         val headCode = probe.newCall(headReq).execute().use { resp ->
-            if (resp.isSuccessful || resp.isRedirect) return true
+            if (resp.isSuccessful || resp.isRedirect) return true to null
             resp.code
         }
         if (headCode == 400 || headCode == 403 || headCode == 405 || headCode == 501) {
             val getReq = Request.Builder().url(target).header("Connection", "close").get().build()
-            probe.newCall(getReq).execute().use { it.isSuccessful || it.isRedirect }
+            val getCode = probe.newCall(getReq).execute().use { resp ->
+                if (resp.isSuccessful || resp.isRedirect) return true to null
+                resp.code
+            }
+            false to when (getCode) {
+                407 -> "Auth fail (407)"
+                502, 503 -> "Proxy error ($getCode)"
+                else -> "HTTP $getCode"
+            }
         } else {
-            false
+            false to when (headCode) {
+                407 -> "Auth fail (407)"
+                502, 503 -> "Proxy error ($headCode)"
+                else -> "HTTP $headCode"
+            }
         }
-    } catch (_: Exception) {
-        false
+    } catch (err: Exception) {
+        false to classifyProbeError(err)
     }
 
-    fun testRoute(url: String, port: Int, name: String, secret: String, timeoutMs: Long = 4500L): Boolean = try {
+    fun testRouteDetailed(url: String, port: Int, name: String, secret: String, timeoutMs: Long = 4500L): ProbeOutcome = try {
         val targets = probeTargets(url)
         val perAttemptMs = timeoutMs.coerceIn(2000L, 10_000L)
         val probe = probeHttp.newBuilder()
@@ -863,8 +891,23 @@ internal object MobileRuntime {
                 if (response.request.header("Proxy-Authorization") != null) null
                 else response.request.newBuilder().header("Proxy-Authorization", Credentials.basic(name, secret)).build()
             }.build()
-        targets.any { target -> runSingleProbe(probe, target) }
-    } catch (_: Exception) { false }
+        var lastError: String? = "request error"
+        var lastMs = 0L
+        for (target in targets) {
+            val started = System.nanoTime()
+            val (ok, err) = runSingleProbeDetailed(probe, target)
+            val ms = ((System.nanoTime() - started) / 1_000_000L).coerceAtLeast(1L)
+            lastMs = ms
+            if (ok) return ProbeOutcome(true, ms, null)
+            lastError = err
+        }
+        ProbeOutcome(false, lastMs, lastError)
+    } catch (err: Exception) {
+        ProbeOutcome(false, 0L, classifyProbeError(err))
+    }
+
+    fun testRoute(url: String, port: Int, name: String, secret: String, timeoutMs: Long = 4500L): Boolean =
+        testRouteDetailed(url, port, name, secret, timeoutMs).ok
 
     fun applyQuickMode(context: Context, mode: String) {
         applyQuickMode(context, JSONObject().put("mode", mode))

@@ -1690,11 +1690,58 @@
     void task(async () => { await admin(token, path, 'DELETE'); await load(); onStateMutated?.(); message = 'Изменения сохранены' })
   }
 
+  type ProbeResult = {
+    reachable: boolean
+    latencyMs?: number
+    stage?: string
+    statusCode?: number
+    target?: string
+    error?: string
+  }
+  let probeResults = $state<Record<string, ProbeResult>>({})
+  let probingId = $state('')
+  let probingAll = $state(false)
+
+  async function runProbeOne(proxy: Proxy) {
+    probingId = proxy.id
+    try {
+      const result = await admin<ProbeResult>(token, 'probes/' + proxy.id, 'POST')
+      probeResults = { ...probeResults, [proxy.id]: result }
+      return result
+    } catch (e) {
+      const fallback: ProbeResult = { reachable: false, stage: 'request error', error: e instanceof Error ? e.message : 'ошибка запроса' }
+      probeResults = { ...probeResults, [proxy.id]: fallback }
+      return fallback
+    } finally {
+      if (probingId === proxy.id) probingId = ''
+    }
+  }
+
   function probe(proxy: Proxy) {
     void task(async () => {
-      const result = await admin<{ reachable: boolean }>(token, 'probes/' + proxy.id, 'POST')
-      if (!result.reachable) throw new Error('Контрольный запрос через ' + proxy.name + ' не прошёл')
-      message = 'Прокси ' + proxy.name + ' доступен'
+      const result = await runProbeOne(proxy)
+      if (!result.reachable) {
+        const reason = result.error || result.stage || 'нет ответа'
+        throw new Error(`Прокси ${proxy.name} недоступен: ${reason}${result.latencyMs ? ` (${result.latencyMs} мс)` : ''}`)
+      }
+      message = `Прокси ${proxy.name} доступен · ${result.latencyMs ?? 0} мс`
+    })
+  }
+
+  function probeAll() {
+    if (!data?.proxies.length || probingAll) return
+    probingAll = true
+    void task(async () => {
+      try {
+        let okCount = 0
+        for (const p of data?.proxies ?? []) {
+          const r = await runProbeOne(p)
+          if (r.reachable) okCount++
+        }
+        message = `Проверено узлов: ${okCount} из ${data?.proxies.length ?? 0} доступны`
+      } finally {
+        probingAll = false
+      }
     })
   }
 
@@ -2342,6 +2389,9 @@
               {/if}
             </div>
             <div class="flex">
+              <button type="button" class="small" disabled={!data.proxies.length || probingAll || busy} onclick={probeAll}>
+                {probingAll ? 'Проверка…' : 'Проверить все'}
+              </button>
               <button type="button" class="small" disabled={!data.users.length} onclick={() => open('routes')}>Цепочка прокси</button>
               <button type="button" class="primary small" onclick={() => open('proxy')}>
                 <Plus size={14} /> Добавить прокси
@@ -2354,6 +2404,7 @@
             <div class="proxy-grid">
               {#each data.proxies.filter(p => matches(p.name, p.host)) as proxy (proxy.id)}
                 {@const routeIdx = activeRouteIds.indexOf(proxy.id)}
+                {@const pRes = probeResults[proxy.id]}
                 <div class="hp-card stack proxy-card">
                   <div class="between">
                     <div class="card-head">
@@ -2371,6 +2422,15 @@
                         {proxy.tls ? 'HTTPS CONNECT' : 'HTTP CONNECT'} · {proxy.host}:{proxy.port}
                         {#if proxy.headers && Object.keys(proxy.headers).length} · +{Object.keys(proxy.headers).length} заг.{/if}
                       </small>
+                      {#if pRes}
+                        <small class="mono" style={pRes.reachable ? 'color: #22c55e' : 'color: #ef4444'}>
+                          {#if pRes.reachable}
+                            OK · {pRes.latencyMs ?? 0} мс{pRes.statusCode ? ` · HTTP ${pRes.statusCode}` : ''}
+                          {:else}
+                            Ошибка: {pRes.error || pRes.stage || 'нет ответа'}{pRes.latencyMs ? ` · ${pRes.latencyMs} мс` : ''}
+                          {/if}
+                        </small>
+                      {/if}
                     </div>
                     <Router size={16} />
                   </div>
@@ -2390,7 +2450,9 @@
                     </div>
                   {/if}
                   <div class="flex">
-                    <button type="button" class="small" disabled={busy} onclick={() => probe(proxy)}>Проверить</button>
+                    <button type="button" class="small" disabled={busy || probingId === proxy.id} onclick={() => probe(proxy)}>
+                      {probingId === proxy.id ? 'Проверка…' : 'Проверить'}
+                    </button>
                     <button type="button" class="small" onclick={() => open('proxy', proxy)}>Изменить</button>
                     <button type="button" class="small danger" onclick={() => remove('proxies/' + proxy.id, 'Удалить прокси?')}>Удалить</button>
                   </div>

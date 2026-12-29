@@ -405,7 +405,8 @@ pub fn serve(mut options: Options) -> Result<(), String> {
     if let Some(ready) = on_ready {
         ready();
     }
-    let (probe_tx, probe_rx) = mpsc::channel::<(u64, Vec<(String, bool, Option<u32>)>)>();
+    let (probe_tx, probe_rx) =
+        mpsc::channel::<(u64, Vec<(String, bool, Option<u32>, Option<&'static str>)>)>();
     let mut probe_in_flight = false;
     let mut next_probe = if ctl.engine.needs_probe {
         ctl.engine.needs_probe = false;

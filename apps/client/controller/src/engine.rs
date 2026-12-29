@@ -30,6 +30,7 @@ pub struct Engine {
     health: HashMap<String, u8>,
     failures: HashMap<String, u8>,
     latencies: HashMap<String, u32>,
+    probe_errors: HashMap<String, String>,
     direct_available: bool,
     probe_generation: u64,
     pub needs_probe: bool,
@@ -85,6 +86,7 @@ impl Engine {
             health: HashMap::new(),
             failures: HashMap::new(),
             latencies: HashMap::new(),
+            probe_errors: HashMap::new(),
             direct_available: false,
             probe_generation: 0,
             needs_probe: false,
@@ -316,7 +318,7 @@ impl Engine {
     pub fn apply_probe_results(
         &mut self,
         generation: u64,
-        results: Vec<(String, bool, Option<u32>)>,
+        results: Vec<(String, bool, Option<u32>, Option<&'static str>)>,
     ) -> Result<(), String> {
         if generation != self.probe_generation {
             return Ok(());
@@ -326,7 +328,12 @@ impl Engine {
         };
         let candidates = generated.candidates.clone();
         let threshold = self.core.probe_failures_threshold.max(1);
-        for (tag, available, latency) in results {
+        for (tag, available, latency, reason) in results {
+            if available {
+                self.probe_errors.remove(&tag);
+            } else if let Some(err) = reason {
+                self.probe_errors.insert(tag.clone(), err.to_string());
+            }
             record_probe_outcome(
                 &mut self.health,
                 &mut self.failures,
@@ -491,6 +498,7 @@ impl Engine {
         self.health.clear();
         self.failures.clear();
         self.latencies.clear();
+        self.probe_errors.clear();
         self.direct_available = false;
     }
 
@@ -507,10 +515,13 @@ impl Engine {
             return Ok(());
         };
         let results = execute_probe_requests(probe_port, &token, &tags, url, timeout_ms);
-        for (tag, ok, _) in &results {
+        for (tag, ok, _, reason) in &results {
             if !ok {
-                self.log
-                    .record_agent("PROBE", &format!("healthcheck failed tag={tag} url={url}"));
+                let err = reason.unwrap_or("unknown");
+                self.log.record_agent(
+                    "PROBE",
+                    &format!("healthcheck failed tag={tag} reason={err} url={url}"),
+                );
             }
         }
         self.apply_probe_results(generation, results)
@@ -616,6 +627,7 @@ impl Engine {
                 "name": c.name,
                 "available": self.health.get(&c.tag).copied().unwrap_or(0) > 0,
                 "latencyMs": self.latencies.get(&c.tag),
+                "probeError": self.probe_errors.get(&c.tag),
             })).collect::<Vec<_>>()
         })
     }
@@ -691,9 +703,8 @@ fn send_probe_with_reason(client: &Client, target: &str) -> Result<(), &'static 
                 Err(err) => Err(classify_probe_error(&err)),
             }
         }
-        Ok(resp) if resp.status().as_u16() == 407 || resp.status().as_u16() == 502 => {
-            Err("CONNECT fail")
-        }
+        Ok(resp) if resp.status().as_u16() == 407 => Err("Auth fail (407)"),
+        Ok(resp) if matches!(resp.status().as_u16(), 502 | 503) => Err("Proxy error (502/503)"),
         Ok(_) => Err("HTTP error"),
         Err(err) => Err(classify_probe_error(&err)),
     }
@@ -710,7 +721,7 @@ pub(crate) fn execute_probe_requests(
     tags: &[String],
     url: &str,
     timeout_ms: u64,
-) -> Vec<(String, bool, Option<u32>)> {
+) -> Vec<(String, bool, Option<u32>, Option<&'static str>)> {
     let endpoint = format!("http://127.0.0.1:{probe_port}");
     let targets = probe_target_urls(url);
     let per_request_ms = timeout_ms.clamp(2000, 10_000);
@@ -755,7 +766,7 @@ pub(crate) fn execute_probe_requests(
                         eprintln!("[PROBE] fail tag={tag} reason={reason}");
                     }
                 }
-                (tag, ok, latency)
+                (tag, ok, latency, reason)
             })
             .collect()
     })
@@ -855,7 +866,19 @@ fn select_probe_candidate(
         .filter(|tag| is_alive(tag))
         .filter(|tag| candidates.iter().any(|c| c.tag == *tag))
         .map(str::to_string);
-    manual_best.or_else(|| {
+    let recovered_direct = if manual_selected.is_none() && selected == Some("home") {
+        candidates
+            .iter()
+            .find(|c| {
+                c.tag.starts_with("direct-")
+                    && health.get(&c.tag).copied().unwrap_or(0) >= 2
+                    && failures.get(&c.tag).copied().unwrap_or(0) == 0
+            })
+            .map(|c| c.tag.clone())
+    } else {
+        None
+    };
+    manual_best.or(recovered_direct).or_else(|| {
         candidates
             .iter()
             .find(|c| {
@@ -1031,7 +1054,7 @@ mod tests {
         });
         engine.probe_generation = 5;
         engine
-            .apply_probe_results(4, vec![("p1".into(), true, Some(25))])
+            .apply_probe_results(4, vec![("p1".into(), true, Some(25), None)])
             .unwrap();
         assert!(engine.health.is_empty());
         assert!(engine.latencies.is_empty());

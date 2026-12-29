@@ -55,8 +55,12 @@ func TestProbeProxyRejectsConnectThenTLSClose(t *testing.T) {
 	s := &server{cfg: settings{ProbeURL: "https://cp.cloudflare.com/generate_204"}}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	if s.probeProxy(ctx, proxyInfo{Host: host, Port: port}) {
-		t.Fatal("expected probeProxy to reject proxy that closes connection before TLS handshake")
+	res := s.probeProxyDetailed(ctx, proxyInfo{Host: host, Port: port})
+	if res.Reachable {
+		t.Fatal("expected probeProxyDetailed to reject proxy that closes connection before TLS handshake")
+	}
+	if res.Stage == "" || res.Stage == "ok" || res.LatencyMs <= 0 {
+		t.Fatalf("expected detailed failure stage and latencyMs, got %+v", res)
 	}
 	_ = http.MethodHead
 }

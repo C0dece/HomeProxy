@@ -879,31 +879,33 @@ internal object MobileRuntime {
         false to classifyProbeError(err)
     }
 
-    fun testRouteDetailed(url: String, port: Int, name: String, secret: String, timeoutMs: Long = 4500L): ProbeOutcome = try {
-        val targets = probeTargets(url)
-        val perAttemptMs = timeoutMs.coerceIn(2000L, 10_000L)
-        val probe = probeHttp.newBuilder()
-            .connectTimeout(perAttemptMs, TimeUnit.MILLISECONDS)
-            .readTimeout(perAttemptMs, TimeUnit.MILLISECONDS)
-            .callTimeout(perAttemptMs, TimeUnit.MILLISECONDS)
-            .proxy(Proxy(Proxy.Type.HTTP, InetSocketAddress("127.0.0.1", port)))
-            .proxyAuthenticator { _, response ->
-                if (response.request.header("Proxy-Authorization") != null) null
-                else response.request.newBuilder().header("Proxy-Authorization", Credentials.basic(name, secret)).build()
-            }.build()
-        var lastError: String? = "request error"
-        var lastMs = 0L
-        for (target in targets) {
-            val started = System.nanoTime()
-            val (ok, err) = runSingleProbeDetailed(probe, target)
-            val ms = ((System.nanoTime() - started) / 1_000_000L).coerceAtLeast(1L)
-            lastMs = ms
-            if (ok) return ProbeOutcome(true, ms, null)
-            lastError = err
+    fun testRouteDetailed(url: String, port: Int, name: String, secret: String, timeoutMs: Long = 4500L): ProbeOutcome {
+        return try {
+            val targets = probeTargets(url)
+            val perAttemptMs = timeoutMs.coerceIn(2000L, 10_000L)
+            val probe = probeHttp.newBuilder()
+                .connectTimeout(perAttemptMs, TimeUnit.MILLISECONDS)
+                .readTimeout(perAttemptMs, TimeUnit.MILLISECONDS)
+                .callTimeout(perAttemptMs, TimeUnit.MILLISECONDS)
+                .proxy(Proxy(Proxy.Type.HTTP, InetSocketAddress("127.0.0.1", port)))
+                .proxyAuthenticator { _, response ->
+                    if (response.request.header("Proxy-Authorization") != null) null
+                    else response.request.newBuilder().header("Proxy-Authorization", Credentials.basic(name, secret)).build()
+                }.build()
+            var lastError: String? = "request error"
+            var lastMs = 0L
+            for (target in targets) {
+                val started = System.nanoTime()
+                val (ok, err) = runSingleProbeDetailed(probe, target)
+                val ms = ((System.nanoTime() - started) / 1_000_000L).coerceAtLeast(1L)
+                lastMs = ms
+                if (ok) return ProbeOutcome(true, ms, null)
+                lastError = err
+            }
+            ProbeOutcome(false, lastMs, lastError)
+        } catch (err: Exception) {
+            ProbeOutcome(false, 0L, classifyProbeError(err))
         }
-        ProbeOutcome(false, lastMs, lastError)
-    } catch (err: Exception) {
-        ProbeOutcome(false, 0L, classifyProbeError(err))
     }
 
     fun testRoute(url: String, port: Int, name: String, secret: String, timeoutMs: Long = 4500L): Boolean =
